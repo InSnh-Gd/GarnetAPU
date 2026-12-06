@@ -9,8 +9,12 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic \
            -Isrc/common
 
 COMMON_SRCS := src/common/gapu_asic.c \
+               src/common/gapu_atom.c \
+               src/common/gapu_edid.c \
                src/common/gapu_fw.c \
+               src/common/gapu_ip_norm.c \
                src/common/gapu_ipdisc.c \
+               src/common/gapu_mem_policy.c \
                src/common/gapu_mode.c \
                src/common/gapu_pattern.c \
                src/common/gapu_vfct.c

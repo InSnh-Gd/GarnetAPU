@@ -115,6 +115,14 @@ All Phase 0/1A symbols were verified directly against Mach-O `LC_FILESET_ENTRY` 
 | **`AMDRadeonX6000Framebuffer`** | `AMDRadeonX6000_AmdGpuWrangler`, `AMDRadeonX6000_AmdRadeonFramebuffer::start(IOService*)`, `AMDRadeonX6000_AmdAgdcServices::vendor_doDeviceAttribute` | Selective decline on `GarnetAPUOwner` devices leaves coexisting GPUs untouched. |
 | **`IOAcceleratorFamily2`** | `IOAccelMemory::{testAllEvent,pruneOrphanedMappings}`, `IOAccelDisplayMachine::{init,found_framebuffer}`, `IOGraphicsAccelerator2::initializeConfigStructure` | Confirmed 1-hop display discovery and `vtrim` reclamation symbols. |
 
+### 2.1 Verified `AMD_GFX10_VM_REGS_PER_HUB` (214 Slots) & MMHUB 2.3/2.4 Remap
+
+Cross-disassembly of `AMDRadeonX6000_AMDMMHub_2_1_1::fillVMRegisters` and `AMDRadeonX6000HWLibs::_mmhub_2_3_0_initialize_registers` verified the exact 214-dword struct layout (`0x358` bytes) and MMHUB 2.3/2.4 remap (anchored at **MMHUB IP Discovery segment 1**, unlike MMHUB 2.0/2.1 segment 0):
+- **Header (12 dwords, `+0x00..+0x2c`):** `MMMC_VM_MX_L1_TLB_CNTL` (`seg1 + 0x8f3`, bit 6 = `ENABLE_ADVANCED_DRIVER_MODEL`), `VM_L2_CNTL{1,2,3,4}` (`seg1 + 0x700/0x701/0x702/0x718`), and fault status/addr registers (`seg1 + 0x708..0x70e`, exact `+0x80` shift from MMHUB 2.1.1).
+- **16 VMIDs (`+0x30..+0x1ec`, 7 dwords = 28 bytes/VMID):** `BASE_LO/HI` (`seg1 + 0x940/0x941 + 8*i`), `START_LO/HI` (`seg1 + 0x942/0x943 + 8*i`), `END_LO/HI` (`seg1 + 0x944/0x945 + 8*i`), `CNTL` (`seg1 + 0x740 + i`).
+- **18 Invalidation Engines (`+0x1f0..+0x354`, 5 dwords = 20 bytes/engine):** `ADDR_RANGE_LO/HI` (`seg1 + 0xa03/0xa04 + 8*e`), `REQ` (`seg1 + 0xa01 + 8*e`), `ACK` (`seg1 + 0xa02 + 8*e`), `SEM` (`seg1 + 0xa00 + 8*e`).
+- **Additional Verified `25G332` Offsets:** `_vm_10_1_get_uma_physical_fb_offset` checks `vm+0xc & 0x18` (storing `fb_offset << 24` at `vm+0x210`); `AMDAccelEventMachine::waitForStamp` reads hw event pointer at `+0xd38` and accelerator at `+0x10`; `AMDGFX10Hardware::updateHWInfoClocks` writes clock field at `+0x198`.
+
 ---
 
 ## 3. Remaining Userspace Audit Items (Pending Online Tahoe 26 Capture)

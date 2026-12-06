@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #include "gapu_asic.h"
+#include "gapu_atom.h"
 #include "gapu_contract.h"
+#include "gapu_edid.h"
 #include "gapu_fw.h"
+#include "gapu_ip_norm.h"
 #include "gapu_ipdisc.h"
+#include "gapu_mem_policy.h"
 #include "gapu_mode.h"
 #include "gapu_pattern.h"
 #include "gapu_vfct.h"
@@ -520,6 +524,141 @@ static void test_ipdisc_parser(void) {
     assert(gapu_ipdisc_parse(buf, sizeof(buf), &view) == GAPU_IPDISC_ERR_BAD_CHECKSUM);
 }
 
+static void test_atom_augmenter(void) {
+    uint8_t rom[1024];
+    memset(rom, 0, sizeof(rom));
+    rom[0] = 0x55u;
+    rom[1] = 0xAAu;
+    rom[2] = 2u; /* 2 * 512 = 1024 */
+    wr16(rom + 0x48u, 0x0100u);
+    /* ATOM header at 0x100: signature "ATOM" at +4, master_cmd at +30, master_data at +32 */
+    wr16(rom + 0x0100u + 0u, 36u);
+    memcpy(rom + 0x0100u + 4u, "ATOM", 4u);
+    wr16(rom + 0x0100u + 30u, 0x0200u);
+    wr16(rom + 0x0100u + 32u, 0x0240u);
+
+    /* Deliberately leave checksum wrong; augment should fix it and preserve ATOM layout. */
+    uint8_t out[1024];
+    size_t out_len = 0u;
+    assert(gapu_atom_augment_vbios(rom, 900u, out, sizeof(out), &out_len) == GAPU_ATOM_OK);
+    assert(out_len == 1024u); /* rounded up to 512-byte PCI Option ROM block */
+    assert(out[2] == 2u);
+
+    gapu_atom_info_t info;
+    assert(gapu_atom_inspect(out, out_len, &info) == GAPU_ATOM_OK);
+    assert(info.atom_header_off == 0x0100u);
+    assert(info.master_cmd_off == 0x0200u && info.master_data_off == 0x0240u);
+    assert(info.checksum_valid);
+
+    /* Undersized output buffer rejected without OOB write. */
+    assert(gapu_atom_augment_vbios(rom, 900u, out, 512u, &out_len) == GAPU_ATOM_ERR_TRUNCATED);
+    /* Corrupt signature rejected. */
+    rom[0] = 0x00u;
+    assert(gapu_atom_inspect(rom, sizeof(rom), &info) == GAPU_ATOM_ERR_BAD_ROM);
+}
+
+static void test_ip_norm_and_mmhub23(void) {
+    uint8_t maj = 10, min = 3, rev = 6;
+    assert(gapu_normalize_ip_version(GAPU_HWID_GC, &maj, &min, &rev));
+    assert(maj == 10 && min == 3 && rev == 3);
+    assert(gapu_normalize_gc_hw_version(0x0A0306u) == 0x0A0304u);
+    assert(gapu_normalize_gc_hw_version(0x0A0307u) == 0x0A0304u);
+    assert(gapu_normalize_gc_hw_version(0x0A0300u) == 0x0A0300u);
+
+    maj = 13; min = 0; rev = 5;
+    assert(gapu_normalize_ip_version(GAPU_HWID_MP0, &maj, &min, &rev));
+    assert(maj == 11 && min == 0 && rev == 11);
+
+    maj = 7; min = 7; rev = 0;
+    assert(gapu_normalize_ip_version(GAPU_HWID_NBIF, &maj, &min, &rev));
+    assert(maj == 7 && min == 2 && rev == 0);
+
+    maj = 5; min = 2; rev = 6;
+    assert(gapu_normalize_ip_version(GAPU_HWID_SDMA0, &maj, &min, &rev));
+    assert(maj == 5 && min == 2 && rev == 3);
+
+    maj = 3; min = 1; rev = 2;
+    assert(gapu_normalize_ip_version(GAPU_HWID_VCN, &maj, &min, &rev));
+    assert(maj == 3 && min == 1 && rev == 1);
+
+    /* Verify exact 214-dword Tahoe 25G332 struct size (0x358 bytes) & MMHUB 2.3/2.4 offsets. */
+    assert(sizeof(gapu_gfx10_vm_hub_regs_t) == 0x358u);
+    gapu_gfx10_vm_hub_regs_t regs;
+    const uint32_t seg1 = 0x1A000u;
+    gapu_fill_mmhub23_vm_regs(seg1, &regs);
+    assert(regs.l1_tlb_cntl == seg1 + 0x8F3u);
+    assert(regs.l2_cntl == seg1 + 0x700u);
+    assert(regs.l2_cntl4 == seg1 + 0x718u);
+    assert(regs.vmid[0].pt_base_lo == seg1 + 0x940u);
+    assert(regs.vmid[1].pt_base_lo == seg1 + 0x948u);
+    assert(regs.vmid[15].cntl == seg1 + 0x74Fu);
+    assert(regs.inv_eng[0].sem == seg1 + 0xA00u);
+    assert(regs.inv_eng[0].req == seg1 + 0xA01u);
+    assert(regs.inv_eng[0].addr_range_lo == seg1 + 0xA03u);
+    assert(regs.inv_eng[17].addr_range_hi == seg1 + 0xA04u + 17u * 8u);
+}
+
+static void test_mem_policy_and_pte_math(void) {
+    gapu_mem_plan_t plan;
+    const uint64_t uma_512m = 512ULL << 20;
+    const uint64_t ram_32g  = 32ULL << 30;
+    gapu_plan_shared_ram(uma_512m, ram_32g, false, &plan);
+    assert(plan.mech_b_enabled);
+    assert(plan.real_uma_bytes == uma_512m);
+    assert(plan.virtual_vram_bytes == (8ULL << 30));
+    assert(plan.upper_sysmem_bytes == (8ULL << 30) - uma_512m);
+    assert(plan.fb_offset_bytes > 0u && (plan.fb_offset_bytes % GAPU_FB_OFFSET_ALIGN_BYTES) == 0u);
+    assert(plan.fb_offset_bytes + plan.fb_size_bytes <= uma_512m);
+
+    /* -gapunogtt disables upper virtual pool cleanly. */
+    gapu_plan_shared_ram(uma_512m, ram_32g, true, &plan);
+    assert(!plan.mech_b_enabled);
+    assert(plan.virtual_vram_bytes == uma_512m && plan.upper_sysmem_bytes == 0u);
+
+    /* Upper VRAM range classification. */
+    const uint64_t fb_base = 0xF400000000ULL;
+    assert(!gapu_is_upper_vram_addr(fb_base, uma_512m, 8ULL << 30, fb_base + (64ULL << 20)));
+    assert(gapu_is_upper_vram_addr(fb_base, uma_512m, 8ULL << 30, fb_base + uma_512m));
+    assert(!gapu_is_upper_vram_addr(fb_base, uma_512m, 8ULL << 30, fb_base + (8ULL << 30)));
+
+    /* 44-bit DMA mask enforcement & sentinel tagging. */
+    uint64_t tagged = 0u;
+    assert(gapu_tag_sysmem_dma_pa(0x0000012345678000ULL, &tagged));
+    assert(gapu_is_tagged_sysmem_pa(tagged));
+    assert(gapu_strip_sysmem_pa_tag(tagged) == 0x0000012345678000ULL);
+    assert(!gapu_tag_sysmem_dma_pa(0x0000100000000000ULL, &tagged)); /* >= 16 TiB rejected */
+    assert(!gapu_tag_sysmem_dma_pa(0x0000000012345123ULL, &tagged)); /* unaligned rejected */
+
+    /* GFX10 PTE bit math matches Tahoe 25G332 AMDGFX10VMM::getPTEValue. */
+    uint64_t pte = gapu_encode_gfx10_pte(
+        0x0000000234567000ULL,
+        GAPU_VM_FLAG_READABLE | GAPU_VM_FLAG_WRITEABLE | GAPU_VM_FLAG_EXECUTABLE |
+            GAPU_VM_FLAG_SYSTEM | GAPU_VM_FLAG_SNOOPED,
+        0u, false);
+    assert((pte & GAPU_PTE_ADDR_MASK_48BIT) == 0x0000000234567000ULL);
+    assert((pte & (GAPU_PTE_VALID | GAPU_PTE_SYSTEM | GAPU_PTE_SNOOPED |
+                   GAPU_PTE_EXECUTABLE | GAPU_PTE_READABLE | GAPU_PTE_WRITEABLE)) == 0x77ULL);
+    assert((pte & GAPU_PTE_MTYPE_UC) == GAPU_PTE_MTYPE_UC);
+}
+
+static void test_vfb_edid_and_modes(void) {
+    size_t nmodes = 0u;
+    const gapu_vfb_mode_t *modes = gapu_vfb_get_modes(&nmodes);
+    assert(modes != NULL && nmodes >= 6u);
+
+    uint8_t edid[GAPU_EDID_BLOCK_SIZE];
+    gapu_edid_build_vfb(edid, 0u);
+    assert(gapu_edid_validate(edid, sizeof(edid)));
+
+    uint32_t w = 0u, h = 0u;
+    assert(gapu_edid_preferred_size(edid, sizeof(edid), &w, &h));
+    assert(w == 3840u && h == 2160u);
+
+    /* Corrupt checksum rejected. */
+    edid[127] ^= 0x01u;
+    assert(!gapu_edid_validate(edid, sizeof(edid)));
+}
+
 int main(void) {
     test_asic_and_multigpu_isolation();
     test_mode_and_gva_arbitration();
@@ -528,6 +667,10 @@ int main(void) {
     test_fw_slicer_real_blobs_if_staged();
     test_pattern_matcher();
     test_ipdisc_parser();
-    printf("PASS: GarnetAPU Phase 0 host common tests\n");
+    test_atom_augmenter();
+    test_ip_norm_and_mmhub23();
+    test_mem_policy_and_pte_math();
+    test_vfb_edid_and_modes();
+    printf("PASS: GarnetAPU Phase 0 + 1A host common tests\n");
     return 0;
 }

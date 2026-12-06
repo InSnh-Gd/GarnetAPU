@@ -71,8 +71,12 @@ CXXFLAGS := -std=c++17 $(BASE_FLAGS) \
 
 COMMON_C_SRCS := \
 	$(COMMON_DIR)/gapu_asic.c \
+	$(COMMON_DIR)/gapu_atom.c \
+	$(COMMON_DIR)/gapu_edid.c \
 	$(COMMON_DIR)/gapu_fw.c \
+	$(COMMON_DIR)/gapu_ip_norm.c \
 	$(COMMON_DIR)/gapu_ipdisc.c \
+	$(COMMON_DIR)/gapu_mem_policy.c \
 	$(COMMON_DIR)/gapu_mode.c \
 	$(COMMON_DIR)/gapu_pattern.c \
 	$(COMMON_DIR)/gapu_vfct.c
