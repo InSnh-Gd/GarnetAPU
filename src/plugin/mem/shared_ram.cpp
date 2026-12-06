@@ -14,13 +14,22 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/thread.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
 namespace {
 
-constexpr size_t kHashBuckets = 256;
+constexpr size_t kHashBuckets     = 256;
+constexpr size_t kMaxAllocThreads = 32;
+
+struct ThreadAllocState {
+    thread_t tid;
+    bool     scanout;
+    uint32_t scanoutDepth;
+    uint32_t allocDepth;
+};
 
 struct HwMemState {
     void           *hwMemObj;
@@ -40,18 +49,24 @@ IOLock            *gMemLock = nullptr;
 HwMemState         gHwMems[kGapuMaxDevices];
 size_t             gHwMemCount = 0;
 SysmemBackingNode *gBuckets[kHashBuckets];
+ThreadAllocState   gThreadStates[kMaxAllocThreads];
 uint64_t           gWiredBytes = 0;
 size_t             gWiredCount = 0;
 bool               gDccEnabled = true;
 
-// Verified Tahoe 25G332 AMDRadeonX6000_AMDHWMemory allocator constants:
+// Verified Tahoe 25G332 AMDRadeonX6000_AMDHWMemory & AMDAccelVidMemory constants:
 // - _gAMDHWMemoryAllocationTypeNames[0] = "Visible" (lower real UMA)
 // - _gAMDHWMemoryAllocationTypeNames[1] = "Non-Visible" (upper Mechanism B pool)
-// - _eOP_ORIGINATOR == 4 is passed by AMDAccelVidMemory::allocPhysical for
-//   displayable/scanout (0x40000 / +0x138) and 256MB-aligned aperture (0x20000) paths.
+// - AMDAccelVidMemory stores allocFlags at (hw_mem_off + 0x18), originator at (hw_mem_off + 0x1c),
+//   and isDisplayable flag at (hw_mem_off + 0x28); display/scanout paths set bits 17/18 (0x60000),
+//   isDisplayable bit 0, or _eOP_ORIGINATOR == 4.
 constexpr uint32_t kAmdMemAllocTypeVisible    = 0u;
 constexpr uint32_t kAmdMemAllocTypeNonVisible = 1u;
 constexpr uint32_t kAmdOpOriginatorDisplay    = 4u;
+constexpr uint32_t kVidMemFlagScanoutMask     = 0x00060000u;
+constexpr size_t   kVidMemFlagsDelta          = 0x18u;
+constexpr size_t   kVidMemOriginatorDelta     = 0x1cu;
+constexpr size_t   kVidMemDisplayableDelta    = 0x28u;
 // Verified Tahoe 25G332 IOAccelResource2::accelerator pointer offset (+0x18).
 constexpr size_t   kResourceAccelOffset       = 0x18u;
 
@@ -183,6 +198,126 @@ void releaseBackingNode(SysmemBackingNode *node) {
     IOFree(node, sizeof(SysmemBackingNode));
 }
 
+// Per-thread allocator context tracking scanout intent (captured from AMDAccelVidMemory::allocPhysical)
+// and nesting depth across AMDHWMemory::{allocateLargeBlocks, allocateNonContiguous} so inner
+// calls (whose unused stack originator/opType slots are uninitialized in Apple's codegen) pass
+// straight through to orig without misclassifying or double-retrying.
+struct ThreadScanoutScope {
+    thread_t tid;
+    bool     prevScanout;
+    bool     active;
+
+    explicit ThreadScanoutScope(bool isScanout)
+        : tid(current_thread()), prevScanout(false), active(false) {
+        if (!gMemLock || !tid) {
+            return;
+        }
+        IOLockLock(gMemLock);
+        ThreadAllocState *freeSlot = nullptr;
+        for (size_t i = 0; i < kMaxAllocThreads; ++i) {
+            if (gThreadStates[i].tid == tid) {
+                prevScanout              = gThreadStates[i].scanout;
+                gThreadStates[i].scanout = isScanout;
+                gThreadStates[i].scanoutDepth++;
+                active                   = true;
+                IOLockUnlock(gMemLock);
+                return;
+            }
+            if (!freeSlot && gThreadStates[i].tid == nullptr) {
+                freeSlot = &gThreadStates[i];
+            }
+        }
+        if (freeSlot) {
+            freeSlot->tid          = tid;
+            freeSlot->scanout      = isScanout;
+            freeSlot->scanoutDepth = 1u;
+            freeSlot->allocDepth   = 0u;
+            active                 = true;
+        }
+        IOLockUnlock(gMemLock);
+    }
+
+    ~ThreadScanoutScope() {
+        if (!active || !gMemLock || !tid) {
+            return;
+        }
+        IOLockLock(gMemLock);
+        for (size_t i = 0; i < kMaxAllocThreads; ++i) {
+            if (gThreadStates[i].tid == tid) {
+                if (gThreadStates[i].scanoutDepth > 0u) {
+                    gThreadStates[i].scanoutDepth--;
+                }
+                gThreadStates[i].scanout = prevScanout;
+                if (gThreadStates[i].scanoutDepth == 0u && gThreadStates[i].allocDepth == 0u) {
+                    gThreadStates[i].tid     = nullptr;
+                    gThreadStates[i].scanout = false;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(gMemLock);
+    }
+};
+
+struct ThreadAllocNestScope {
+    thread_t tid;
+    bool     nested;
+    bool     scanout;
+    bool     active;
+
+    ThreadAllocNestScope()
+        : tid(current_thread()), nested(false), scanout(false), active(false) {
+        if (!gMemLock || !tid) {
+            return;
+        }
+        IOLockLock(gMemLock);
+        ThreadAllocState *freeSlot = nullptr;
+        for (size_t i = 0; i < kMaxAllocThreads; ++i) {
+            if (gThreadStates[i].tid == tid) {
+                nested  = (gThreadStates[i].allocDepth > 0u);
+                scanout = gThreadStates[i].scanout;
+                gThreadStates[i].allocDepth++;
+                active = true;
+                IOLockUnlock(gMemLock);
+                return;
+            }
+            if (!freeSlot && gThreadStates[i].tid == nullptr) {
+                freeSlot = &gThreadStates[i];
+            }
+        }
+        if (freeSlot) {
+            freeSlot->tid          = tid;
+            freeSlot->scanout      = false;
+            freeSlot->scanoutDepth = 0u;
+            freeSlot->allocDepth   = 1u;
+            nested                 = false;
+            scanout                = false;
+            active                 = true;
+        }
+        IOLockUnlock(gMemLock);
+    }
+
+    ~ThreadAllocNestScope() {
+        if (!active || !gMemLock || !tid) {
+            return;
+        }
+        IOLockLock(gMemLock);
+        for (size_t i = 0; i < kMaxAllocThreads; ++i) {
+            if (gThreadStates[i].tid == tid) {
+                if (gThreadStates[i].allocDepth > 0u) {
+                    gThreadStates[i].allocDepth--;
+                }
+                if (gThreadStates[i].scanoutDepth == 0u && gThreadStates[i].allocDepth == 0u) {
+                    gThreadStates[i].tid     = nullptr;
+                    gThreadStates[i].scanout = false;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(gMemLock);
+    }
+};
+
 bool hookInitVramInfo(void *hwMem) {
     auto orig = reinterpret_cast<InitVramInfoFn>(gOrgInitVramInfo);
     const bool ok = orig(hwMem);
@@ -253,7 +388,37 @@ bool hookInitVramInfo(void *hwMem) {
 
 bool hookAllocPhysical(void *vidMem) {
     auto origAlloc = reinterpret_cast<AllocPhysicalFn>(gOrgAllocPhysical);
-    if (!origAlloc(vidMem)) {
+
+    bool isScanout = false;
+    if (vidMem && gMemLock && gVidMemLayout.hw_mem_off != 0u) {
+        const auto *bytes = static_cast<const uint8_t *>(vidMem);
+        void *hwMem = *reinterpret_cast<void *const *>(bytes + gVidMemLayout.hw_mem_off);
+        if (hwMem) {
+            bool ownedMechB = false;
+            IOLockLock(gMemLock);
+            if (HwMemState *st = findHwMemStateLocked(hwMem)) {
+                ownedMechB = st->plan.mech_b_enabled;
+            }
+            IOLockUnlock(gMemLock);
+            if (ownedMechB) {
+                const uint32_t allocFlags = *reinterpret_cast<const uint32_t *>(
+                    bytes + gVidMemLayout.hw_mem_off + kVidMemFlagsDelta);
+                const uint32_t originator = *reinterpret_cast<const uint32_t *>(
+                    bytes + gVidMemLayout.hw_mem_off + kVidMemOriginatorDelta);
+                const uint8_t displayable = *(bytes + gVidMemLayout.hw_mem_off + kVidMemDisplayableDelta);
+                isScanout = ((allocFlags & kVidMemFlagScanoutMask) != 0u) ||
+                            ((displayable & 1u) != 0u) ||
+                            (originator == kAmdOpOriginatorDisplay);
+            }
+        }
+    }
+
+    bool allocOk = false;
+    {
+        ThreadScanoutScope scanoutGuard(isScanout);
+        allocOk = origAlloc(vidMem);
+    }
+    if (!allocOk) {
         return false;
     }
     if (!vidMem || !gMemLock || gVidMemLayout.size_off == 0u || gVidMemLayout.hw_mem_off == 0u) {
@@ -456,6 +621,15 @@ bool hookAllocNonContigRange(void *hwMem, void *elem,
                              uint64_t blockSize,
                              uint32_t originator, uint32_t opType) {
     auto orig = reinterpret_cast<AllocNonContigRangeFn>(gOrgAllocNonContigRng);
+    ThreadAllocNestScope nest;
+    // When called internally from allocateNonContiguous(type) or allocateLargeBlocks,
+    // Apple's codegen leaves unused stack originator/opType slots uninitialized and the
+    // outer hook already owns scanout routing + single dual-pool fallback + triggerSoon().
+    if (nest.nested) {
+        return orig(hwMem, elem, size, align, rangeStart, rangeSize,
+                    reserve, contiguous, blockSize, originator, opType);
+    }
+
     uint64_t mcBase = 0;
     gapu_mem_plan_t plan {};
     if (!lookupOwnedHwMem(hwMem, &mcBase, &plan) || !plan.mech_b_enabled ||
@@ -470,18 +644,29 @@ bool hookAllocNonContigRange(void *hwMem, void *elem,
                     reserve, contiguous, blockSize, originator, opType);
     }
 
-    const bool isScanout = (originator == kAmdOpOriginatorDisplay);
+    // Use thread scanout context captured from AMDAccelVidMemory::allocPhysical (never read
+    // stack originator here since AMDHWMemory::allocate(range) omits forwarding stack args).
+    const bool isScanout = nest.scanout;
     if (isScanout) {
         // Keep all display/scanout allocations strictly inside lower real UMA (+0x68)
-        // so DCN HUBP (VMID 0) never scans out an upper Mechanism B virtual MC address.
+        // respecting hwMem's reserved start (+0x38) via kAmdMemAllocTypeVisible.
+        bool ok = false;
         if (rangeStart >= lowerEnd || rangeStart < mcBase) {
-            rangeStart = mcBase;
-            rangeSize  = plan.real_uma_bytes;
-        } else if (rangeSize > (lowerEnd - rangeStart)) {
-            rangeSize = lowerEnd - rangeStart;
+            if (gOrgAllocNonContigType) {
+                auto origType = reinterpret_cast<AllocNonContigTypeFn>(gOrgAllocNonContigType);
+                ok = origType(hwMem, elem, size, align, kAmdMemAllocTypeVisible,
+                              reserve, contiguous, blockSize, 0u, 0u);
+            } else {
+                ok = orig(hwMem, elem, size, align, mcBase, plan.real_uma_bytes,
+                          reserve, contiguous, blockSize, originator, opType);
+            }
+        } else {
+            if (rangeSize > (lowerEnd - rangeStart)) {
+                rangeSize = lowerEnd - rangeStart;
+            }
+            ok = orig(hwMem, elem, size, align, rangeStart, rangeSize,
+                      reserve, contiguous, blockSize, originator, opType);
         }
-        const bool ok = orig(hwMem, elem, size, align, rangeStart, rangeSize,
-                             reserve, contiguous, blockSize, originator, opType);
         if (!ok) {
             GapuVtrim::triggerSoon();
         }
@@ -492,11 +677,12 @@ bool hookAllocNonContigRange(void *hwMem, void *elem,
                    reserve, contiguous, blockSize, originator, opType);
     if (!ok) {
         GapuVtrim::triggerSoon();
-        // Dual-pool fallback: if an upper Mechanism B allocation failed, retry lower real UMA.
-        // Never move a lower-pool request to upper pool here because the caller may require BAR0 CPU access.
-        if (rangeStart >= lowerEnd) {
-            ok = orig(hwMem, elem, size, align, mcBase, plan.real_uma_bytes,
-                      reserve, contiguous, blockSize, originator, opType);
+        // Dual-pool fallback: if an upper Mechanism B allocation failed, retry lower real UMA
+        // via kAmdMemAllocTypeVisible (preserving hwMem+0x38 reserved start).
+        if (rangeStart >= lowerEnd && gOrgAllocNonContigType) {
+            auto origType = reinterpret_cast<AllocNonContigTypeFn>(gOrgAllocNonContigType);
+            ok = origType(hwMem, elem, size, align, kAmdMemAllocTypeVisible,
+                          reserve, contiguous, blockSize, 0u, 0u);
         }
     }
     return ok;
@@ -509,6 +695,12 @@ bool hookAllocNonContigType(void *hwMem, void *elem,
                             uint64_t blockSize,
                             uint32_t originator, uint32_t opType) {
     auto orig = reinterpret_cast<AllocNonContigTypeFn>(gOrgAllocNonContigType);
+    ThreadAllocNestScope nest;
+    if (nest.nested) {
+        return orig(hwMem, elem, size, align, allocType,
+                    reserve, contiguous, blockSize, originator, opType);
+    }
+
     uint64_t mcBase = 0;
     gapu_mem_plan_t plan {};
     if (!lookupOwnedHwMem(hwMem, &mcBase, &plan) || !plan.mech_b_enabled ||
@@ -517,7 +709,9 @@ bool hookAllocNonContigType(void *hwMem, void *elem,
                     reserve, contiguous, blockSize, originator, opType);
     }
 
-    const bool isScanout = (originator == kAmdOpOriginatorDisplay);
+    // Use thread scanout context captured from allocPhysical (AMDHWMemory::allocate(type)
+    // omits forwarding stack originator/opType slots).
+    const bool isScanout = nest.scanout;
     if (isScanout && allocType != kAmdMemAllocTypeVisible) {
         allocType = kAmdMemAllocTypeVisible;
     }
@@ -541,6 +735,11 @@ bool hookAllocLargeBlocks(void *hwMem, void *elem,
                           uint32_t originator, uint32_t opType,
                           bool strictUpperOnly) {
     auto orig = reinterpret_cast<AllocLargeBlocksFn>(gOrgAllocLargeBlocks);
+    ThreadAllocNestScope nest;
+    if (nest.nested) {
+        return orig(hwMem, elem, size, align, minBlockSize, originator, opType, strictUpperOnly);
+    }
+
     uint64_t mcBase = 0;
     gapu_mem_plan_t plan {};
     if (!lookupOwnedHwMem(hwMem, &mcBase, &plan) || !plan.mech_b_enabled ||
@@ -548,7 +747,8 @@ bool hookAllocLargeBlocks(void *hwMem, void *elem,
         return orig(hwMem, elem, size, align, minBlockSize, originator, opType, strictUpperOnly);
     }
 
-    const bool isScanout = (originator == kAmdOpOriginatorDisplay);
+    // originator is passed in register r9d to allocateLargeBlocks (always initialized).
+    const bool isScanout = nest.scanout || (originator == kAmdOpOriginatorDisplay);
     if (isScanout) {
         // allocateLargeBlocks targets allocType=1 (upper pool); redirect scanout to lower real UMA.
         if (gOrgAllocNonContigType) {
@@ -610,6 +810,7 @@ bool init() {
     gMemLock = IOLockAlloc();
     memset(gHwMems, 0, sizeof(gHwMems));
     memset(gBuckets, 0, sizeof(gBuckets));
+    memset(gThreadStates, 0, sizeof(gThreadStates));
     gHwMemCount = 0;
     gWiredBytes = 0;
     gWiredCount = 0;

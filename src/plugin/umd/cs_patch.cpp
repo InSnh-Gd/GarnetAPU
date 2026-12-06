@@ -97,6 +97,7 @@ static constexpr size_t kUmdPatchCount = sizeof(kUmdPatches) / sizeof(kUmdPatche
 struct PatchedImageRecord {
     vm_map_t map;
     uint64_t loadAddr;
+    uint64_t patchVa;
 };
 
 using CsValidateRangeFn = boolean_t (*)(void                   *blobs,
@@ -193,14 +194,17 @@ bool shouldPatchVmPages() {
     return vmSelected && shouldPatchUserspaceCommon() && gVmBackendReady;
 }
 
-bool isImageCached(vm_map_t map, uint64_t loadAddr) {
-    if (!gVmCacheLock || !map || loadAddr == 0u) {
+bool lookupCachedPatchVa(vm_map_t map, uint64_t loadAddr, uint64_t *outPatchVa) {
+    if (!gVmCacheLock || !map || loadAddr == 0u || !outPatchVa) {
         return false;
     }
     bool hit = false;
     IOLockLock(gVmCacheLock);
     for (size_t i = 0; i < kPatchedCacheSize; ++i) {
-        if (gPatchedCache[i].map == map && gPatchedCache[i].loadAddr == loadAddr) {
+        if (gPatchedCache[i].map == map &&
+            gPatchedCache[i].loadAddr == loadAddr &&
+            gPatchedCache[i].patchVa != 0u) {
+            *outPatchVa = gPatchedCache[i].patchVa;
             hit = true;
             break;
         }
@@ -209,21 +213,35 @@ bool isImageCached(vm_map_t map, uint64_t loadAddr) {
     return hit;
 }
 
-void rememberImageCached(vm_map_t map, uint64_t loadAddr) {
-    if (!gVmCacheLock || !map || loadAddr == 0u) {
+void rememberImageCached(vm_map_t map, uint64_t loadAddr, uint64_t patchVa) {
+    if (!gVmCacheLock || !map || loadAddr == 0u || patchVa == 0u) {
         return;
     }
     IOLockLock(gVmCacheLock);
     for (size_t i = 0; i < kPatchedCacheSize; ++i) {
         if (gPatchedCache[i].map == map && gPatchedCache[i].loadAddr == loadAddr) {
+            gPatchedCache[i].patchVa = patchVa;
             IOLockUnlock(gVmCacheLock);
             return;
         }
     }
     gPatchedCache[gPatchedCacheCursor].map      = map;
     gPatchedCache[gPatchedCacheCursor].loadAddr = loadAddr;
+    gPatchedCache[gPatchedCacheCursor].patchVa  = patchVa;
     gPatchedCacheCursor = (gPatchedCacheCursor + 1u) % kPatchedCacheSize;
     IOLockUnlock(gVmCacheLock);
+}
+
+bool isAlreadyPatchedAt(vm_map_t map, uint64_t patchVa) {
+    if (!map || patchVa == 0u || !gVmMapReadUser) {
+        return false;
+    }
+    uint8_t cur[kPipeBankXorWriteLen] {};
+    if (gVmMapReadUser(map, static_cast<vm_map_address_t>(patchVa),
+                       cur, static_cast<vm_size_t>(sizeof(cur))) != KERN_SUCCESS) {
+        return false;
+    }
+    return memcmp(cur, kGfx10PipeBankXorReplace, kPipeBankXorWriteLen) == 0;
 }
 
 void applyPatchesToValidatedRange(void *writableData, size_t len) {
@@ -354,8 +372,21 @@ bool verifyAndWriteVmPatch(vm_map_t map, uint64_t targetVa, gapu_umd_image_kind_
 }
 
 void scanAndPatchLoadedImage(vm_map_t map, uint64_t loadAddr, gapu_umd_image_kind_t kind) {
-    if (!map || loadAddr == 0u || isImageCached(map, loadAddr)) {
+    if (!map || loadAddr == 0u) {
         return;
+    }
+
+    // Fast path: if (map, loadAddr) was cached, verify live bytes at cachedPatchVa rather than
+    // trusting the pointer pair blindly (handles vm_map_t zone recycling across exited processes).
+    uint64_t cachedPatchVa = 0u;
+    if (lookupCachedPatchVa(map, loadAddr, &cachedPatchVa)) {
+        if (isAlreadyPatchedAt(map, cachedPatchVa)) {
+            return;
+        }
+        // Recycled vm_map_t with fresh private COW pages: try O(1) direct verify-and-patch first.
+        if (verifyAndWriteVmPatch(map, cachedPatchVa, kind)) {
+            return;
+        }
     }
 
     uint8_t hdr32[GAPU_MACHO_HEADER64_SIZE] {};
@@ -394,7 +425,7 @@ void scanAndPatchLoadedImage(vm_map_t map, uint64_t loadAddr, gapu_umd_image_kin
         return;
     }
 
-    bool handled = false;
+    uint64_t matchedVa = 0u;
     uint64_t cursor = bounds.text_runtime_va;
     while (cursor < bounds.text_runtime_end) {
         const uint64_t remain = bounds.text_runtime_end - cursor;
@@ -408,7 +439,10 @@ void scanAndPatchLoadedImage(vm_map_t map, uint64_t loadAddr, gapu_umd_image_kin
             if (gapu_pattern_find(scanBuf, chunkLen,
                                   kGfx10PipeBankXorFind, kGfx10PipeBankXorMask,
                                   sizeof(kGfx10PipeBankXorFind), &matchOff)) {
-                handled = verifyAndWriteVmPatch(map, cursor + matchOff, kind);
+                const uint64_t candidateVa = cursor + matchOff;
+                if (verifyAndWriteVmPatch(map, candidateVa, kind)) {
+                    matchedVa = candidateVa;
+                }
                 break;
             }
         }
@@ -423,8 +457,8 @@ void scanAndPatchLoadedImage(vm_map_t map, uint64_t loadAddr, gapu_umd_image_kin
     }
 
     IOFree(scanBuf, kVmScanChunkBytes);
-    if (handled) {
-        rememberImageCached(map, loadAddr);
+    if (matchedVa != 0u) {
+        rememberImageCached(map, loadAddr, matchedVa);
     }
 }
 
@@ -480,7 +514,9 @@ void patchTaskUmdImages(task_t task) {
             if (entry.image_load_address == 0u || entry.image_file_path_addr == 0u) {
                 continue;
             }
-            if (isImageCached(map, entry.image_load_address)) {
+            uint64_t cachedPatchVa = 0u;
+            if (lookupCachedPatchVa(map, entry.image_load_address, &cachedPatchVa) &&
+                isAlreadyPatchedAt(map, cachedPatchVa)) {
                 continue;
             }
             if (!readUserPath(map, entry.image_file_path_addr, pathBuf, sizeof(pathBuf))) {
