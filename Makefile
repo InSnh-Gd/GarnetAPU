@@ -21,7 +21,7 @@ COMMON_SRCS := src/common/gapu_asic.c \
 
 TEST_BIN := $(BUILD)/test_common
 
-.PHONY: all test check-hygiene fw-gen plugin fbkext audit-checklist clean distclean
+.PHONY: all test check-hygiene fw-gen plugin fbkext probes audit-checklist clean distclean
 
 all: test
 
@@ -48,11 +48,14 @@ plugin:
 fbkext:
 	$(MAKE) -C src/fbkext BUILD="$(CURDIR)/$(BUILD)/fbkext"
 
+probes:
+	$(MAKE) -C tools/probes BUILD="$(CURDIR)/$(BUILD)/probes"
+
 audit-checklist:
 	$(PYTHON) tools/kc-audit.py --checklist
 
 clean:
-	rm -rf $(TEST_BIN) $(BUILD)/plugin $(BUILD)/fbkext $(BUILD)/fw/gen
+	rm -rf $(TEST_BIN) $(BUILD)/plugin $(BUILD)/fbkext $(BUILD)/probes $(BUILD)/fw/gen
 
 distclean:
 	rm -rf $(BUILD)
