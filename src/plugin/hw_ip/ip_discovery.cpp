@@ -29,6 +29,7 @@ ThreadScopeSlot  gScopes[kMaxScopeSlots];
 
 using GcGetHwVersionFn    = uint32_t (*)(const uint32_t *ver3);
 using CreateDiscTblFn     = uint32_t (*)(void *ipConfig);
+using TtlInitializeFn     = IOReturn (*)(void *ttlServices, void *input);
 using CreateTtlIfaceFn    = void *(*)(void *self, IOPCIDevice *pci);
 using GetMatchPropertyFn  = const char *(*)(void *self);
 using WranglerProbeFn     = IOService *(*)(IOService *self, IOService *provider, SInt32 *score);
@@ -36,10 +37,46 @@ using AppleFbStartFn      = bool (*)(IOService *self, IOService *provider);
 
 mach_vm_address_t gOrgGcGetHwVersion   = 0;
 mach_vm_address_t gOrgCreateDiscTbl    = 0;
+mach_vm_address_t gOrgTtlInitialize    = 0;
 mach_vm_address_t gOrgCreateTtlIface   = 0;
 mach_vm_address_t gOrgGetMatchProperty = 0;
 mach_vm_address_t gOrgWranglerProbe    = 0;
 mach_vm_address_t gOrgAppleFbStart     = 0;
+
+// Verified Tahoe 25G332 AMDRadeonX6000HWLibs AmdTtlServices::icmRegisterInterrupt /
+// icmUnregisterInterrupt callback table at AmdTtlServices + 0x578 (1400).
+// Normally pre-registered by AmdRadeonController before AMDRadeonX6000 calls TTL::initialize();
+// since GarnetAPU declines Apple's framebuffer controller, provide safe ICM callbacks on 610M.
+struct GapuTtlIcmCallbacks {
+    void *ctx;
+    IOReturn (*registerInterrupt)(void *ctx, const void *in, void **out);
+    IOReturn (*unregisterInterrupt)(void *ctx, void *const *in);
+};
+
+uint32_t gTtlIcmDummyToken = 0x47415055u;
+uint32_t gTtlIcmLogCount   = 0u;
+
+IOReturn ttlIcmRegisterInterrupt(void * /*ctx*/, const void *in, void **out) {
+    if (gTtlIcmLogCount < 8u) {
+        gTtlIcmLogCount++;
+        uint32_t src = in ? *reinterpret_cast<const uint32_t *>(in) : 0u;
+        IOLog("GarnetAPU: ttl icmRegisterInterrupt src=%u\n", src);
+    }
+    if (out) {
+        *out = &gTtlIcmDummyToken;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn ttlIcmUnregisterInterrupt(void * /*ctx*/, void *const * /*in*/) {
+    return kIOReturnSuccess;
+}
+
+GapuTtlIcmCallbacks gTtlIcmCallbacks = {
+    &gTtlIcmDummyToken,
+    ttlIcmRegisterInterrupt,
+    ttlIcmUnregisterInterrupt,
+};
 
 bool isProviderOwnedByGarnetApu(IOService *provider) {
     if (!provider) {
@@ -129,6 +166,28 @@ uint32_t hookCreateDiscoveryTbl(void *ipConfig) {
     IOLog("GarnetAPU: ipdisc normalized=%u slots=%u\n", rewritten, numSlots);
     SYSLOG("gapu", "[ipdisc] normalized %u APU IP Discovery entries across %u slots",
            rewritten, numSlots);
+    return rc;
+}
+
+IOReturn hookTtlInitialize(void *ttlServices, void *input) {
+    auto orig = reinterpret_cast<TtlInitializeFn>(gOrgTtlInitialize);
+    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
+    if (!rec) {
+        return orig(ttlServices, input);
+    }
+
+    if (ttlServices != nullptr && input != nullptr) {
+        // Verified Tahoe 25G332 AmdTtlServices::initialize(Input*):
+        // input+0x10 is icmCallbacks (NULL from Accel); ttlServices+0x578 (1400) must be non-NULL.
+        auto *inIcm = *reinterpret_cast<void *const *>(static_cast<const uint8_t *>(input) + 0x10);
+        auto **svcIcm = reinterpret_cast<void **>(static_cast<uint8_t *>(ttlServices) + 0x578);
+        if (inIcm == nullptr && *svcIcm == nullptr) {
+            *svcIcm = &gTtlIcmCallbacks;
+        }
+    }
+
+    IOReturn rc = orig(ttlServices, input);
+    IOLog("GarnetAPU: ttl initialize rc=0x%x\n", static_cast<unsigned>(rc));
     return rc;
 }
 
@@ -271,6 +330,11 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
             "_create_discovery_tbl",
             reinterpret_cast<mach_vm_address_t>(hookCreateDiscoveryTbl),
             &gOrgCreateDiscTbl, nullptr, nullptr, 0, GapuHookTier::Core, "ipdisc"
+        },
+        {
+            "__ZN14AmdTtlServices10initializeEP30_TtlLibraryInitializationInput",
+            reinterpret_cast<mach_vm_address_t>(hookTtlInitialize),
+            &gOrgTtlInitialize, nullptr, nullptr, 0, GapuHookTier::Core, "ttl-icm"
         },
     };
     GapuResolveSummary summary {};
