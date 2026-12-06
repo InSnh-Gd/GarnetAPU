@@ -93,6 +93,8 @@ IOLock            *gWaitLock         = nullptr;
 int                gWaitEvent        = 0;
 bool               gSettled          = false;
 bool               gArmed            = false;
+thread_call_t      gRegCall          = nullptr;
+uint32_t           gPendingSlots     = 0u;
 
 const OSMetaClass *gFbParentMeta     = nullptr;
 const uintptr_t   *gFbParentVt       = nullptr;
@@ -814,13 +816,47 @@ bool verifySlotAnchor(KernelPatcher &patcher, size_t ioGfxIdx, const char *sym,
     return true;
 }
 
+void lateBindRegisterCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
+    if (lookupMetaClass("AMDGarnetAPUFramebuffer") != nullptr) {
+        SYSLOG("gapu", "[fb-latebind] AMDGarnetAPUFramebuffer already registered — standing down");
+        notifySettled(false);
+        return;
+    }
+    if (!gFbParentMeta || gInstanceBytes == 0u) {
+        notifySettled(false);
+        return;
+    }
+
+    // Invoked asynchronously from thread_call outside XNU's sKextLock (never inside onKextLoad).
+    void *modHandle = OSMetaClass::preModLoad(GAPU_PLUGIN_BUNDLE_ID);
+    if (!modHandle) {
+        SYSLOG("gapu", "[fb-latebind] OSMetaClass::preModLoad failed");
+        notifySettled(false);
+        return;
+    }
+    gFbLeafMeta = new (gFbMetaStorage) GapuLateMetaClass(
+        "AMDGarnetAPUFramebuffer", gFbParentMeta, gInstanceBytes, &lateFbAlloc);
+    const IOReturn kr = OSMetaClass::postModLoad(modHandle);
+    if (kr != kIOReturnSuccess) {
+        gFbLeafMeta = nullptr;
+        SYSLOG("gapu", "[fb-latebind] OSMetaClass::postModLoad failed (0x%x)", kr);
+        notifySettled(false);
+        return;
+    }
+
+    SYSLOG("gapu", "[fb-latebind] armed Full-SIP runtime AMDGarnetAPUFramebuffer (parent=0x%x total=0x%x slots=%u)",
+           gFbParentClassSz, gInstanceBytes, gPendingSlots);
+    notifySettled(true);
+}
+
 } // namespace
 
 namespace GapuFbLateBind {
 
 bool init() {
     gWaitLock = IOLockAlloc();
-    return gWaitLock != nullptr;
+    gRegCall  = thread_call_allocate(&lateBindRegisterCallback, nullptr);
+    return gWaitLock != nullptr && gRegCall != nullptr;
 }
 
 void signalUnavailable() {
@@ -1006,27 +1042,17 @@ bool onIOGraphicsLoaded(KernelPatcher &patcher, size_t ioGfxIndex) {
     gFbParentClassSz = parentSz;
     gExtraOffset     = (parentSz + 15u) & ~15u;
     gInstanceBytes   = gExtraOffset + static_cast<uint32_t>(sizeof(GapuLateFbExtra));
+    gPendingSlots    = nslots;
 
-    // Register AMDGarnetAPUFramebuffer OSMetaClass cleanly under XNU's serialized pre/postModLoad.
-    void *modHandle = OSMetaClass::preModLoad(GAPU_PLUGIN_BUNDLE_ID);
-    if (!modHandle) {
-        SYSLOG("gapu", "[fb-latebind] OSMetaClass::preModLoad failed");
+    // Defer OSMetaClass::preModLoad/postModLoad off onKextLoad so we never re-enter
+    // XNU's kext/metaclass locks while OSKext::load holds sKextLock.
+    if (!gRegCall) {
         notifySettled(false);
         return false;
     }
-    gFbLeafMeta = new (gFbMetaStorage) GapuLateMetaClass(
-        "AMDGarnetAPUFramebuffer", liveFbMeta, gInstanceBytes, &lateFbAlloc);
-    const IOReturn kr = OSMetaClass::postModLoad(modHandle);
-    if (kr != kIOReturnSuccess) {
-        gFbLeafMeta = nullptr;
-        SYSLOG("gapu", "[fb-latebind] OSMetaClass::postModLoad failed (0x%x)", kr);
-        notifySettled(false);
-        return false;
-    }
-
-    SYSLOG("gapu", "[fb-latebind] armed Full-SIP runtime AMDGarnetAPUFramebuffer (parent=0x%x total=0x%x slots=%u)",
-           parentSz, gInstanceBytes, nslots);
-    notifySettled(true);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(gRegCall, deadline);
     return true;
 }
 

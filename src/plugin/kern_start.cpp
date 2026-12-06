@@ -147,9 +147,11 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
                   GapuGcGolden::installHWLibsHooks(patcher, index);
         if (ok) {
             (void)GapuVcn3::installHWLibsHooks(patcher, index);
+            IOLog("GarnetAPU: hooked AMDRadeonX6000HWLibs\n");
         } else {
             GapuPciOwner::setGlobalCoreFailed();
             GapuFbLateBind::signalUnavailable();
+            IOLog("GarnetAPU: CORE AMDRadeonX6000HWLibs hook failed — disarming fail-closed\n");
             SYSLOG("gapu", "CORE AMDRadeonX6000HWLibs hook failed — disarming fail-closed");
         }
         GapuModePolicy::signalHWLibsReady(ok);
@@ -161,7 +163,10 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         if (!GapuIpDiscovery::installHWServicesHooks(patcher, index)) {
             GapuPciOwner::setGlobalCoreFailed();
             GapuFbLateBind::signalUnavailable();
+            IOLog("GarnetAPU: CORE AMDRadeonX6000HWServices hook failed — disarming fail-closed\n");
             SYSLOG("gapu", "CORE AMDRadeonX6000HWServices hook failed — disarming fail-closed");
+        } else {
+            IOLog("GarnetAPU: hooked AMDRadeonX6000HWServices\n");
         }
         return;
     }
@@ -171,7 +176,10 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         if (!GapuIpDiscovery::installAppleFramebufferDeclineHooks(patcher, index)) {
             GapuPciOwner::setGlobalCoreFailed();
             GapuFbLateBind::signalUnavailable();
+            IOLog("GarnetAPU: CORE AMDRadeonX6000Framebuffer decline hook failed — disarming fail-closed\n");
             SYSLOG("gapu", "CORE AMDRadeonX6000Framebuffer decline hook failed — disarming fail-closed");
+        } else {
+            IOLog("GarnetAPU: hooked AMDRadeonX6000Framebuffer decline\n");
         }
         return;
     }
@@ -181,12 +189,14 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         if (!GapuIgpuIdentity::installX6000Hooks(patcher, index)) {
             GapuPciOwner::setGlobalCoreFailed();
             GapuFbLateBind::signalUnavailable();
+            IOLog("GarnetAPU: CORE AMDRadeonX6000 hook failed — disarming fail-closed\n");
             SYSLOG("gapu", "CORE AMDRadeonX6000 hook failed — disarming fail-closed");
             return;
         }
         (void)GapuGcGolden::installX6000Hooks(patcher, index);
         (void)GapuSharedRam::installX6000Hooks(patcher, index);
         (void)GapuVcn3::installX6000Hooks(patcher, index);
+        IOLog("GarnetAPU: hooked AMDRadeonX6000\n");
         return;
     }
 

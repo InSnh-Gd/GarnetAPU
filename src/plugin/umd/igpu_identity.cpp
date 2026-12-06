@@ -58,6 +58,7 @@ bool hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
     const bool ok = orig(accel, pci);
     GapuIpDiscovery::leaveOwnedScope();
 
+    IOLog("GarnetAPU: createHWInterface ok=%d\n", ok ? 1 : 0);
     if (ok && accel != nullptr) {
         void *hwIface = *reinterpret_cast<void **>(static_cast<uint8_t *>(accel) + kAccelHwIfaceOffset);
         if (hwIface != nullptr) {
