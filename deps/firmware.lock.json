@@ -1,39 +1,41 @@
 {
   "schema_version": 1,
   "upstream_repo": "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git",
-  "license_file": "LICENSE.amdgpu",
-  "commit": "PENDING_PIN_ON_FIRST_FETCH",
+  "tag": "20261124",
+  "commit": "c46910a4cbd8332ac45205424c5383dfbcb99ac5",
+  "license_file": "LICENSES/LICENSE.amdgpu",
+  "license_sha256": "572872598565dc3513470de971a32bf9db301f47afeef3636345eadae33b2eee",
   "profiles": {
     "gc_10_3_6": {
       "description": "AMD Radeon 610M — Raphael / Dragon Range (1002:164E) and Granite Ridge / Fire Range (1002:13C0)",
       "files": [
-        { "path": "amdgpu/gc_10_3_6_ce.bin", "role": "gc_ce", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_6_pfp.bin", "role": "gc_pfp", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_6_me.bin", "role": "gc_me", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_6_mec.bin", "role": "gc_mec", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_6_mec2.bin", "role": "gc_mec2", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_6_rlc.bin", "role": "gc_rlc", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/psp_13_0_5_toc.bin", "role": "psp_toc", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/psp_13_0_5_ta.bin", "role": "psp_ta", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/sdma_5_2_6.bin", "role": "sdma", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/vcn_3_1_2.bin", "role": "vcn", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/dcn_3_1_5_dmcub.bin", "role": "dmcub", "sha256": "PENDING_FETCH" }
+        { "path": "amdgpu/gc_10_3_6_ce.bin", "role": "gc_ce", "size": 263296, "sha256": "ed5fe8488d16ecc0923ff34afe8aa67177d5e1f3242e1de48ef1643b263ba33b" },
+        { "path": "amdgpu/gc_10_3_6_pfp.bin", "role": "gc_pfp", "size": 263424, "sha256": "042f5d2d223aac6a62b500a47d0d0bf33984200110da0ffca4fe5df9a96571c0" },
+        { "path": "amdgpu/gc_10_3_6_me.bin", "role": "gc_me", "size": 263424, "sha256": "776d2299bc4f3abffd4a7999f5a21a4e38aced8b6b4c199a83610dbabf08176d" },
+        { "path": "amdgpu/gc_10_3_6_mec.bin", "role": "gc_mec", "size": 268592, "sha256": "7003c4a77537e9edaf67064104cd9371fac38a84f71f948349140b28d3c210e8" },
+        { "path": "amdgpu/gc_10_3_6_mec2.bin", "role": "gc_mec2", "size": 268592, "sha256": "7003c4a77537e9edaf67064104cd9371fac38a84f71f948349140b28d3c210e8" },
+        { "path": "amdgpu/gc_10_3_6_rlc.bin", "role": "gc_rlc", "size": 177104, "sha256": "acfbac75c0dcfbfe40e222640ef17eb3dc8d206d30bc3863f275f2dd1cb132a5" },
+        { "path": "amdgpu/psp_13_0_5_toc.bin", "role": "psp_toc", "size": 1792, "sha256": "2dfcc2b4d6b7f072a471da3852164560ae709bb563626997c41ef1ef17588bbe" },
+        { "path": "amdgpu/psp_13_0_5_ta.bin", "role": "psp_ta", "size": 246784, "sha256": "0b7fc5a0bea6e3559df9791a57ae5a648ec6246679f8f8a6bc27defb2aa7a75e" },
+        { "path": "amdgpu/sdma_5_2_6.bin", "role": "sdma", "size": 34048, "sha256": "3a163db00eb7e4752be8adbd61cf7dd8f08d924e59a6f798ced7dfcd89f340ed" },
+        { "path": "amdgpu/vcn_3_1_2.bin", "role": "vcn", "size": 575056, "sha256": "31176d1a359aad08d462895eb02184b5d36c8d7570afc380ec889a9c7ffe8cb4" },
+        { "path": "amdgpu/dcn_3_1_5_dmcub.bin", "role": "dmcub", "size": 239648, "sha256": "035015964e5a33514201b50f43cc0643550cbee811be20da9f5e31ef6f405d76" }
       ]
     },
     "gc_10_3_7": {
       "description": "AMD Radeon 610M — Mendocino (1002:1506)",
       "files": [
-        { "path": "amdgpu/gc_10_3_7_ce.bin", "role": "gc_ce", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_7_pfp.bin", "role": "gc_pfp", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_7_me.bin", "role": "gc_me", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_7_mec.bin", "role": "gc_mec", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_7_mec2.bin", "role": "gc_mec2", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/gc_10_3_7_rlc.bin", "role": "gc_rlc", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/psp_13_0_8_toc.bin", "role": "psp_toc", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/psp_13_0_8_ta.bin", "role": "psp_ta", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/sdma_5_2_7.bin", "role": "sdma", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/yellow_carp_vcn.bin", "role": "vcn", "sha256": "PENDING_FETCH" },
-        { "path": "amdgpu/dcn_3_1_6_dmcub.bin", "role": "dmcub", "sha256": "PENDING_FETCH" }
+        { "path": "amdgpu/gc_10_3_7_ce.bin", "role": "gc_ce", "size": 263296, "sha256": "50415ecc31306104d3f8bf1c19fc7680e1b478f85a48445b4d02ba8dca5576de" },
+        { "path": "amdgpu/gc_10_3_7_pfp.bin", "role": "gc_pfp", "size": 263424, "sha256": "3ae29aac3f424f7de97f82ce7158beba69509afb2dcbf1a428dc315df474a524" },
+        { "path": "amdgpu/gc_10_3_7_me.bin", "role": "gc_me", "size": 263424, "sha256": "9eb0b56e9bcc9dad5d53437b162226fcb37e5df102832260f1232832f3658edf" },
+        { "path": "amdgpu/gc_10_3_7_mec.bin", "role": "gc_mec", "size": 268160, "sha256": "ee58a523375bcf5b89400b32b801f95e182b632a26bce4f2bed5c07928d486dc" },
+        { "path": "amdgpu/gc_10_3_7_mec2.bin", "role": "gc_mec2", "size": 268160, "sha256": "ee58a523375bcf5b89400b32b801f95e182b632a26bce4f2bed5c07928d486dc" },
+        { "path": "amdgpu/gc_10_3_7_rlc.bin", "role": "gc_rlc", "size": 177088, "sha256": "a02585ebe3b36d942e883057119572d9497600c52fc65b8a523487eb65d874f2" },
+        { "path": "amdgpu/psp_13_0_8_toc.bin", "role": "psp_toc", "size": 1792, "sha256": "d1cde732906d11bca2b8d7df3c3d4bcb5696501f7e570ceab8504a79dc94962f" },
+        { "path": "amdgpu/psp_13_0_8_ta.bin", "role": "psp_ta", "size": 234496, "sha256": "13f92bd6d923849da20a5183cff0d3db6cd6e7c5214833c9e254275fb1db4815" },
+        { "path": "amdgpu/sdma_5_2_7.bin", "role": "sdma", "size": 34048, "sha256": "16fe80dc866b323e15a06f51646ef0f036878ad34da66921fcdb8167207d6b2b" },
+        { "path": "amdgpu/yellow_carp_vcn.bin", "role": "vcn", "size": 575056, "sha256": "31176d1a359aad08d462895eb02184b5d36c8d7570afc380ec889a9c7ffe8cb4" },
+        { "path": "amdgpu/dcn_3_1_6_dmcub.bin", "role": "dmcub", "size": 215568, "sha256": "4bb41cc282d4817b33a62d4bc5ed6787a097a171fd5558498c6f0bc39db7552a" }
       ]
     }
   }
