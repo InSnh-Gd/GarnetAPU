@@ -131,6 +131,52 @@ static void test_mode_and_gva_arbitration(void) {
     env.vcn_healthy = false;
     env.requested_gva = GAPU_REQ_GVA_PREFER;
     assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_OFF);
+
+    /* Full-SIP BootKC runtime FB (zero AuxKC) resolves Mode 2 & Mode 3 cleanly (D20). */
+    memset(&env, 0, sizeof(env));
+    env.vcn_healthy = true;
+    env.bootkc_fb_present = true;
+    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
+    assert(!gapu_should_quiesce_gop(&env, GAPU_MODE_VFB));
+
+    /* NullMoth nmhybrid=1 (NMGopFB active): force Mode 1 headless and skip GOP quiesce! */
+    env.nvidia_pci_present = true;
+    env.nmhybrid_gopfb_active = true;
+    env.phase1b_display_enabled = true;
+    env.physical_sink_present = true;
+    env.requested_mode = GAPU_REQ_MODE_DISPLAY;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+    assert(!gapu_should_quiesce_gop(&env, GAPU_MODE_HEADLESS));
+
+    /* NullMoth disabled (-nvoff / nv_disable=1 / NullMothSafe.efi): fail over cleanly. */
+    env.boot_arg_nv_off = true;
+    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_DISPLAY);
+    env.phase1b_display_enabled = false;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
+    env.boot_arg_nv_off = false;
+    env.nmhybrid_gopfb_active = false;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+    assert(gapu_should_quiesce_gop(&env, GAPU_MODE_HEADLESS));
+
+    /* Zero-wear Full-SIP NVRAM watchdog state machine (D22). */
+    assert(gapu_watchdog_parse_count((const uint8_t *)" 1\n", 3u) == 1u);
+    assert(gapu_watchdog_parse_count((const uint8_t *)"2\0", 2u) == 2u);
+    assert(gapu_watchdog_parse_count((const uint8_t *)"123", 3u) == 0u);
+    assert(gapu_watchdog_parse_count((const uint8_t *)"abc", 3u) == 0u);
+    char wd_buf[8];
+    assert(gapu_watchdog_format_count(0u, wd_buf, sizeof(wd_buf)) == 1u && strcmp(wd_buf, "0") == 0);
+    assert(gapu_watchdog_format_count(2u, wd_buf, sizeof(wd_buf)) == 1u && strcmp(wd_buf, "2") == 0);
+    assert(gapu_watchdog_format_count(12u, wd_buf, sizeof(wd_buf)) == 2u && strcmp(wd_buf, "12") == 0);
+    assert(!gapu_watchdog_should_write_on_start(0u, false, false)); /* zero-wear healthy boot */
+    assert(gapu_watchdog_should_write_on_start(0u, true, false));   /* eager arm */
+    assert(gapu_watchdog_should_write_on_start(1u, false, false));  /* prior pending -> trip to 2 */
+    assert(!gapu_watchdog_should_write_on_start(2u, true, false));  /* already parked */
+    assert(!gapu_watchdog_is_parked(1u, false));
+    assert(gapu_watchdog_is_parked(2u, false));
+    assert(!gapu_watchdog_is_parked(2u, true));                     /* -gapunowatchdog bypass */
+    assert(gapu_watchdog_next_count(1u) == 2u);
 }
 
 static void test_vfct_parser(void) {

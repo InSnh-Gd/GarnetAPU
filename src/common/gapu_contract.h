@@ -66,11 +66,30 @@
 #define GAPU_ARG_NOVTRIM            "-gapunovtrim"
 #define GAPU_ARG_VTRIM_MB           "gapuvtrim"
 #define GAPU_ARG_NOUMD              "-gapunoumd"
+#define GAPU_ARG_UMD_BACKEND        "gapuumd"
+#define GAPU_ARG_NO_WATCHDOG        "-gapunowatchdog"
+#define GAPU_ARG_WATCHDOG_EAGER     "gapuwatchdog-eager"
+#define GAPU_ARG_NO_BOOTKC_FB       "-gapunobootkcfb"
 
-/* Coexistence boot arguments (read-only inspection) */
+/* Dedicated Full-SIP non-system vendor GUID NVRAM watchdog key (zero-wear, disjoint from Garnet) */
+#define GAPU_WATCHDOG_VENDOR_GUID   "47415055-6172-4E65-8061-707557646F67"
+#define GAPU_WATCHDOG_NVRAM_KEY     GAPU_WATCHDOG_VENDOR_GUID ":GarnetAPUBootWatchdog"
+
+/* Coexistence boot arguments & read-only NVRAM keys (Garnet RDNA 4 + NullMoth v3.2) */
 #define GAPU_ARG_GARNET_OFF         "-garnetoff"
+#define GAPU_ARG_GARNET_EQ          "garnet"
 #define GAPU_ARG_GARNET_GVA         "garnet-gva"
+#define GAPU_ARG_GARNET_VCN         "garnet-vcn"
+#define GAPU_ARG_GARNET_VT          "garnet-vt"
+#define GAPU_GARNET_WATCHDOG_KEY    "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
+
 #define GAPU_ARG_NV_OFF             "-nvoff"
+#define GAPU_ARG_NV_DISABLE         "nv_disable"
+#define GAPU_ARG_WEG_NOEGPU         "-wegnoegpu"
+#define GAPU_ARG_NV_FB              "nvfb"
+#define GAPU_ARG_NM_HYBRID          "nmhybrid"
+#define GAPU_ARG_NM_GOPFB_OFF       "-nmgopfboff"
+#define GAPU_NM_REMOVE_NVRAM_KEY    "nullmoth-remove"
 
 /* Framebuffer / AMDRadeonX6000 handshake properties */
 #define GAPU_PROP_ATY_FB_OFFSET     "ATY,fb_offset"
