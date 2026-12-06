@@ -1,0 +1,125 @@
+# Phase 0 Binary Audit — macOS 26 Tahoe (`25G332`) Kernel & Architecture Findings
+
+- **Date:** 2026-12-06
+- **Target Build Audited (Kernel):** x86_64 macOS 26 Tahoe (`25G332`) `SystemKernelExtensions.kc` & `BootKernelExtensions.kc`
+- **Status:** Kernel audit **COMPLETE** (settled `D9` Mechanism B vs A, `D10` 1-hop vs 2-hop hierarchy & AGDC selectors, `D8` kernel `populateAccelConfig` bits, and full `AMDRadeonX6000*` / `IOAcceleratorFamily2` symbol inventory). Userspace binary audit (`SPDisplaysReporter.spreporter`, `dyld_shared_cache` `AMDRadeonX6000MTLDriver` / `GLDriver` / `AMDRadeonVADriver2` / `AppleGVA`) is **PENDING** next online read-only capture via `tools/audit-userspace-macos.sh`.
+
+---
+
+## 1. Executive Rulings Settled by Disassembly
+
+### 1.1 Shared-RAM Architecture (`D9`): **Mechanism B Selected Over Mechanism A**
+
+Direct disassembly of `com.apple.kext.AMDRadeonX6000` and `com.apple.iokit.IOAcceleratorFamily2` proves **Mechanism B (Lazy System-RAM-Backed Invisible Upper VRAM)** is decisively cleaner, smaller, and safer than Mechanism A (`AMDAccelSysMemory` class redirection):
+
+1. **Native Split-VRAM Dual Allocator Already Built Into `AMDRadeonX6000_AMDHWMemory`:**
+   - `AMDHWMemory::initVRAMInfo()` stores:
+     - `+0x40`: `vram_total_size`
+     - `+0x48`: `vram_cpu_visible_size` (BAR0 CPU-visible window)
+     - `+0x50`: `vram_mc_base` (`fb_start`)
+     - `+0x60`: `vram_mc_base - info[3]`
+   - `AMDHWMemory::enableAllocations()` checks `if (vram_total_size != vram_cpu_visible_size)` and natively initializes **two `IOAccelMemoryAllocator2` pools**:
+     - `+0x68`: **CPU-visible lower VRAM** `[fb_start, fb_start + vram_cpu_visible_size)` — real BIOS UMA carveout (`512 MiB`). Scanout (`ATY,fb_offset`), GPUVM page tables (`allocVMBlock`), firmware metadata, and CPU-mappable allocations stay strictly here.
+     - `+0x70`: **GPU-only invisible upper VRAM** `[fb_start + vram_cpu_visible_size, fb_start + vram_total_size)` — e.g., `512 MiB .. 4 GiB+` (scaled to host DDR5 RAM). Apple's existing Small-BAR discrete Navi codepath never dereferences BAR0 CPU pointers into `+0x70`.
+   - `AMDGraphicsAccelerator::populateAccelConfig(IOAccelConfig*)` reads `hwMem->getTotalVRAM()` into `IOAccelConfig+0x20`, automatically raising Metal's working-set budget when `+0x40` reflects the virtual upper VRAM total.
+
+2. **Even Kernel SDMA Paging Uses GPUVM Page Tables (`AMDHWVMContext`), Not Flat VMID 0 Physical Addresses:**
+   - `AMDAccelResource::getPagingTask()` returns the resource's `IOAccelTask` (when GPUVM-enabled) or the accelerator's dedicated paging `AMDAccelTask` (`accel+0x1fc0`).
+   - `AMDAccelResource::zeroVidMemory()` submits SDMA operations against `IOAccelMemoryMap::getGPUAddress()` (`vtable +0x128`) mapped via `AMDAccelMemoryMap::commitIntoGPUPageTable()` → `AMDHWVMContext::mapVA()` → `AMDHWVMContext::mapVMPTE()`.
+
+3. **Minimal 4-Hook Surface for Mechanism B:**
+   - `AMDRadeonX6000_AMDHWMemory::initVRAMInfo()`: preserve `+0x48` = real BIOS UMA (`512 MiB`), set `+0x40` = configured virtual VRAM budget (disabled cleanly by `-gapunogtt`).
+   - `AMDRadeonX6000_AMDAccelVidMemory::{allocPhysical, deallocPhysical}`: when an allocated `AMDMemoryElement` lies in the upper invisible range (`>= fb_start + real_uma_size`), lazily wire DDR5 pages via `IOBufferMemoryDescriptor` + 44-bit `IODMACommand` (`< 16 TiB`); release & unwire on `deallocPhysical()`.
+   - `AMDRadeonX6000_AMDAccelVidMemory::getPhysicalSegment(offset, &segLen)`: for Mechanism-B-backed objects, return the wired DDR5 DMA physical segment with a private non-PA high-bit tag (bit 62, outside the 48-bit `0x0000FFFFFFFFF000ULL` PA field).
+   - `AMDRadeonX6000_AMDHWMemory::adjustVRAMAddress(addr)` + `AMDRadeonX6000_AMDGFX10VMM::getPTEValue(level, phys, flags, frag)`:
+     - `adjustVRAMAddress` passes bit-62-tagged addresses through untouched (skipping UMA `vram_base_offset` translation).
+     - `getPTEValue` (only 137 bytes; `flags` bits verified below) clears bit 62 and forces `VmMapFlags::SYSTEM (0x8) | VmMapFlags::SNOOPED (0x20)`, producing `PTE_VALID | PTE_SYSTEM | PTE_SNOOPED` (`0x7`) with the real 44-bit DDR5 physical address.
+   - **Verified `AMDGFX10VMM::getPTEValue` bit encoding (`25G332`):**
+     - `flags & 0x03` → PTE bits `[6:5]` (`READABLE | WRITEABLE`)
+     - `flags & 0x04` → PTE bit `4` (`EXECUTABLE`)
+     - `flags & 0x08` → PTE bit `1` (`PTE_SYSTEM`)
+     - `flags & 0x10` → `0` selects `MTYPE_UC (3 << 48)`, `1` selects `MTYPE_NC (0)`
+     - `flags & 0x20` → PTE bit `2` (`PTE_SNOOPED`)
+     - `flags & 0x100` → PTE bit `58` (`TMZ`)
+     - `frag & 0x1f` → PTE bits `[11:7]`
+   - **Verified `AMDGFX10HWGart::getEntryValue` (`25G332`):** `(phys & 0x0000FFFFFFFFF000ULL) | 0x3000000000077ULL`.
+   - **SNOOPED DCC Controls:**
+     - `AMDAccelResourceAddr2::shouldAllocScanoutDcc()` checks `accel + 0x1f24` bit 0 (returning `false` suppresses scanout DCC).
+     - `AMDAccelResourceAddr2::determineMaskMemoryAllocBytesForDccAddr2()` provides a single clean kill-switch if non-scanout system-RAM textures exhibit DCC compression artifacts during Phase 1A.
+   - **Tier-1 `vtrim` Safety Net Confirmed Present:** `IOAccelMemory::testAllEvent()` and `IOAccelMemory::pruneOrphanedMappings()` are exported in `com.apple.iokit.IOAcceleratorFamily2`.
+
+---
+
+### 1.2 Multi-Head Display Hierarchy (`D10`): **Must Use 1-Hop Controller → Framebuffer Topology**
+
+Disassembly of **both** `IOAccelDisplayMachine::init(IOGraphicsAccelerator2*)` (`IOAcceleratorFamily2`) and `AMDRadeonX6000_AMDHWDisplay::detectBuiltIn()` (`AMDRadeonX6000`) proves Apple's framebuffer discovery stops at **1 intermediate hop** below `IOPCIDevice`:
+
+- **Pass 1:** Iterates `IOPCIDevice->getChildIterator(gIOServicePlane)` and checks `child->copyClientWithCategory("IOFramebuffer")` (`vtable +0x420`) → `OSDynamicCast(IOFramebuffer, ...)`.
+- **Pass 2:** Iterates `IOPCIDevice->getClientIterator()`. If a client is not itself an `IOFramebuffer`, it walks **one** level of `client->getClientIterator()` and casts grandchildren to `IOFramebuffer` → calls `found_framebuffer(fb)`.
+- **Consequence:** A 2-hop IORegistry chain (`IOPCIDevice -> DisplayController -> DisplayHead -> IOFramebuffer`) would **fail discovery** in both `IOAccelDisplayMachine::init` and `AMDHWDisplay::detectBuiltIn`.
+- **Adopted 1-Hop Multi-Head Topology:**
+  - `AMDGarnetAPUDisplayController` attaches directly to `IOPCIDevice` with `IOMatchCategory = IOFramebuffer`, `IOProbeScore = 30000`, `IOPropertyMatch = { "GarnetAPUOwner": true }` (displacing `IONDRVFramebuffer` at `20000` cleanly and hosting AGDC).
+  - For each active head (`0` in Mode 2; `0..N` in Phase 1B Mode 3), `AMDGarnetAPUDisplayController` instantiates an internal C++ `GapuDisplayHead` state object and attaches **`AMDGarnetAPUFramebuffer` directly as its client/child** (`IOPCIDevice -> AMDGarnetAPUDisplayController -> AMDGarnetAPUFramebuffer[0..N]`).
+  - Pass 2 of both `IOAccelDisplayMachine::init` and `AMDHWDisplay::detectBuiltIn` discovers every head natively with zero extra IORegistry hop.
+
+#### Verified `AMDHWDisplay::getDisplayInfo()` Handshake Contract
+- Queries `iofb->getAttribute('wsaa' = 0x77736161, &val)` (optional).
+- Queries `iofb->getAttribute('amtr' = 0x616d7472, &val)`: returning `kIOReturnSuccess (0)` or `kIOReturnBadArgument (0xe00002d8)` sets the atomic-flip capability bit `0x100`.
+- Reads `ATY,fb_offset` (`OSData`, 8-byte `uint64_t`, must be non-zero inside minimal UMA floor) and `ATY,fb_size` (`OSData`, 4-byte `uint32_t`).
+- Queries `iofb->getAttributeForConnection(fbIndex, 'enab' = 0x656e6162, &val)`.
+
+#### Verified `AmdAgdcServices::vendor_doDeviceAttribute` Command Selectors
+Decoded directly from `AMDRadeonX6000Framebuffer` jump tables:
+- **Framebuffer / EDID (`0x0701..0x0707`):**
+  - `0x0701` `setFbOnline`
+  - `0x0704` `injectFbEvent`
+  - `0x0706` `setDPLinkConfigForFB`
+  - `0x0707` `setFbEdid`
+- **Link & Port (`0x0920..0x0928`):**
+  - `0x0920` `setMultiLinkConfig`
+  - `0x0921` `getLinkConfig` *(required minimal selector for CoreDisplay / SkyLight)*
+  - `0x0923` `registerLinkControl`
+  - `0x0925` `getPortStatus`
+  - `0x0926` `setAudioAssociation`
+  - `0x0927` `getCallbackCapabilities`
+  - `0x0928` `setDpSleepValue`
+- **Capabilities & Streams (`0x0975..0x0991`):**
+  - `0x0975` / `0x0976` `getAGDCDiagnoseInfoSize` / `getAGDCDiagnoseInfo`
+  - `0x0977` / `0x0978` `getScanoutResourceConfig`
+  - `0x0979` `getVrrCapability`
+  - `0x0980` `getGpuCapability` *(required minimal selector)*
+  - `0x0981` / `0x0985` `setStreamAssociation`, `0x0982` `getStreamRequest`, `0x0983` `i2cStreamAccess`, `0x0984` `getI2cCapabilities`, `0x0986` `getEdidFromStream`, `0x0987` `setStreamState`, `0x0988` `setDPLinkConfigForStream`, `0x0989` `releaseMultiLinkConfig`, `0x0991` `getDscCapability`.
+
+---
+
+### 1.3 Kernel iGPU Semantics (`D8`) & `populateAccelConfig`
+
+Disassembly of `AMDRadeonX6000_AMDGraphicsAccelerator::populateAccelConfig(IOAccelConfig*)` verified:
+- Reads `"CFG_USE_DPT"` from `IOPCIDevice` and publishes `IOAccelDisplayPipeCapabilities` (`DisplayPipeSupported`, `TransactionsSupported`).
+- **Native `"headless"` property support:** Reads `OSBoolean` `"headless"` from `IOPCIDevice`; when true, sets bit **`0x800`** (`isHeadless`) in `config->configBits` (`+0x8`) **without any binary patch**.
+- **Low-power bit:** ORs `0x30804200` into `config->configBits` (`+0x8`); setting bit `0x400` (`0x30804600`) in a post-hook on `populateAccelConfig` exposes `MTLDevice.isLowPower = YES` cleanly for our owned 610M instance only.
+- **Working-set / VRAM budget:** Writes `hwMem->getTotalVRAM()` to `config+0x20` and `0xc00000000` (48 GiB VA cap) to `config+0x58`.
+
+---
+
+## 2. Verified macOS 26 Tahoe (`25G332`) Kernel Symbol Corrections
+
+All Phase 0/1A symbols were verified directly against Mach-O `LC_FILESET_ENTRY` + `LC_SYMTAB` in `SystemKernelExtensions.kc` and `BootKernelExtensions.kc`:
+
+| Module | Key Verified Symbols | Notable Tahoe `25G332` Findings |
+|---|---|---|
+| **`BootKernelExtensions.kc` (XNU / IOPCIFamily)** | `_cs_validate_page`, `_cs_validate_range`, `IOPCIDevice::extendedConfigRead{8,16,32}`, `IODTNVRAM`, `AppleACPIPlatformExpert` | All present for stock-AMFI-safe UMD patching, per-device PCI hooks, and ACPI `VFCT` extraction. |
+| **`AMDRadeonX6000HWServices`** | `AMDRadeonX6000_AMDRadeonHWServicesNavi::getMatchProperty()`, `AMDRadeonX6000_AMDRadeonHWServicesSWIP::{start,createTtlInterface}` | Exact HWLibs plugin selection hook point. |
+| **`AMDRadeonX6000HWLibs`** | `_ttl_initialize`, `_ttlSetDeviceCapabilityEntry`, `_IpiGetDiscoveryInfo`, `_gc_get_hw_version`, `_psp_asic_type_init`, `_psp_cmd_km_submit`, `_smu_{sw,hw}_{init,exit}`, `_Phw_SwSmu_PowerGateVcn`, `_Phw_CommonDynamicState_ApplyClocksAdjustRules`, `_PEM_ExcuteEventChain`, `_pcie_ip_sw_init`, `_vm_10_3_3_hw_init`, `_vm_10_1_get_uma_physical_fb_offset`, `_gc_10_3_1_initialize_utcl2_bypass_groups`, `_gc_10_1_cp_dma_copy`, `_mmhub_2_3_0_initialize_registers`, `_sdma_5_2_3_ucode`, `_gc_10_3_4_*` (17 syms), `AmdTtlServices::getFirmware` | **23/23** target symbols confirmed present. |
+| **`AMDRadeonX6000`** | `AMDGraphicsAccelerator::{populateAccelConfig,createHWInterface,fillGartParameters}`, `AMDRTHardware::getHWChannel`, `AMDHardware::getHWChannel`, `AMDHWDisplay::{init,getDisplayInfo,detectBuiltIn,getDisplayPipeTransactionFlip}`, `AMDHWMemory::{init,initVRAMInfo,enableAllocations,allocateLargeBlocks,allocateNonContiguous,adjustVRAMAddress}`, `AMDAccelVidMemory::{allocPhysical,deallocPhysical,getPhysicalSegment}`, `AMDGFX10VMM::{getPDEValue,getPTEValue}`, `AMDGFX10HWGart::getEntryValue`, **`AMDMMHub_2_1_1::fillVMRegisters`** (+ `2_1_0`, `2_0_0`), `AMDNavi23Hardware::collect_stb`, `AMDAccelEventMachine::waitForStamp`, `AMDAccelResourceAddr2::shouldAllocScanoutDcc` | **Important correction:** Navi 23 (`0x73FF`) instantiates **`AMDMMHub_2_1_1`** (not `AMDMMHub_2_0_0`); Phase 1A MMHUB 2.3/2.4 remap must hook `AMDMMHub_2_1_1::fillVMRegisters` (and guard `2_0_0`/`2_1_0` if reached). |
+| **`AMDRadeonX6000Framebuffer`** | `AMDRadeonX6000_AmdGpuWrangler`, `AMDRadeonX6000_AmdRadeonFramebuffer::start(IOService*)`, `AMDRadeonX6000_AmdAgdcServices::vendor_doDeviceAttribute` | Selective decline on `GarnetAPUOwner` devices leaves coexisting GPUs untouched. |
+| **`IOAcceleratorFamily2`** | `IOAccelMemory::{testAllEvent,pruneOrphanedMappings}`, `IOAccelDisplayMachine::{init,found_framebuffer}`, `IOGraphicsAccelerator2::initializeConfigStructure` | Confirmed 1-hop display discovery and `vtrim` reclamation symbols. |
+
+---
+
+## 3. Remaining Userspace Audit Items (Pending Online Tahoe 26 Capture)
+
+Run `tools/audit-userspace-macos.sh` on an online macOS 26 Tahoe host (read-only) to close the remaining userspace checklist:
+1. **`SPDisplaysReporter.spreporter`:** Disassemble pure-IORegistry keys governing `spdisplays_builtin` (`Bus: Built-In`) and `spdisplays_vram_shared` (`VRAM (Dynamic, Max)`).
+2. **`AMDRadeonX6000MTLDriver` / `AMDRadeonX6000GLDriver` / `AMDRadeonVADriver2` (in `dyld_shared_cache_x86_64h`):** Verify exact x86_64 prologue/byte pattern of `Gfx10Lib::HwlComputePipeBankXor` under stock AMFI, `MTLDevice` properties (`isLowPower`, `location`, `recommendedMaxWorkingSetSize`, and `newTextureWithDescriptor:` validation for opt-in `hasUnifiedMemory`), and `AVD_CreateAVDAccelerator`.
+3. **`AppleGVA.framework`:** Verify Tahoe 26 Board-ID/router gate for automatic `gapugva=auto|prefer` routing.
