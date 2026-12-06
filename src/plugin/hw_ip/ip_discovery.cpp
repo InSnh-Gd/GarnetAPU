@@ -5,6 +5,7 @@
 #include "gapu_contract.h"
 #include "gapu_ip_norm.h"
 #include "gapu_ipdisc.h"
+#include "ih52_icm.hpp"
 #include "mode_policy.hpp"
 #include "resolver.hpp"
 
@@ -45,41 +46,10 @@ mach_vm_address_t gOrgWranglerProbe    = 0;
 mach_vm_address_t gOrgAppleFbStart     = 0;
 
 // Verified Tahoe 25G332 AMDRadeonX6000HWLibs AmdTtlServices::icmRegisterInterrupt /
-// icmUnregisterInterrupt callback table at AmdTtlServices + 0x578 (1400).
-// Normally pre-registered by AmdRadeonController before AMDRadeonX6000 calls TTL::initialize();
-// since GarnetAPU declines Apple's framebuffer controller, provide safe ICM callbacks on 610M.
-struct GapuTtlIcmCallbacks {
-    void *ctx;
-    IOReturn (*registerInterrupt)(void *ctx, const void *in, void **out);
-    IOReturn (*unregisterInterrupt)(void *ctx, void *const *in);
-};
-
-uint32_t gTtlIcmDummyToken = 0x47415055u;
-uint32_t gTtlIcmLogCount   = 0u;
-uint32_t gTtlIcmOffset     = 0u;
+// icmUnregisterInterrupt callback table at AmdTtlServices + probed offset (+0x578 on 25G332).
+// Wired to GapuIh52Icm (real MIT IH 5.2 hardware ICM, or stub fallback on -gapunoih).
+uint32_t               gTtlIcmOffset = 0u;
 gapu_ipconfig_layout_t gIpCfgLayout {};
-
-IOReturn ttlIcmRegisterInterrupt(void * /*ctx*/, const void *in, void **out) {
-    if (gTtlIcmLogCount < 8u) {
-        gTtlIcmLogCount++;
-        uint32_t src = in ? *reinterpret_cast<const uint32_t *>(in) : 0u;
-        IOLog("GarnetAPU: ttl icmRegisterInterrupt src=%u\n", src);
-    }
-    if (out) {
-        *out = &gTtlIcmDummyToken;
-    }
-    return kIOReturnSuccess;
-}
-
-IOReturn ttlIcmUnregisterInterrupt(void * /*ctx*/, void *const * /*in*/) {
-    return kIOReturnSuccess;
-}
-
-GapuTtlIcmCallbacks gTtlIcmCallbacks = {
-    &gTtlIcmDummyToken,
-    ttlIcmRegisterInterrupt,
-    ttlIcmUnregisterInterrupt,
-};
 
 bool isProviderOwnedByGarnetApu(IOService *provider) {
     if (!provider) {
@@ -189,11 +159,13 @@ IOReturn hookTtlInitialize(void *ttlServices, void *input) {
     }
 
     if (ttlServices != nullptr && input != nullptr && gTtlIcmOffset != 0u) {
+        // Start real MIT IH 5.2 hardware ICM (or stub fallback under -gapunoih) before TTL registers IRQs.
+        (void)GapuIh52Icm::startForDevice(*rec);
         // input+0x10 is icmCallbacks (NULL from Accel); ttlServices+gTtlIcmOffset must be non-NULL.
         auto *inIcm = *reinterpret_cast<void *const *>(static_cast<const uint8_t *>(input) + 0x10);
         auto **svcIcm = reinterpret_cast<void **>(static_cast<uint8_t *>(ttlServices) + gTtlIcmOffset);
         if (inIcm == nullptr && *svcIcm == nullptr) {
-            *svcIcm = &gTtlIcmCallbacks;
+            *svcIcm = GapuIh52Icm::getIcmCallbacks(rec);
         }
     }
 
@@ -264,7 +236,7 @@ namespace GapuIpDiscovery {
 bool init() {
     gScopeLock = IOLockAlloc();
     memset(gScopes, 0, sizeof(gScopes));
-    return gScopeLock != nullptr;
+    return gScopeLock != nullptr && GapuIh52Icm::init();
 }
 
 void enterOwnedScope(GapuDeviceRecord *rec) {

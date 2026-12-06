@@ -5,6 +5,7 @@
 #include "ip_discovery.hpp"
 #include "mode_policy.hpp"
 #include "resolver.hpp"
+#include "smu13.hpp"
 
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
@@ -12,26 +13,45 @@
 
 namespace {
 
-// Verified GFX10.3 GC/SDMA register dword offsets relative to IP Discovery seg0 base.
-constexpr uint32_t kRegGcGbAddrConfig      = 0x263Eu;
-constexpr uint32_t kRegGcGl2cAddrMatchMask = 0x16ACu;
-constexpr uint32_t kRegGcMcVmFbOffset      = 0x16E7u;
-constexpr uint32_t kRegSdma0GbAddrConfig   = 0x0044u;
+// Verified GFX10.3 GC/SDMA/MMHUB register dword offsets relative to IP Discovery segment bases.
+constexpr uint32_t kRegGcGbAddrConfig            = 0x263Eu;
+constexpr uint32_t kRegGcGl2cAddrMatchMask       = 0x16ACu;
+constexpr uint32_t kRegGcMcVmFbOffset            = 0x16E7u;
+constexpr uint32_t kRegSdma0GbAddrConfig         = 0x0044u;
+constexpr uint32_t kRegMmhubL1TlbCntl            = 0x08F3u; // relative to mmhubSeg1Base
+constexpr uint32_t kMmhubL1TlbCntlEnableAdmBit   = (1u << 6); // ENABLE_ADVANCED_DRIVER_MODEL
+
+// Verified AMDRadeonX6000 eAMD_HW_ENGINE_TYPE values for SDMA0 / SDMA1.
+constexpr uint32_t kHwEngineSdma0                = 1u;
+constexpr uint32_t kHwEngineSdma1                = 2u;
+
+// Verified Tahoe 25G332 AMDRadeonX6000_AMDAccelCPContext::init member offsets.
+constexpr size_t   kCpCtxHwOffset                = 0x10u;
+constexpr size_t   kCpCtxAccelOffset             = 0x30u;
 
 using VmHwInitFn       = uint32_t (*)(void *vmCtx);
 using VmGetUmaFbOffFn  = uint32_t (*)(void *vmCtx);
 using Utcl2BypassFn    = void (*)(void *vmCtx);
 using PcieIpSwInitFn   = uint32_t (*)(void *pcieCtx, void *arg1);
+using MmhubInitRegsFn  = void (*)(void *vmCtx);
+using PspFullResetFn   = uint32_t (*)(void *pspCtx, void *arg1);
 using CollectStbFn     = bool (*)(void *hw, void *stbInfo);
 using PrefSwizzleFn    = uint32_t (*)(void *alignMgr, const void *surfIn);
+using GetHwChannelFn   = void *(*)(void *hw, uint32_t engine, uint32_t ring);
+using SetGpuRestartFn  = void (*)(void *cpCtx);
 
 mach_vm_address_t gOrgVm1033HwInit     = 0;
 mach_vm_address_t gOrgVmGetUmaFbOffset = 0;
 mach_vm_address_t gOrgUtcl2Bypass      = 0;
 mach_vm_address_t gOrgPcieIpSwInit     = 0;
+mach_vm_address_t gOrgMmhub230InitRegs = 0;
+mach_vm_address_t gOrgPspFullAsicReset = 0;
 mach_vm_address_t gOrgCollectStb       = 0;
 mach_vm_address_t gOrgPrefSwizzle2     = 0;
+mach_vm_address_t gOrgGetHwChannel     = 0;
+mach_vm_address_t gOrgSetGpuRestart    = 0;
 uint32_t          gVmFbOffset          = 0;
+uint32_t          gSdmaRemapLogCount   = 0;
 
 uint32_t hookVm1033HwInit(void *vmCtx) {
     auto orig = reinterpret_cast<VmHwInitFn>(gOrgVm1033HwInit);
@@ -39,6 +59,7 @@ uint32_t hookVm1033HwInit(void *vmCtx) {
     if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
         if (rc == 0u) {
             GapuGcGolden::applyGoldenRegisters(*rec);
+            GapuGcGolden::applyMmhubAdmBit(*rec);
         }
     }
     return rc;
@@ -80,6 +101,25 @@ uint32_t hookPcieIpSwInit(void *pcieCtx, void *arg1) {
     return reinterpret_cast<PcieIpSwInitFn>(gOrgPcieIpSwInit)(pcieCtx, arg1);
 }
 
+void hookMmhub230InitRegisters(void *vmCtx) {
+    reinterpret_cast<MmhubInitRegsFn>(gOrgMmhub230InitRegs)(vmCtx);
+    if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
+        GapuGcGolden::applyMmhubAdmBit(*rec);
+    }
+}
+
+uint32_t hookPspFullAsicReset(void *pspCtx, void *arg1) {
+    auto orig = reinterpret_cast<PspFullResetFn>(gOrgPspFullAsicReset);
+    uint32_t rc = orig(pspCtx, arg1);
+    if (rc == 0u) {
+        if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
+            IOLog("GarnetAPU: [gc] post-PSP full ASIC reset — replaying 610M golden state\n");
+            GapuGcGolden::replayPostResetState(*rec);
+        }
+    }
+    return rc;
+}
+
 bool hookCollectStb(void *hw, void *stbInfo) {
     if (GapuPciOwner::findByHw(hw) != nullptr || GapuIpDiscovery::currentOwnedDevice() != nullptr) {
         // Prevent 40s WindowServer hang-recovery deadlock on APU without discrete STB FIFO.
@@ -112,6 +152,41 @@ uint32_t hookGetPreferredSwizzleMode2(void *alignMgr, const void *surfIn) {
     case 26u: return 10u;                     // 64KB_D_X -> 64KB_D
     case 27u: return isDisplay ? 10u : 9u;    // 64KB_R_X -> 64KB_D / 64KB_S
     default:  return sw;
+    }
+}
+
+void *hookGetHwChannel(void *hw, uint32_t engine, uint32_t ring) {
+    auto orig = reinterpret_cast<GetHwChannelFn>(gOrgGetHwChannel);
+    if (engine == kHwEngineSdma1 && hw != nullptr && GapuPciOwner::findByHw(hw) != nullptr) {
+        // 610M has a single SDMA 5.2.x instance (SDMA0); remap SDMA1 requests to SDMA0.
+        if (gSdmaRemapLogCount < 4u) {
+            gSdmaRemapLogCount++;
+            SYSLOG("gapu", "[gc] remapped SDMA1 (engine=2) -> SDMA0 (engine=1) ring=%u", ring);
+        }
+        engine = kHwEngineSdma0;
+    }
+    return orig(hw, engine, ring);
+}
+
+void hookSetGpuRestart(void *cpCtx) {
+    reinterpret_cast<SetGpuRestartFn>(gOrgSetGpuRestart)(cpCtx);
+    if (!cpCtx) {
+        return;
+    }
+    auto *bytes = static_cast<uint8_t *>(cpCtx);
+    void *hw    = *reinterpret_cast<void **>(bytes + kCpCtxHwOffset);
+    void *accel = *reinterpret_cast<void **>(bytes + kCpCtxAccelOffset);
+
+    GapuDeviceRecord *rec = GapuPciOwner::findByHw(hw);
+    if (!rec) {
+        rec = GapuPciOwner::findByAccel(accel);
+    }
+    if (!rec) {
+        rec = GapuIpDiscovery::currentOwnedDevice();
+    }
+    if (rec) {
+        IOLog("GarnetAPU: [gc] setGPURestart — replaying 610M golden state + MMHUB ADM + DisallowGfxOff\n");
+        GapuGcGolden::replayPostResetState(*rec);
     }
 }
 
@@ -152,6 +227,29 @@ void applyGoldenRegisters(GapuDeviceRecord &rec) {
            rec.profile->gb_addr_config, rec.profile->gl2c_addr_match_mask);
 }
 
+void applyMmhubAdmBit(GapuDeviceRecord &rec) {
+    if (!rec.ipDiscReady || rec.mmhubSeg1Base == 0u) {
+        return;
+    }
+    const uint32_t l1TlbByteOff = (rec.mmhubSeg1Base + kRegMmhubL1TlbCntl) * 4u;
+    uint32_t val = 0u;
+    if (!GapuPciOwner::readMmio32(rec, l1TlbByteOff, &val)) {
+        return;
+    }
+    if ((val & kMmhubL1TlbCntlEnableAdmBit) == 0u) {
+        const uint32_t updated = val | kMmhubL1TlbCntlEnableAdmBit;
+        if (GapuPciOwner::writeMmio32(rec, l1TlbByteOff, updated)) {
+            SYSLOG("gapu", "[gc] set MMMC_VM_MX_L1_TLB_CNTL ADM bit: 0x%x->0x%x", val, updated);
+        }
+    }
+}
+
+void replayPostResetState(GapuDeviceRecord &rec) {
+    applyGoldenRegisters(rec);
+    applyMmhubAdmBit(rec);
+    GapuSmu13::disallowGfxOffAndZstates(rec);
+}
+
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
     // Probe vmCtx fb_offset store offset from pristine _vm_10_1_get_uma_physical_fb_offset.
     mach_vm_address_t vmFbAddr = patcher.solveSymbol(hwLibsIndex, "_vm_10_1_get_uma_physical_fb_offset");
@@ -185,6 +283,16 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
             reinterpret_cast<mach_vm_address_t>(hookPcieIpSwInit),
             &gOrgPcieIpSwInit, nullptr, nullptr, 0, GapuHookTier::Optional, "pcie"
         },
+        {
+            "_mmhub_2_3_0_initialize_registers",
+            reinterpret_cast<mach_vm_address_t>(hookMmhub230InitRegisters),
+            &gOrgMmhub230InitRegs, nullptr, nullptr, 0, GapuHookTier::Optional, "mmhub-adm"
+        },
+        {
+            "_psp_full_asic_reset",
+            reinterpret_cast<mach_vm_address_t>(hookPspFullAsicReset),
+            &gOrgPspFullAsicReset, nullptr, nullptr, 0, GapuHookTier::Optional, "psp-reset"
+        },
     };
     GapuResolveSummary summary {};
     return GapuResolver::applyHooks(patcher, hwLibsIndex, specs, arrsize(specs), &summary);
@@ -201,6 +309,16 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
             "__ZN33AMDRadeonX6000_AMDHWAlignManager224getPreferredSwizzleMode2EP33_ADDR2_COMPUTE_SURFACE_INFO_INPUT",
             reinterpret_cast<mach_vm_address_t>(hookGetPreferredSwizzleMode2),
             &gOrgPrefSwizzle2, nullptr, nullptr, 0, GapuHookTier::Optional, "swizzle"
+        },
+        {
+            "__ZN26AMDRadeonX6000_AMDHardware12getHWChannelE20_eAMD_HW_ENGINE_TYPE18_eAMD_HW_RING_TYPE",
+            reinterpret_cast<mach_vm_address_t>(hookGetHwChannel),
+            &gOrgGetHwChannel, nullptr, nullptr, 0, GapuHookTier::Optional, "sdma-remap"
+        },
+        {
+            "__ZN32AMDRadeonX6000_AMDAccelCPContext13setGPURestartEv",
+            reinterpret_cast<mach_vm_address_t>(hookSetGpuRestart),
+            &gOrgSetGpuRestart, nullptr, nullptr, 0, GapuHookTier::Optional, "gpu-restart"
         },
     };
     GapuResolveSummary summary {};
