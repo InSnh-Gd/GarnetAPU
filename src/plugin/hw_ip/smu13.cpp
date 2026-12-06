@@ -109,9 +109,11 @@ uint32_t hookSmuSwInit(const void *initIn, void *initOut) {
 
     uint32_t smuVer = 0;
     if (GapuSmu13::getSmuVersion(*rec, &smuVer)) {
+        IOLog("GarnetAPU: smu13 sw_init ver=0x%08x\n", smuVer);
         SYSLOG("gapu", "[smu13] APU SMU ready: version=0x%08x", smuVer);
         GapuSmu13::disallowGfxOffAndZstates(*rec);
     } else {
+        IOLog("GarnetAPU: smu13 sw_init no-ver (using stubs)\n");
         SYSLOG("gapu", "[smu13] APU SMU mailbox ping returned no version (continuing with safe stubs)");
     }
     return 0;
@@ -131,6 +133,7 @@ uint32_t hookSmuHwInit(void *smuCtx, void *hwIn, void *fnTableOut) {
     for (size_t off = 0x08; off <= 0xa8; off += sizeof(void *)) {
         *reinterpret_cast<void **>(tbl + off) = reinterpret_cast<void *>(stubSmuCallbackOk);
     }
+    IOLog("GarnetAPU: smu13 hw_init bypassed\n");
     SYSLOG("gapu", "[smu13] bypassed discrete SMU 11.0.12 hw_init for APU");
     return 0;
 }

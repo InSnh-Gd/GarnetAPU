@@ -18,18 +18,16 @@
 namespace {
 
 constexpr uint32_t kAccelConfigLowPowerBit = 0x400u;
-// Verified Tahoe 25G332 AMDRadeonX6000_AMDGraphicsAccelerator::createHWInterface & populateAccelConfig:
-// movq %rax, 6712(%rbx) => accel + 0x1a38 stores IAMDHWInterface*.
-constexpr size_t   kAccelHwIfaceOffset     = 0x1a38u;
 
-using CreateHwIfaceFn       = bool (*)(void *accel, IOPCIDevice *pci);
+// Verified Tahoe 25G332 AMDRadeonX6000_AMDGraphicsAccelerator::createHWInterface returns IAMDHWInterface*.
+using CreateHwIfaceFn       = void *(*)(void *accel, IOPCIDevice *pci);
 using PopulateAccelConfigFn = void (*)(void *accel, void *ioAccelConfig);
 
 mach_vm_address_t gOrgCreateHwIface       = 0;
 mach_vm_address_t gOrgPopulateAccelConfig = 0;
 bool              gSysctlsRegistered      = false;
 
-bool hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
+void *hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
     auto orig = reinterpret_cast<CreateHwIfaceFn>(gOrgCreateHwIface);
     GapuDeviceRecord *rec = GapuPciOwner::findByPci(pci);
     if (!rec) {
@@ -41,7 +39,7 @@ bool hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
     }
     if (rec->coreFailed || GapuPciOwner::isGlobalCoreFailed()) {
         SYSLOG("gapu", "[accel] fail-closed: skipping createHWInterface on disabled 610M");
-        return false;
+        return nullptr;
     }
 
     // Bounded 2-second barrier ensuring AMDRadeonX6000HWLibs hooks finished routing first.
@@ -50,24 +48,22 @@ bool hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
         if (rec->pci) {
             rec->pci->setProperty(GAPU_PROP_STATUS, "hwlibs-barrier-failed");
         }
-        return false;
+        IOLog("GarnetAPU: createHWInterface aborted (hwlibs barrier timeout)\n");
+        return nullptr;
     }
 
     GapuPciOwner::bindAccel(pci, accel);
     GapuIpDiscovery::enterOwnedScope(rec);
-    const bool ok = orig(accel, pci);
+    void *hwIface = orig(accel, pci);
     GapuIpDiscovery::leaveOwnedScope();
 
-    IOLog("GarnetAPU: createHWInterface ok=%d\n", ok ? 1 : 0);
-    if (ok && accel != nullptr) {
-        void *hwIface = *reinterpret_cast<void **>(static_cast<uint8_t *>(accel) + kAccelHwIfaceOffset);
-        if (hwIface != nullptr) {
-            GapuPciOwner::bindHw(rec, hwIface);
-        }
+    IOLog("GarnetAPU: createHWInterface hw=%d\n", hwIface ? 1 : 0);
+    if (hwIface != nullptr) {
+        GapuPciOwner::bindHw(rec, hwIface);
         GapuPciOwner::syncGvaProperties(*rec);
         GapuVtrim::startBackgroundTimer();
     }
-    return ok;
+    return hwIface;
 }
 
 void hookPopulateAccelConfig(void *accel, void *ioAccelConfig) {

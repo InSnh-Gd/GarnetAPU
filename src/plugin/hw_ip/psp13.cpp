@@ -56,6 +56,7 @@ uint32_t hookPspCmdKmSubmit(void *pspCtx, void *cmdBuf, void *respOut, uint32_t 
     uint32_t cmdId = *static_cast<const uint32_t *>(cmdBuf);
     uint32_t rc = orig(pspCtx, cmdBuf, respOut, asyncSlot);
     if (rc != 0u) {
+        IOLog("GarnetAPU: psp13 cmd=0x%x rc=0x%x\n", cmdId, rc);
         SYSLOG("gapu", "[psp13] cmd=0x%x returned status=0x%x", cmdId, rc);
     }
     return rc;
@@ -107,14 +108,18 @@ bool hookTtlGetFirmware(void *ttlServices, const char *fwName, GapuTtlFwInfo *ou
             if (outInfo->dstBuf && outInfo->dstCap >= sub.size) {
                 memcpy(outInfo->dstBuf, sub.data, sub.size);
                 outInfo->actualSize = static_cast<uint32_t>(sub.size);
+                IOLog("GarnetAPU: psp13 fw '%s' served (%zuB)\n", fwName, sub.size);
                 SYSLOG("gapu", "[psp13] served TTL firmware '%s' from %s (%zuB)",
                        fwName, rec->profile->fw_profile, sub.size);
                 return true;
             }
+            IOLog("GarnetAPU: psp13 fw '%s' buf small (cap=%u need=%zu)\n",
+                  fwName, outInfo->dstCap, sub.size);
             SYSLOG("gapu", "[psp13] TTL firmware '%s' buffer too small (cap=%u need=%zu)",
                    fwName, outInfo->dstCap, sub.size);
             return false;
         }
+        IOLog("GarnetAPU: psp13 fw '%s' passthrough\n", fwName);
         SYSLOG("gapu", "[psp13] TTL firmware '%s' passed through to Apple default", fwName);
     }
     return orig(ttlServices, fwName, outInfo);

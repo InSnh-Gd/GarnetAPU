@@ -64,7 +64,9 @@ IOService *AMDGarnetAPUBootDisplayController::probe(IOService *provider, SInt32 
     if (!readModeString(pci, mode, sizeof(mode))) {
         return nullptr;
     }
-    if (strcmp(mode, GAPU_MODE_STR_VFB) != 0 && strcmp(mode, GAPU_MODE_STR_DISPLAY) != 0) {
+    if (strcmp(mode, GAPU_MODE_STR_HEADLESS) != 0 &&
+        strcmp(mode, GAPU_MODE_STR_VFB) != 0 &&
+        strcmp(mode, GAPU_MODE_STR_DISPLAY) != 0) {
         return nullptr;
     }
 
@@ -89,15 +91,36 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
         return false;
     }
 
+    if (!readModeString(pciDevice_, modeStr_, sizeof(modeStr_))) {
+        snprintf(modeStr_, sizeof(modeStr_), "%s", GAPU_MODE_STR_VFB);
+    }
+
+    if (OSObject *devObj = pciDevice_->copyProperty(GAPU_PROP_REAL_DEV_ID)) {
+        if (OSNumber *n = OSDynamicCast(OSNumber, devObj)) {
+            realDeviceId_ = n->unsigned32BitValue();
+        }
+        devObj->release();
+    }
+
+    // Mode 1 (headless): register immediately as the IOMatchCategory=IOFramebuffer peer
+    // required by AMDRadeonX6000_AMDGraphicsAccelerator::initLinkToPeer(), with 0 heads.
+    if (strcmp(modeStr_, GAPU_MODE_STR_HEADLESS) == 0) {
+        headCount_ = 0u;
+        agdc_.init(heads_, 0u, realDeviceId_);
+        setProperty(GAPU_PROP_MODE, modeStr_);
+        setProperty("GarnetAPUHeads", headCount_, 32);
+        setProperty("GarnetAPUBootKCLateBind", kOSBooleanTrue);
+        registerService();
+        IOLog("GarnetAPU: BootDisplayController started mode=headless heads=0\n");
+        SYSLOG("gapu", "[bootkc-fb] started Full-SIP headless peer (0 display heads)");
+        return true;
+    }
+
     // Wait for SysKC IOGraphicsFamily late-binding to finish registering AMDGarnetAPUFramebuffer.
     if (!GapuFbLateBind::waitUntilReady(kLateBindWaitMs)) {
         SYSLOG("gapu", "[bootkc-fb] IOGraphicsFamily late-bind not ready within %ums — declining",
                kLateBindWaitMs);
         return false;
-    }
-
-    if (!readModeString(pciDevice_, modeStr_, sizeof(modeStr_))) {
-        snprintf(modeStr_, sizeof(modeStr_), "%s", GAPU_MODE_STR_VFB);
     }
 
     snprintf(modelName_, sizeof(modelName_), "%s", GAPU_MODEL_DEFAULT);
@@ -114,13 +137,6 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
             }
         }
         modelObj->release();
-    }
-
-    if (OSObject *devObj = pciDevice_->copyProperty(GAPU_PROP_REAL_DEV_ID)) {
-        if (OSNumber *n = OSDynamicCast(OSNumber, devObj)) {
-            realDeviceId_ = n->unsigned32BitValue();
-        }
-        devObj->release();
     }
 
     bar0Mem_ = pciDevice_->getDeviceMemoryWithIndex(0);
@@ -242,6 +258,29 @@ IOReturn AMDGarnetAPUBootDisplayController::callPlatformFunction(const OSSymbol 
                                                                   void           *param2,
                                                                   void           *param3,
                                                                   void           *param4) {
+    if (functionName && functionName->isEqualTo("SpecialAMDKey")) {
+        if (!param1) {
+            return kIOReturnBadArgument;
+        }
+        // Verified Tahoe 25G332 AMDRadeonX6000_AMDGraphicsAccelerator peer contract:
+        // req 0 = start handshake, 11 = stop teardown, 12/13 = wrangler reg, 23 = reset notify, 26 = scanout DCC.
+        const uint32_t reqType = *reinterpret_cast<const uint32_t *>(param1);
+        switch (reqType) {
+        case 0u:
+        case 11u:
+        case 12u:
+        case 13u:
+        case 23u:
+            return kIOReturnSuccess;
+        case 26u:
+            if (param3) {
+                *(static_cast<uint8_t *>(param3) + 4) = 0u;
+            }
+            return kIOReturnSuccess;
+        default:
+            return kIOReturnUnsupported;
+        }
+    }
     if (functionName && functionName->isEqualTo("AGDCVendorDoDeviceAttribute")) {
         uint32_t selector = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1));
         const void *inBuf = param2;

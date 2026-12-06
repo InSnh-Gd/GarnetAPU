@@ -82,12 +82,12 @@ uint32_t hookGcGetHwVersion(const uint32_t *ver3) {
 uint32_t hookCreateDiscoveryTbl(void *ipConfig) {
     auto orig = reinterpret_cast<CreateDiscTblFn>(gOrgCreateDiscTbl);
     uint32_t rc = orig(ipConfig);
-    if (rc != 0u || !ipConfig) {
-        return rc;
-    }
-
     GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
     if (!rec) {
+        return rc;
+    }
+    if (rc != 0u || !ipConfig) {
+        IOLog("GarnetAPU: ipdisc orig failed rc=%u\n", rc);
         return rc;
     }
 
@@ -126,6 +126,7 @@ uint32_t hookCreateDiscoveryTbl(void *ipConfig) {
         }
     }
 
+    IOLog("GarnetAPU: ipdisc normalized=%u slots=%u\n", rewritten, numSlots);
     SYSLOG("gapu", "[ipdisc] normalized %u APU IP Discovery entries across %u slots",
            rewritten, numSlots);
     return rc;

@@ -188,6 +188,11 @@ bool hookInitVramInfo(void *hwMem) {
     }
     IOLockUnlock(gMemLock);
 
+    IOLog("GarnetAPU: initVRAMInfo mechB=%d uma=%lluMB virt=%lluMB mcBase=0x%llx\n",
+          plan.mech_b_enabled ? 1 : 0,
+          static_cast<unsigned long long>(plan.real_uma_bytes >> 20),
+          static_cast<unsigned long long>(plan.virtual_vram_bytes >> 20),
+          static_cast<unsigned long long>(mcBase));
     SYSLOG("gapu", "[mem] initVRAMInfo mechB=%d uma=%lluMB virtual=%lluMB mcBase=0x%llx",
            plan.mech_b_enabled ? 1 : 0,
            plan.real_uma_bytes >> 20,
