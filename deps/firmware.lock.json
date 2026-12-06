@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git",
+  "license_file": "LICENSE.amdgpu",
+  "commit": "PENDING_PIN_ON_FIRST_FETCH",
+  "profiles": {
+    "gc_10_3_6": {
+      "description": "AMD Radeon 610M — Raphael / Dragon Range (1002:164E) and Granite Ridge / Fire Range (1002:13C0)",
+      "files": [
+        { "path": "amdgpu/gc_10_3_6_ce.bin", "role": "gc_ce", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_6_pfp.bin", "role": "gc_pfp", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_6_me.bin", "role": "gc_me", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_6_mec.bin", "role": "gc_mec", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_6_mec2.bin", "role": "gc_mec2", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_6_rlc.bin", "role": "gc_rlc", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/psp_13_0_5_toc.bin", "role": "psp_toc", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/psp_13_0_5_ta.bin", "role": "psp_ta", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/sdma_5_2_6.bin", "role": "sdma", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/vcn_3_1_2.bin", "role": "vcn", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/dcn_3_1_5_dmcub.bin", "role": "dmcub", "sha256": "PENDING_FETCH" }
+      ]
+    },
+    "gc_10_3_7": {
+      "description": "AMD Radeon 610M — Mendocino (1002:1506)",
+      "files": [
+        { "path": "amdgpu/gc_10_3_7_ce.bin", "role": "gc_ce", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_7_pfp.bin", "role": "gc_pfp", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_7_me.bin", "role": "gc_me", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_7_mec.bin", "role": "gc_mec", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_7_mec2.bin", "role": "gc_mec2", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/gc_10_3_7_rlc.bin", "role": "gc_rlc", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/psp_13_0_8_toc.bin", "role": "psp_toc", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/psp_13_0_8_ta.bin", "role": "psp_ta", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/sdma_5_2_7.bin", "role": "sdma", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/yellow_carp_vcn.bin", "role": "vcn", "sha256": "PENDING_FETCH" },
+        { "path": "amdgpu/dcn_3_1_6_dmcub.bin", "role": "dmcub", "sha256": "PENDING_FETCH" }
+      ]
+    }
+  }
+}

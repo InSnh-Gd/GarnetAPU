@@ -1,0 +1,22 @@
+# Build & test outputs
+build/
+*.o
+*.d
+*.a
+*.dylib
+*.kext/
+*.dSYM/
+
+# Untracked third-party SDKs and AMD binary microcode blobs
+third_party/Lilu/
+third_party/MacKernelSDK/
+third_party/linux-ref/
+third_party/LICENSE.amdgpu
+
+# Local machine-specific dumps, logs, and scratch
+local/
+logs/
+*.kc
+*.rom
+*.bin
+.DS_Store
