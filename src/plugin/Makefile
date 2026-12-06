@@ -84,6 +84,19 @@ COMMON_C_SRCS := \
 PLUGIN_CPP_SRCS := \
 	kern_start.cpp \
 	resolver.cpp \
+	pci_owner.cpp \
+	mode_policy.cpp \
+	vbios_vfct.cpp \
+	fw_store.cpp \
+	hw_ip/ip_discovery.cpp \
+	hw_ip/smu13.cpp \
+	hw_ip/psp13.cpp \
+	hw_ip/gc_golden.cpp \
+	mem/shared_ram.cpp \
+	mem/vtrim.cpp \
+	vcn/vcn3.cpp \
+	umd/cs_patch.cpp \
+	umd/igpu_identity.cpp \
 	probe/probe.cpp
 
 KMOD_C_SRC := $(OBJ_DIR)/kmod_info.c
@@ -95,9 +108,11 @@ PLUGIN_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/plugin/%.o,$(PLUGIN_CPP_SRCS))
 OBJS        := $(KMOD_OBJ) $(LILU_OBJ) $(COMMON_OBJS) $(PLUGIN_OBJS)
 
 ifeq ($(EMBED_FW),1)
-FW_GEN_S := $(BUILD)/../fw/gen/gapu_fw_blobs.S
-FW_OBJ   := $(OBJ_DIR)/gapu_fw_blobs.o
-OBJS     += $(FW_OBJ)
+FW_GEN_DIR := $(BUILD)/../fw/gen
+FW_GEN_S   := $(FW_GEN_DIR)/gapu_fw_blobs.S
+FW_OBJ     := $(OBJ_DIR)/gapu_fw_blobs.o
+CXXFLAGS   += -DGAPU_EMBED_FW=1 -I$(FW_GEN_DIR)
+OBJS       += $(FW_OBJ)
 endif
 
 .PHONY: all check-deps clean

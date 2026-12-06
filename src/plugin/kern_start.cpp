@@ -1,8 +1,21 @@
 // SPDX-License-Identifier: MIT
+#include "fw_store.hpp"
 #include "gapu_contract.h"
+#include "hw_ip/gc_golden.hpp"
+#include "hw_ip/ip_discovery.hpp"
+#include "hw_ip/psp13.hpp"
+#include "hw_ip/smu13.hpp"
+#include "mem/shared_ram.hpp"
+#include "mem/vtrim.hpp"
+#include "mode_policy.hpp"
+#include "pci_owner.hpp"
 #include "probe/probe.hpp"
+#include "umd/cs_patch.hpp"
+#include "umd/igpu_identity.hpp"
+#include "vcn/vcn3.hpp"
 
 #include <Headers/kern_api.hpp>
+#include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 #include <Headers/plugin_start.hpp>
 
@@ -10,15 +23,153 @@ static const char *bootargOff[]   = { GAPU_ARG_OFF };
 static const char *bootargDebug[] = { "-gapudbg" };
 static const char *bootargBeta[]  = { "-gapubeta" };
 
+namespace {
+
+static const char *kPathIOPCIFamily[] = {
+    "/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"
+};
+static const char *kPathHWLibs[] = {
+    "/System/Library/Extensions/AMDRadeonX6000HWServices.kext/Contents/PlugIns/AMDRadeonX6000HWLibs.kext/Contents/MacOS/AMDRadeonX6000HWLibs"
+};
+static const char *kPathHWServices[] = {
+    "/System/Library/Extensions/AMDRadeonX6000HWServices.kext/Contents/MacOS/AMDRadeonX6000HWServices"
+};
+static const char *kPathX6000[] = {
+    "/System/Library/Extensions/AMDRadeonX6000.kext/Contents/MacOS/AMDRadeonX6000"
+};
+static const char *kPathX6000Fb[] = {
+    "/System/Library/Extensions/AMDRadeonX6000Framebuffer.kext/Contents/MacOS/AMDRadeonX6000Framebuffer"
+};
+static const char *kPathIOAccel2[] = {
+    "/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2"
+};
+
+enum TargetKextIdx : size_t {
+    kIdxPci        = 0,
+    kIdxHWLibs     = 1,
+    kIdxHWServices = 2,
+    kIdxX6000      = 3,
+    kIdxX6000Fb    = 4,
+    kIdxIOAccel2   = 5,
+    kIdxCount      = 6,
+};
+
+KernelPatcher::KextInfo gKexts[kIdxCount] = {
+    { "com.apple.iokit.IOPCIFamily",               kPathIOPCIFamily, 1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000HWLibs",       kPathHWLibs,      1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000HWServices",   kPathHWServices,  1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000",             kPathX6000,       1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000Framebuffer",  kPathX6000Fb,     1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.iokit.IOAcceleratorFamily2",      kPathIOAccel2,    1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+};
+
+bool gPatched[kIdxCount] = {};
+
+void onPatcherLoad(void * /*user*/, KernelPatcher &patcher) {
+    (void)GapuCsPatch::installKernelHooks(patcher);
+}
+
+void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
+                mach_vm_address_t address, size_t size) {
+    (void)address;
+    (void)size;
+
+    if (index == gKexts[kIdxPci].loadIndex && !gPatched[kIdxPci]) {
+        gPatched[kIdxPci] = true;
+        if (!GapuPciOwner::installPciHooks(patcher, index)) {
+            SYSLOG("gapu", "CORE IOPCIFamily hook failed — GarnetAPU disarmed fail-closed");
+        }
+        return;
+    }
+
+    if (GapuPciOwner::isGlobalCoreFailed()) {
+        return;
+    }
+
+    if (index == gKexts[kIdxHWLibs].loadIndex && !gPatched[kIdxHWLibs]) {
+        gPatched[kIdxHWLibs] = true;
+        bool ok = GapuIpDiscovery::installHWLibsHooks(patcher, index) &&
+                  GapuSmu13::installHWLibsHooks(patcher, index) &&
+                  GapuPsp13::installHWLibsHooks(patcher, index) &&
+                  GapuGcGolden::installHWLibsHooks(patcher, index);
+        if (ok) {
+            (void)GapuVcn3::installHWLibsHooks(patcher, index);
+        } else {
+            GapuPciOwner::setGlobalCoreFailed();
+            SYSLOG("gapu", "CORE AMDRadeonX6000HWLibs hook failed — disarming fail-closed");
+        }
+        GapuModePolicy::signalHWLibsReady(ok);
+        return;
+    }
+
+    if (index == gKexts[kIdxHWServices].loadIndex && !gPatched[kIdxHWServices]) {
+        gPatched[kIdxHWServices] = true;
+        if (!GapuIpDiscovery::installHWServicesHooks(patcher, index)) {
+            GapuPciOwner::setGlobalCoreFailed();
+            SYSLOG("gapu", "CORE AMDRadeonX6000HWServices hook failed — disarming fail-closed");
+        }
+        return;
+    }
+
+    if (index == gKexts[kIdxX6000Fb].loadIndex && !gPatched[kIdxX6000Fb]) {
+        gPatched[kIdxX6000Fb] = true;
+        if (!GapuIpDiscovery::installAppleFramebufferDeclineHooks(patcher, index)) {
+            GapuPciOwner::setGlobalCoreFailed();
+            SYSLOG("gapu", "CORE AMDRadeonX6000Framebuffer decline hook failed — disarming fail-closed");
+        }
+        return;
+    }
+
+    if (index == gKexts[kIdxX6000].loadIndex && !gPatched[kIdxX6000]) {
+        gPatched[kIdxX6000] = true;
+        if (!GapuIgpuIdentity::installX6000Hooks(patcher, index)) {
+            GapuPciOwner::setGlobalCoreFailed();
+            SYSLOG("gapu", "CORE AMDRadeonX6000 hook failed — disarming fail-closed");
+            return;
+        }
+        (void)GapuGcGolden::installX6000Hooks(patcher, index);
+        (void)GapuSharedRam::installX6000Hooks(patcher, index);
+        (void)GapuVcn3::installX6000Hooks(patcher, index);
+        return;
+    }
+
+    if (index == gKexts[kIdxIOAccel2].loadIndex && !gPatched[kIdxIOAccel2]) {
+        gPatched[kIdxIOAccel2] = true;
+        (void)GapuVtrim::resolveAccelFamilySymbols(patcher, index);
+    }
+}
+
+} // namespace
+
 static void gapuPluginStart() {
+    // Phase 0 strictly read-only probe path: zero PCI spoofing, zero Apple hooks, zero MMIO/NVRAM writes.
     if (checkKernelArgument(GAPU_ARG_PROBE)) {
         SYSLOG("gapu", "starting in Phase 0 strictly read-only probe mode (%s)", GAPU_ARG_PROBE);
         GapuProbe::start();
         return;
     }
 
-    SYSLOG("gapu", "Phase 0 build loaded inert (pass %s for read-only hardware capture)",
-           GAPU_ARG_PROBE);
+    if (!GapuModePolicy::init() || !GapuPciOwner::init() || !GapuIpDiscovery::init() ||
+        !GapuSmu13::init() || !GapuSharedRam::init() || !GapuVtrim::init() || !GapuVcn3::init()) {
+        SYSLOG("gapu", "failed to initialize core locks/state — aborting fail-closed");
+        return;
+    }
+
+    if (GapuModePolicy::config().recoveryOrInstaller) {
+        SYSLOG("gapu", "Recovery/Installer/Safe boot detected — remaining inert");
+        return;
+    }
+
+    GapuIgpuIdentity::registerSysctls();
+
+    lilu.onPatcherLoadForce(onPatcherLoad);
+    lilu.onKextLoadForce(gKexts, kIdxCount, onKextLoad);
+
+    SYSLOG("gapu", "Phase 1A armed (embed_fw=%d req_mode=%d no_vcn=%d no_gtt=%d)",
+           GapuFwStore::isEmbeddedBuild() ? 1 : 0,
+           static_cast<int>(GapuModePolicy::config().reqMode),
+           GapuModePolicy::config().noVcn ? 1 : 0,
+           GapuModePolicy::config().noGtt ? 1 : 0);
 }
 
 PluginConfiguration ADDPR(config) {
