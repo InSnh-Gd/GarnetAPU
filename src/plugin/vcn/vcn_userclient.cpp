@@ -280,17 +280,17 @@ bool AMDGarnetAPUVcnUserClient::start(IOService *provider) {
 
     vcnSeg0Ready_ = discoverVcnSeg0Base();
     ringReady_    = false;
-    if (vcnSeg0Ready_ && rec_ && GapuPciOwner::ensureMmioMapped(*rec_)) {
-        uint32_t rbCntl = 0u;
-        const uint32_t cntlOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_CNTL) * 4u;
-        if (GapuPciOwner::readMmio32(*rec_, cntlOff, &rbCntl) && rbCntl != 0xFFFFFFFFu) {
-            ringReady_ = true;
+    if (vcnSeg0Ready_ && rec_) {
+        GapuVcn3::lockVcn();
+        ringReady_ = verifyHardwareRingOwnedLocked();
+        if (ringReady_) {
             uint32_t wptr = 0u;
             const uint32_t wptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_WPTR) * 4u;
             if (GapuPciOwner::readMmio32(*rec_, wptrOff, &wptr) && wptr < kRingSizeDwords) {
                 ringWptrDw_ = wptr;
             }
         }
+        GapuVcn3::unlockVcn();
     }
 
     SYSLOG("gapu", "[vcn-uc] started (vcnSeg0=0x%x ringReady=%u)",
@@ -533,12 +533,43 @@ bool AMDGarnetAPUVcnUserClient::discoverVcnSeg0Base() {
     return found;
 }
 
+bool AMDGarnetAPUVcnUserClient::verifyHardwareRingOwnedLocked() {
+    // Caller must hold GapuVcn3::lockVcn().
+    // Never advance hardware MMUVD_RBC_RB_WPTR unless hardware LMI_RBC_64BIT_BAR
+    // actually matches our private 44-bit ringBuf_.dmaAddr and RB_NO_FETCH is clear.
+    if (!rec_ || !vcnSeg0Ready_ || ringBuf_.dmaAddr == 0u || !GapuPciOwner::ensureMmioMapped(*rec_)) {
+        return false;
+    }
+
+    const uint32_t cntlOff   = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_CNTL) * 4u;
+    const uint32_t baseLoOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO) * 4u;
+    const uint32_t baseHiOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI) * 4u;
+
+    uint32_t cntl = 0u, baseLo = 0u, baseHi = 0u;
+    if (!GapuPciOwner::readMmio32(*rec_, cntlOff, &cntl) ||
+        !GapuPciOwner::readMmio32(*rec_, baseLoOff, &baseLo) ||
+        !GapuPciOwner::readMmio32(*rec_, baseHiOff, &baseHi)) {
+        return false;
+    }
+    if (cntl == 0xFFFFFFFFu || baseLo == 0xFFFFFFFFu || baseHi == 0xFFFFFFFFu) {
+        return false;
+    }
+    if ((cntl & 1u) != 0u) {
+        // Bit 0 (RB_NO_FETCH) set -> RBC ring is halted/disabled.
+        return false;
+    }
+
+    const uint64_t hwRingBase = (static_cast<uint64_t>(baseHi) << 32) | static_cast<uint64_t>(baseLo);
+    return hwRingBase == ringBuf_.dmaAddr;
+}
+
 bool AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords, uint32_t fenceVal) {
     // Caller must hold clientLock_ and GapuVcn3::lockVcn().
     if (!rec_ || !vcnSeg0Ready_ || !ringReady_ || !ringBuf_.cpuPtr || ibDwords == 0u) {
         return false;
     }
-    if (!GapuPciOwner::ensureMmioMapped(*rec_)) {
+    if (!verifyHardwareRingOwnedLocked()) {
+        ringReady_ = false;
         return false;
     }
 
@@ -551,13 +582,6 @@ bool AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords, uint32_t fence
 
     const uint32_t rptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_RPTR) * 4u;
     const uint32_t wptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_WPTR) * 4u;
-    const uint32_t cntlOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_CNTL) * 4u;
-
-    uint32_t cntl = 0u;
-    if (!GapuPciOwner::readMmio32(*rec_, cntlOff, &cntl) || cntl == 0xFFFFFFFFu || (cntl & 1u) != 0u) {
-        // Bit 0 (RB_NO_FETCH) set or MMIO dead -> ring not live, fail closed.
-        return false;
-    }
 
     uint32_t rptr = 0u;
     if (!GapuPciOwner::readMmio32(*rec_, rptrOff, &rptr)) {
@@ -976,10 +1000,12 @@ IOReturn AMDGarnetAPUVcnUserClient::handleRegisterBuffer(const gapu_vcn_register
 
     // Verify all DMA segments fit strictly below the 44-bit (16 TiB) hardware address ceiling.
     IODMACommand::Segment64 segs[kMaxDmaSegments];
-    UInt64 segOffset   = 0u;
-    uint32_t totalSegs = 0u;
-    uint64_t baseDma   = 0u;
-    bool dmaValid      = true;
+    UInt64   segOffset     = 0u;
+    uint32_t totalSegs     = 0u;
+    uint64_t baseDma       = 0u;
+    uint64_t firstSegLen   = 0u;
+    uint64_t mappedBytes   = 0u;
+    bool     dmaValid      = true;
 
     while (segOffset < in->byte_size) {
         UInt32 count = kMaxDmaSegments;
@@ -994,8 +1020,10 @@ IOReturn AMDGarnetAPUVcnUserClient::handleRegisterBuffer(const gapu_vcn_register
                 break;
             }
             if (totalSegs == 0u) {
-                baseDma = segs[i].fIOVMAddr;
+                baseDma     = segs[i].fIOVMAddr;
+                firstSegLen = segs[i].fLength;
             }
+            mappedBytes += segs[i].fLength;
             totalSegs++;
         }
         if (!dmaValid) {
@@ -1003,7 +1031,11 @@ IOReturn AMDGarnetAPUVcnUserClient::handleRegisterBuffer(const gapu_vcn_register
         }
     }
 
-    if (!dmaValid || totalSegs == 0u || baseDma == 0u) {
+    // OUTPUT and DPB targets are programmed into VCN as flat contiguous physical addresses;
+    // reject scatter-gather discontiguous buffers so hardware never corrupts adjacent RAM.
+    const bool needContiguous = (in->kind == GAPU_VCN_BUF_OUTPUT || in->kind == GAPU_VCN_BUF_DPB);
+    if (!dmaValid || totalSegs == 0u || baseDma == 0u || mappedBytes < in->byte_size ||
+        (needContiguous && (totalSegs != 1u || firstSegLen < in->byte_size))) {
         dma->clearMemoryDescriptor(true);
         dma->release();
         md->complete(dir);
@@ -1104,35 +1136,81 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
         return kIOReturnBadArgument;
     }
 
-    // Allocate bounded scratch copy of the frame bitstream for kernel-side syntax parsing.
-    auto *bsCopy = static_cast<uint8_t *>(IOMalloc(in->bitstream_size));
-    if (!bsCopy) {
-        return kIOReturnNoMemory;
-    }
-
-    bool     needSyncGva = false;
-    IOReturn result      = kIOReturnSuccess;
-
+    // Validate session, handles, contiguity, and bitstream bounds BEFORE any dynamic allocation.
     IOLockLock(clientLock_);
     DecodeSession    *sess   = (!closed_) ? findSessionLocked(in->session_id) : nullptr;
     ClientBufferSlot *bsBuf  = sess ? findBufferLocked(in->session_id, in->bitstream_handle) : nullptr;
     ClientBufferSlot *outBuf = sess ? findBufferLocked(in->session_id, in->output_handle) : nullptr;
 
     if (!sess || !bsBuf || !outBuf || !scratch_) {
-        result = kIOReturnNotFound;
-    } else if (bsBuf->kind != GAPU_VCN_BUF_BITSTREAM ||
-               (outBuf->kind != GAPU_VCN_BUF_OUTPUT && outBuf->kind != GAPU_VCN_BUF_DPB)) {
-        result = kIOReturnBadArgument;
-    } else if (static_cast<uint64_t>(in->bitstream_offset) > bsBuf->byteSize ||
-               static_cast<uint64_t>(in->bitstream_size) > (bsBuf->byteSize - in->bitstream_offset)) {
-        result = kIOReturnBadArgument;
-    } else if (in->codec != static_cast<uint32_t>(sess->codec)) {
-        result = kIOReturnBadArgument;
+        IOLockUnlock(clientLock_);
+        return kIOReturnNotFound;
+    }
+    if (bsBuf->kind != GAPU_VCN_BUF_BITSTREAM ||
+        (outBuf->kind != GAPU_VCN_BUF_OUTPUT && outBuf->kind != GAPU_VCN_BUF_DPB)) {
+        IOLockUnlock(clientLock_);
+        return kIOReturnBadArgument;
+    }
+    if (static_cast<uint64_t>(in->bitstream_offset) > bsBuf->byteSize ||
+        static_cast<uint64_t>(in->bitstream_size) > (bsBuf->byteSize - in->bitstream_offset)) {
+        IOLockUnlock(clientLock_);
+        return kIOReturnBadArgument;
+    }
+    if (in->codec != static_cast<uint32_t>(sess->codec)) {
+        IOLockUnlock(clientLock_);
+        return kIOReturnBadArgument;
+    }
+    if (outBuf->mappedSegments != 1u || !isValid44BitRange(outBuf->dmaAddr, outBuf->byteSize)) {
+        IOLockUnlock(clientLock_);
+        return kIOReturnDMAError;
+    }
+
+    const bool useStaging = (bsStagingBuf_.cpuPtr != nullptr &&
+                             in->bitstream_size <= bsStagingBuf_.byteSize);
+    if (!useStaging && bsBuf->mappedSegments != 1u) {
+        // Oversized (> 2 MiB) discontiguous bitstream cannot be staged into bsStagingBuf_.
+        IOLockUnlock(clientLock_);
+        return kIOReturnDMAError;
+    }
+
+    uint8_t *bsAlloc = nullptr;
+    uint8_t *bsCopy  = nullptr;
+
+    if (useStaging) {
+        bsCopy = bsStagingBuf_.cpuPtr;
     } else {
-        IOByteCount copied = bsBuf->memDesc->readBytes(in->bitstream_offset, bsCopy, in->bitstream_size);
-        if (copied != in->bitstream_size) {
-            result = kIOReturnIOError;
+        // Allocate temporary parse copy outside clientLock_, then re-validate handles under lock.
+        IOLockUnlock(clientLock_);
+        bsAlloc = static_cast<uint8_t *>(IOMalloc(in->bitstream_size));
+        if (!bsAlloc) {
+            return kIOReturnNoMemory;
         }
+        IOLockLock(clientLock_);
+        sess   = (!closed_) ? findSessionLocked(in->session_id) : nullptr;
+        bsBuf  = sess ? findBufferLocked(in->session_id, in->bitstream_handle) : nullptr;
+        outBuf = sess ? findBufferLocked(in->session_id, in->output_handle) : nullptr;
+        if (!sess || !bsBuf || !outBuf || !scratch_ ||
+            bsBuf->kind != GAPU_VCN_BUF_BITSTREAM ||
+            (outBuf->kind != GAPU_VCN_BUF_OUTPUT && outBuf->kind != GAPU_VCN_BUF_DPB) ||
+            static_cast<uint64_t>(in->bitstream_offset) > bsBuf->byteSize ||
+            static_cast<uint64_t>(in->bitstream_size) > (bsBuf->byteSize - in->bitstream_offset) ||
+            in->codec != static_cast<uint32_t>(sess->codec) ||
+            bsBuf->mappedSegments != 1u ||
+            outBuf->mappedSegments != 1u ||
+            !isValid44BitRange(outBuf->dmaAddr, outBuf->byteSize)) {
+            IOLockUnlock(clientLock_);
+            IOFree(bsAlloc, in->bitstream_size);
+            return kIOReturnBadArgument;
+        }
+        bsCopy = bsAlloc;
+    }
+
+    bool     needSyncGva = false;
+    IOReturn result      = kIOReturnSuccess;
+
+    IOByteCount copied = bsBuf->memDesc->readBytes(in->bitstream_offset, bsCopy, in->bitstream_size);
+    if (copied != in->bitstream_size) {
+        result = kIOReturnIOError;
     }
 
     if (result == kIOReturnSuccess) {
@@ -1203,20 +1281,14 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
 
         if (result == kIOReturnSuccess) {
             uint64_t bsDma = 0u;
-            if (bsBuf->mappedSegments == 1u) {
+            if (useStaging) {
+                // Already copied into contiguous 44-bit bsStagingBuf_.
+                bsDma = bsStagingBuf_.dmaAddr;
+            } else {
                 bsDma = bsBuf->dmaAddr + static_cast<uint64_t>(in->bitstream_offset);
                 if (!isValid44BitRange(bsDma, in->bitstream_size)) {
                     result = kIOReturnDMAError;
                 }
-            } else if (bsStagingBuf_.cpuPtr && in->bitstream_size <= bsStagingBuf_.byteSize) {
-                // Stage discontiguous caller bitstream into contiguous 44-bit kernel DMA buffer.
-                memcpy(bsStagingBuf_.cpuPtr, bsCopy, in->bitstream_size);
-                bsDma = bsStagingBuf_.dmaAddr;
-            } else {
-                result = kIOReturnDMAError;
-            }
-            if (result == kIOReturnSuccess && !isValid44BitRange(outBuf->dmaAddr, outBuf->byteSize)) {
-                result = kIOReturnDMAError;
             }
             if (result == kIOReturnSuccess) {
                 gapu_vcn_ib_addrs_t addrs {};
@@ -1270,7 +1342,9 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
     }
 
     IOLockUnlock(clientLock_);
-    IOFree(bsCopy, in->bitstream_size);
+    if (bsAlloc) {
+        IOFree(bsAlloc, in->bitstream_size);
+    }
 
     if (needSyncGva && rec_) {
         GapuPciOwner::syncGvaProperties(*rec_);

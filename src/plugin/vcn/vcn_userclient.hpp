@@ -134,6 +134,7 @@ private:
     void teardownAllResources();
 
     bool discoverVcnSeg0Base();
+    bool verifyHardwareRingOwnedLocked();
     bool submitIbLocked(uint32_t ibDwords, uint32_t fenceVal);
     bool readHwFenceValueLocked(uint32_t *outFence);
 
