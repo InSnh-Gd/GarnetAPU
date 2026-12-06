@@ -38,7 +38,6 @@ PLIST_OUT := $(CONTENTS)/Info.plist
 OBJ_DIR   := $(BUILD)/obj
 
 COMMON_DIR := ../common
-FBKEXT_DIR := ../fbkext
 LILU_INC   := $(LILU_DIR)/Lilu
 LILU_START := $(LILU_DIR)/Lilu/Library/plugin_start.cpp
 
@@ -56,7 +55,7 @@ INCLUDES := \
 	-isystem $(MKSDK)/Headers \
 	-isystem $(LILU_INC) \
 	-I$(COMMON_DIR) \
-	-I$(FBKEXT_DIR) \
+	-Idisplay \
 	-I.
 
 BASE_FLAGS := \
@@ -75,13 +74,19 @@ COMMON_C_SRCS := \
 	$(COMMON_DIR)/gapu_abi_probe.c \
 	$(COMMON_DIR)/gapu_asic.c \
 	$(COMMON_DIR)/gapu_atom.c \
+	$(COMMON_DIR)/gapu_codec_parse.c \
+	$(COMMON_DIR)/gapu_dcn.c \
+	$(COMMON_DIR)/gapu_dcn_adv.c \
 	$(COMMON_DIR)/gapu_edid.c \
 	$(COMMON_DIR)/gapu_fw.c \
+	$(COMMON_DIR)/gapu_ih52.c \
 	$(COMMON_DIR)/gapu_ip_norm.c \
 	$(COMMON_DIR)/gapu_ipdisc.c \
+	$(COMMON_DIR)/gapu_macho_scan.c \
 	$(COMMON_DIR)/gapu_mem_policy.c \
 	$(COMMON_DIR)/gapu_mode.c \
 	$(COMMON_DIR)/gapu_pattern.c \
+	$(COMMON_DIR)/gapu_vcn_rdecode.c \
 	$(COMMON_DIR)/gapu_vfct.c
 
 PLUGIN_CPP_SRCS := \
@@ -92,12 +97,18 @@ PLUGIN_CPP_SRCS := \
 	vbios_vfct.cpp \
 	fw_store.cpp \
 	hw_ip/ip_discovery.cpp \
+	hw_ip/ih52_icm.cpp \
 	hw_ip/smu13.cpp \
 	hw_ip/psp13.cpp \
 	hw_ip/gc_golden.cpp \
+	power/power_mgr.cpp \
 	mem/shared_ram.cpp \
 	mem/vtrim.cpp \
 	vcn/vcn3.cpp \
+	vcn/vcn_userclient.cpp \
+	display/agdc.cpp \
+	display/dcn31.cpp \
+	display/dcn31_adv.cpp \
 	display/fb_latebind.cpp \
 	display/display_controller.cpp \
 	umd/cs_patch.cpp \
@@ -107,14 +118,14 @@ PLUGIN_CPP_SRCS := \
 KMOD_C_SRC := $(OBJ_DIR)/kmod_info.c
 KMOD_OBJ   := $(OBJ_DIR)/kmod_info.o
 LILU_OBJ   := $(OBJ_DIR)/lilu_plugin_start.o
-AGDC_OBJ   := $(OBJ_DIR)/fbkext/agdc.o
 
 COMMON_OBJS := $(patsubst $(COMMON_DIR)/%.c,$(OBJ_DIR)/common/%.o,$(COMMON_C_SRCS))
 PLUGIN_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/plugin/%.o,$(PLUGIN_CPP_SRCS))
-OBJS        := $(KMOD_OBJ) $(LILU_OBJ) $(COMMON_OBJS) $(AGDC_OBJ) $(PLUGIN_OBJS)
+OBJS        := $(KMOD_OBJ) $(LILU_OBJ) $(COMMON_OBJS) $(PLUGIN_OBJS)
 
 ifeq ($(EMBED_FW),1)
-FW_GEN_DIR := $(BUILD)/../fw/gen
+FW_GEN_DIR ?= $(BUILD)/../fw/gen
+FW_LICENSE ?= ../../build/fw/LICENSE.amdgpu
 FW_GEN_S   := $(FW_GEN_DIR)/gapu_fw_blobs.S
 FW_OBJ     := $(OBJ_DIR)/gapu_fw_blobs.o
 CXXFLAGS   += -DGAPU_EMBED_FW=1 -I$(FW_GEN_DIR)
@@ -125,9 +136,9 @@ endif
 
 all: check-deps $(EXEC) $(PLIST_OUT)
 ifeq ($(EMBED_FW),1)
-	@test -f "../../build/fw/LICENSE.amdgpu" || { echo "FAIL: missing build/fw/LICENSE.amdgpu for EMBED_FW=1" >&2; exit 1; }
+	@test -f "$(FW_LICENSE)" || { echo "FAIL: missing $(FW_LICENSE) for EMBED_FW=1" >&2; exit 1; }
 	@mkdir -p "$(RES_DIR)"
-	cp "../../build/fw/LICENSE.amdgpu" "$(RES_DIR)/LICENSE.amdgpu"
+	cp "$(FW_LICENSE)" "$(RES_DIR)/LICENSE.amdgpu"
 endif
 ifeq ($(SIGN),1)
 	@xattr -cr "$(BUNDLE)" 2>/dev/null || true
@@ -166,10 +177,6 @@ $(OBJ_DIR)/common/%.o: $(COMMON_DIR)/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/plugin/%.o: %.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(AGDC_OBJ): $(FBKEXT_DIR)/agdc.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

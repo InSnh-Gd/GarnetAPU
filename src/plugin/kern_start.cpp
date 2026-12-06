@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
+#include "display/dcn31.hpp"
+#include "display/display_controller.hpp"
 #include "display/fb_latebind.hpp"
 #include "fw_store.hpp"
 #include "gapu_contract.h"
+#include "gapu_dcn.h"
+#include "gapu_mem_policy.h"
 #include "hw_ip/gc_golden.hpp"
+#include "hw_ip/ih52_icm.hpp"
 #include "hw_ip/ip_discovery.hpp"
 #include "hw_ip/psp13.hpp"
 #include "hw_ip/smu13.hpp"
@@ -10,11 +15,13 @@
 #include "mem/vtrim.hpp"
 #include "mode_policy.hpp"
 #include "pci_owner.hpp"
+#include "power/power_mgr.hpp"
 #include "probe/probe.hpp"
 #include "umd/cs_patch.hpp"
 #include "umd/igpu_identity.hpp"
 #include "vbios_vfct.hpp"
 #include "vcn/vcn3.hpp"
+#include "vcn/vcn_userclient.hpp"
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_patcher.hpp>
@@ -77,6 +84,23 @@ KernelPatcher::KextInfo gKexts[kIdxCount] = {
 
 bool gPatched[kIdxCount] = {};
 bool gProbeStarted       = false;
+
+bool dcnUmaValidatorAdapter(GapuDeviceRecord *rec, uint64_t mcAddr, uint64_t sizeBytes) {
+    if (!rec || gapu_is_tagged_sysmem_pa(mcAddr)) {
+        return false;
+    }
+    uint64_t mcBase = 0;
+    uint64_t realUmaBytes = 0;
+    if (!GapuSharedRam::getUmaBounds(rec, &mcBase, &realUmaBytes)) {
+        // Mechanism B is not bound yet (early boot before AMDRadeonX6000 initVRAMInfo or
+        // -gapunogtt); GapuDcn31::validateLowerUma has already verified hardware UMA bounds.
+        return true;
+    }
+    if (!GapuSharedRam::isLowerUmaAddress(rec->hwMemObj, mcAddr)) {
+        return false;
+    }
+    return gapu_dcn_is_mc_addr_in_lower_uma(mcAddr, sizeBytes, mcBase, realUmaBytes);
+}
 
 void onProbeKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
                      mach_vm_address_t /*address*/, size_t /*size*/) {
@@ -196,6 +220,7 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         (void)GapuGcGolden::installX6000Hooks(patcher, index);
         (void)GapuSharedRam::installX6000Hooks(patcher, index);
         (void)GapuVcn3::installX6000Hooks(patcher, index);
+        (void)GapuPowerMgr::installX6000Hooks(patcher, index);
         IOLog("GarnetAPU: hooked AMDRadeonX6000\n");
         return;
     }
@@ -203,6 +228,7 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
     if (index == gKexts[kIdxIOAccel2].loadIndex && !gPatched[kIdxIOAccel2]) {
         gPatched[kIdxIOAccel2] = true;
         (void)GapuVtrim::resolveAccelFamilySymbols(patcher, index);
+        (void)GapuCsPatch::installIOAccel2Hooks(patcher, index);
     }
 }
 
@@ -217,8 +243,9 @@ static void gapuPluginStart() {
     }
 
     if (!GapuModePolicy::init() || !GapuPciOwner::init() || !GapuIpDiscovery::init() ||
-        !GapuSmu13::init() || !GapuSharedRam::init() || !GapuVtrim::init() ||
-        !GapuVcn3::init() || !GapuFbLateBind::init()) {
+        !GapuIh52Icm::init() || !GapuPowerMgr::init() || !GapuSmu13::init() ||
+        !GapuSharedRam::init() || !GapuVtrim::init() || !GapuVcn3::init() ||
+        !GapuFbLateBind::init()) {
         SYSLOG("gapu", "failed to initialize core locks/state — aborting fail-closed");
         return;
     }
@@ -239,15 +266,28 @@ static void gapuPluginStart() {
         GapuFbLateBind::signalUnavailable();
     }
 
+    // Wire cross-module callbacks before any target kext attaches.
+    GapuDcn31::setVblRegistrar(GapuIh52Icm::registerVblListener,
+                               GapuIh52Icm::unregisterVblListener);
+    GapuDcn31::setUmaValidator(dcnUmaValidatorAdapter);
+    AMDGarnetAPUBootDisplayController::registerUserClientFactory(
+        AMDGarnetAPUVcnUserClient::createUserClient);
+
     GapuIgpuIdentity::registerSysctls();
 
     lilu.onPatcherLoadForce(onPatcherLoad);
     lilu.onKextLoadForce(gKexts, kIdxCount, onKextLoad);
 
-    SYSLOG("gapu", "Full-SIP BootKC armed (embed_fw=%d req_mode=%d bootkc_fb=%d no_vcn=%d no_gtt=%d)",
+    SYSLOG("gapu",
+           "Full-SIP BootKC armed (embed_fw=%d req_mode=%d bootkc_fb=%d ih=%d pm=%d mediaext=%d dcc=%d dcnadv=%d no_vcn=%d no_gtt=%d)",
            GapuFwStore::isEmbeddedBuild() ? 1 : 0,
            static_cast<int>(GapuModePolicy::config().reqMode),
            GapuModePolicy::config().noBootKcFb ? 0 : 1,
+           GapuModePolicy::config().noIh ? 0 : 1,
+           GapuModePolicy::config().noPm ? 0 : 1,
+           GapuModePolicy::config().noMediaExt ? 0 : 1,
+           GapuModePolicy::config().dccEnabled ? 1 : 0,
+           GapuModePolicy::config().dcnAdvEnabled ? 1 : 0,
            GapuModePolicy::config().noVcn ? 1 : 0,
            GapuModePolicy::config().noGtt ? 1 : 0);
 }

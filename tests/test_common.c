@@ -2,14 +2,21 @@
 #include "gapu_abi_probe.h"
 #include "gapu_asic.h"
 #include "gapu_atom.h"
+#include "gapu_codec_parse.h"
 #include "gapu_contract.h"
+#include "gapu_dcn.h"
+#include "gapu_dcn_adv.h"
 #include "gapu_edid.h"
 #include "gapu_fw.h"
+#include "gapu_ih52.h"
 #include "gapu_ip_norm.h"
 #include "gapu_ipdisc.h"
+#include "gapu_macho_scan.h"
 #include "gapu_mem_policy.h"
 #include "gapu_mode.h"
 #include "gapu_pattern.h"
+#include "gapu_vcn_rdecode.h"
+#include "gapu_vcn_uapi.h"
 #include "gapu_vfct.h"
 
 #include <assert.h>
@@ -96,13 +103,19 @@ static void test_mode_and_gva_arbitration(void) {
     assert(gapu_resolve_mode(&env) == GAPU_MODE_OFF);
     env.watchdog_disarmed = false;
 
-    /* D15: EFI-only Mode 1 (no AuxKC FB) always resolves Mode 1. */
-    env.auxkc_fb_present = false;
+    /* Without built-in BootKC FB (-gapunobootkcfb), stay strictly Mode 1. */
+    env.bootkc_fb_present = false;
     env.requested_mode = GAPU_REQ_MODE_VFB;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+    env.requested_mode = GAPU_REQ_MODE_DISPLAY;
+    env.phase1b_display_enabled = true;
+    env.physical_sink_present = true;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
 
-    /* With AuxKC FB + active Garnet RX 9060 XT -> auto picks Mode 1 & defers GVA. */
-    env.auxkc_fb_present = true;
+    /* With BootKC FB + active Garnet RX 9060 XT -> auto picks Mode 1 & defers GVA. */
+    env.bootkc_fb_present = true;
+    env.phase1b_display_enabled = false;
+    env.physical_sink_present = false;
     env.requested_mode = GAPU_REQ_MODE_AUTO;
     env.requested_gva = GAPU_REQ_GVA_AUTO;
     env.garnet_pci_present = true;
@@ -126,21 +139,27 @@ static void test_mode_and_gva_arbitration(void) {
     assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
     assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_ACTIVE);
 
-    /* Phase 1B physical sink connected -> Mode 3 display; missing sink fails closed. */
+    /* S4 Mode 3 opt-in guardrail: auto stays on Mode 1/2 even when phase1b/sink flags set. */
     env.phase1b_display_enabled = true;
     env.physical_sink_present = true;
+    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+
+    /* Explicit gapumode=display enters Mode 3 when physical sink is present; fails closed when absent. */
+    env.requested_mode = GAPU_REQ_MODE_DISPLAY;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_DISPLAY);
 
     env.physical_sink_present = false;
-    env.requested_mode = GAPU_REQ_MODE_DISPLAY;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+    env.nvidia_pci_present = false;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
 
     /* Fail-closed GVA suppression on VCN fault or -gapunovcn. */
     env.vcn_healthy = false;
     env.requested_gva = GAPU_REQ_GVA_PREFER;
     assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_OFF);
 
-    /* Full-SIP BootKC runtime FB (zero AuxKC) resolves Mode 2 & Mode 3 cleanly (D20). */
+    /* Full-SIP 100% BootKC runtime FB resolves Mode 2 (auto) & Mode 3 (explicit display) cleanly. */
     memset(&env, 0, sizeof(env));
     env.vcn_healthy = true;
     env.bootkc_fb_present = true;
@@ -159,8 +178,10 @@ static void test_mode_and_gva_arbitration(void) {
 
     /* NullMoth disabled (-nvoff / nv_disable=1 / NullMothSafe.efi): fail over cleanly. */
     env.boot_arg_nv_off = true;
-    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    env.requested_mode = GAPU_REQ_MODE_DISPLAY;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_DISPLAY);
+    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
     env.phase1b_display_enabled = false;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
     env.boot_arg_nv_off = false;
@@ -946,6 +967,825 @@ static void test_abi_probes(void) {
     assert(gapu_probe_vidmem_layout(vidmem_future, sizeof(vidmem_future), &vidmem));
     assert(vidmem.size_off == 0x48u && vidmem.hw_mem_off == 0x138u);
     assert(!gapu_probe_vidmem_layout(vidmem_future, 16u, &vidmem));
+
+    /* 9. Sequoia (macOS 15.x) shifted ABI probe matrix. */
+    const uint8_t icm_reg_seq[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8b, 0x87, 0x40, 0x05, 0x00, 0x00, 0x5d, 0xc3
+    };
+    const uint8_t icm_unreg_seq[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8b, 0x9f, 0x40, 0x05, 0x00, 0x00, 0x5d, 0xc3
+    };
+    assert(gapu_probe_ttl_icm_offset(icm_reg_seq, sizeof(icm_reg_seq),
+                                     icm_unreg_seq, sizeof(icm_unreg_seq), &off) && off == 0x540u);
+
+    const uint8_t psp_seq[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0xc7, 0x83, 0x80, 0x7c, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0xeb, 0x0a,
+        0xc7, 0x83, 0x80, 0x7c, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_psp_asic_offset(psp_seq, sizeof(psp_seq), &off) && off == 0x7c80u);
+
+    const uint8_t smu_sw_seq[80] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0xbe, 0x60, 0x07, 0x00, 0x00,             /* mov esi, 0x760 */
+        0x41, 0x81, 0x3e, 0xa0, 0x02, 0x00, 0x00, /* cmp dword [r14], 0x2a0 */
+        0x75, 0x20,
+        0x83, 0x3b, 0x48,                         /* cmp dword [rbx], 0x48 */
+        0x75, 0x1b,
+        0xba, 0x60, 0x07, 0x00, 0x00,
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_smu_sw_layout(smu_sw_seq, sizeof(smu_sw_seq), &smu_sw));
+    assert(smu_sw.ctx_size == 0x760u && smu_sw.init_in_size == 0x2a0u && smu_sw.init_out_size == 0x48u);
+
+    const uint8_t ipcfg_seq[] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0x8b, 0x4f, 0x18,
+        0x48, 0x83, 0xc0, 0x20,
+        0x48, 0x05, 0x50, 0x02, 0x00, 0x00,
+        0x5d, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    assert(gapu_probe_ipconfig_layout(ipcfg_seq, sizeof(ipcfg_seq), &ipcfg));
+    assert(ipcfg.num_slots_off == 0x18u && ipcfg.array_start_off == 0x20u && ipcfg.slot_stride == 0x250u);
+
+    const uint8_t vm_fb_seq[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0xc1, 0xe0, 0x18,
+        0x48, 0x89, 0x83, 0xf8, 0x01, 0x00, 0x00,
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_vm_fb_offset(vm_fb_seq, sizeof(vm_fb_seq), &off) && off == 0x1f8u);
+
+    const uint8_t hwmem_seq[64] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0x48, 0x8b, 0x7f, 0x10,                   /* hw_iface +0x10 */
+        0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8b, 0x45, 0xa8,                   /* mc_base */
+        0x48, 0x89, 0x43, 0x58,
+        0x48, 0x8b, 0x4d, 0xb0,                   /* total */
+        0x48, 0x89, 0x4b, 0x48,
+        0x48, 0x8b, 0x55, 0xb8,                   /* visible */
+        0x48, 0x89, 0x53, 0x50,
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_hwmem_vram_layout(hwmem_seq, sizeof(hwmem_seq), &hwmem));
+    assert(hwmem.hw_iface_off == 0x10u && hwmem.total_off == 0x48u &&
+           hwmem.visible_off == 0x50u && hwmem.mc_base_off == 0x58u);
+
+    const uint8_t vidmem_seq[48] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x4c, 0x8b, 0x6f, 0x40,                   /* size_off +0x40 */
+        0x90, 0x90, 0x90, 0x90,
+        0x49, 0x8b, 0xbf, 0x20, 0x01, 0x00, 0x00, /* hw_mem_off +0x120 */
+        0x49, 0x8d, 0xb7, 0x28, 0x01, 0x00, 0x00,
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_vidmem_layout(vidmem_seq, sizeof(vidmem_seq), &vidmem));
+    assert(vidmem.size_off == 0x40u && vidmem.hw_mem_off == 0x120u);
+}
+
+static void wr64(uint8_t *p, uint64_t v) {
+    wr32(p, (uint32_t)(v & 0xFFFFFFFFu));
+    wr32(p + 4u, (uint32_t)(v >> 32));
+}
+
+static void test_ih52_icm(void) {
+    uint32_t byte_off = 0u;
+    assert(gapu_ih52_reg_byte_offset(0x1000u, GAPU_REG_IH_RB_WPTR, &byte_off));
+    assert(byte_off == (0x1000u + GAPU_REG_IH_RB_WPTR) * 4u);
+    assert(!gapu_ih52_reg_byte_offset(0x50000000u, 0x00000001u, &byte_off)); /* byte overflow */
+
+    uint32_t lo = 0u, hi = 0u;
+    assert(gapu_ih52_encode_ring_base(0x00000ABCDE123400ULL, &lo, &hi));
+    assert(lo == 0xBCDE1234u && hi == 0x0000000Au);
+    assert(!gapu_ih52_encode_ring_base(0x0000000012345678ULL, &lo, &hi)); /* misaligned */
+    assert(!gapu_ih52_encode_ring_base(0x0000100000000000ULL, &lo, &hi)); /* >= 44-bit */
+
+    uint32_t cntl = 0u;
+    assert(gapu_ih52_build_rb_cntl(GAPU_IH52_RING_SIZE_DEFAULT, true, true, true, &cntl));
+    assert((cntl & GAPU_IH_RB_CNTL_ENABLE) != 0u);
+    assert((cntl & GAPU_IH_RB_CNTL_ENABLE_INTR) != 0u);
+    assert((cntl & GAPU_IH_RB_CNTL_WPTR_WRITEBACK_ENABLE) != 0u);
+    assert(!gapu_ih52_build_rb_cntl(65535u, true, true, false, &cntl)); /* non-power-of-two */
+    assert(!gapu_ih52_build_rb_cntl(128u, true, true, false, &cntl));   /* below min */
+
+    /* Decode 32-byte IV entry for SDMA0 ring 0 trap. */
+    uint32_t dw[8];
+    memset(dw, 0, sizeof(dw));
+    dw[0] = (uint32_t)GAPU_IH_CLIENT_SDMA0 |
+            ((uint32_t)GAPU_IH_SRC_SDMA_TRAP << 8) |
+            (0u << 16) |
+            (2u << 24) |
+            (1u << 28);
+    dw[1] = 0x11223344u;
+    dw[2] = 0x0055ABCDu; /* ts_hi = 0xABCD, pasid = 0x0055 */
+    dw[3] = 0x12345678u;
+    dw[4] = 0xCAFE0001u;
+    dw[5] = 0xCAFE0002u;
+    dw[6] = 0xCAFE0003u;
+    dw[7] = 0xCAFE0004u;
+
+    gapu_ih52_iv_t iv;
+    assert(gapu_ih52_decode_iv(dw, &iv));
+    assert(iv.client_id == GAPU_IH_CLIENT_SDMA0 && iv.src_id == GAPU_IH_SRC_SDMA_TRAP);
+    assert(iv.ring_id == 0u && iv.vmid == 2u && iv.vmid_src == 1u && iv.pasid == 0x55u);
+    assert(iv.timestamp == 0x0000ABCD11223344ULL);
+    assert(iv.src_data[0] == 0xCAFE0001u && iv.src_data[3] == 0xCAFE0004u);
+
+    uint8_t raw[GAPU_IH52_IV_BYTES];
+    for (size_t i = 0u; i < 8u; ++i) {
+        wr32(raw + i * 4u, dw[i]);
+    }
+    gapu_ih52_iv_t iv_b;
+    assert(gapu_ih52_decode_iv_bytes(raw, &iv_b));
+    assert(memcmp(&iv, &iv_b, sizeof(iv)) == 0);
+
+    uint32_t apple_ids[2] = {0u, 0u};
+    size_t n_ids = gapu_ih52_iv_to_apple_irqs(&iv, apple_ids);
+    assert(n_ids >= 1u);
+    assert(apple_ids[0] == GAPU_APPLE_IRQ_SDMA0_TRAP_GFX || apple_ids[0] == GAPU_APPLE_IRQ_SDMA0_TRAP);
+
+    /* Reverse lookup & CP EOP / VCN / VM fault routing. */
+    uint8_t cid = 0u, sid = 0u;
+    assert(gapu_ih52_apple_irq_to_hw(GAPU_APPLE_IRQ_CP_EOP_RING0, &cid, &sid));
+    assert(cid == GAPU_IH_CLIENT_GRBM_CP && sid == GAPU_IH_SRC_CP_EOP);
+    assert(gapu_ih52_apple_irq_to_hw(GAPU_APPLE_IRQ_UVD_TRAP, &cid, &sid));
+    assert(cid == GAPU_IH_CLIENT_VCN && sid == GAPU_IH_SRC_VCN_UVD_TRAP);
+    assert(!gapu_ih52_apple_irq_to_hw(0x12345678u, &cid, &sid));
+
+    /* DCN VBL & HPD extraction. */
+    memset(&iv, 0, sizeof(iv));
+    iv.client_id = GAPU_IH_CLIENT_DCE;
+    iv.src_id = GAPU_IH_SRC_DC_D2_VBLANK;
+    uint32_t head = 99u;
+    assert(gapu_ih52_iv_to_vbl_head(&iv, &head) && head == 1u);
+
+    iv.src_id = GAPU_IH_SRC_DC_HPD;
+    iv.src_data[0] = 2u;
+    uint32_t hpd = 99u;
+    assert(gapu_ih52_iv_to_hpd_index(&iv, &hpd) && hpd == 2u);
+
+    size_t rcnt = 0u;
+    const gapu_ih52_route_entry_t *rt = gapu_ih52_route_table(&rcnt);
+    assert(rt != NULL && rcnt >= 20u);
+}
+
+static void test_macho_and_dyld_scanner(void) {
+    /* Synthetic 64-bit x86_64 Mach-O header + LC_SEGMENT_64("__TEXT"). */
+    uint8_t mh[256];
+    memset(mh, 0, sizeof(mh));
+    wr32(mh + 0u, GAPU_MH_MAGIC_64);
+    wr32(mh + 4u, GAPU_CPU_TYPE_X86_64);
+    wr32(mh + 12u, 6u);  /* MH_DYLIB */
+    wr32(mh + 16u, 1u);  /* ncmds */
+    wr32(mh + 20u, GAPU_SEG64_CMD_SIZE);
+
+    uint8_t *lc = mh + GAPU_MACHO_HEADER64_SIZE;
+    wr32(lc + 0u, GAPU_LC_SEGMENT_64);
+    wr32(lc + 4u, GAPU_SEG64_CMD_SIZE);
+    memcpy(lc + 8u, "__TEXT", 6u);
+    wr64(lc + 24u, 0x00007FFB110D4000ULL); /* vmaddr */
+    wr64(lc + 32u, 0x00000000004E8570ULL); /* vmsize */
+    wr64(lc + 40u, 0ULL);                  /* fileoff */
+    wr64(lc + 48u, 0x00000000004E8570ULL); /* filesize */
+
+    uint32_t ncmds = 0u, sizeofcmds = 0u;
+    size_t total_hdr = 0u;
+    assert(gapu_macho64_parse_header(mh, GAPU_MACHO_HEADER64_SIZE, &ncmds, &sizeofcmds, &total_hdr));
+    assert(ncmds == 1u && sizeofcmds == GAPU_SEG64_CMD_SIZE && total_hdr == GAPU_MACHO_HEADER64_SIZE + GAPU_SEG64_CMD_SIZE);
+
+    gapu_macho_text_bounds_t bounds;
+    const uint64_t load_addr = 0x00007FFB11104000ULL;
+    assert(gapu_macho64_find_text_segment(mh, sizeof(mh), load_addr, &bounds));
+    assert(bounds.text_vmaddr == 0x00007FFB110D4000ULL);
+    assert(bounds.text_vmsize == 0x4E8570ULL);
+    assert(bounds.slide == 0x30000LL);
+    assert(bounds.text_runtime_va == load_addr);
+    assert(bounds.text_runtime_end == load_addr + 0x4E8570ULL);
+
+    /* Reject overflow load_addr + vmsize, bad magic, and truncated buffer. */
+    assert(!gapu_macho64_find_text_segment(mh, sizeof(mh), UINT64_MAX - 0x100ULL, &bounds));
+    assert(!gapu_macho64_find_text_segment(mh, 40u, load_addr, &bounds));
+    mh[0] ^= 0xFFu;
+    assert(!gapu_macho64_parse_header(mh, GAPU_MACHO_HEADER64_SIZE, &ncmds, &sizeofcmds, &total_hdr));
+
+    /* dyld_all_image_infos + dyld_image_info parsing. */
+    uint8_t dyld_hdr[24];
+    memset(dyld_hdr, 0, sizeof(dyld_hdr));
+    wr32(dyld_hdr + 0u, 17u); /* version */
+    wr32(dyld_hdr + 4u, 2u);  /* infoArrayCount */
+    wr64(dyld_hdr + 8u, 0x00007FF812340000ULL);
+    gapu_dyld_infos_header_t dh;
+    assert(gapu_dyld_parse_all_image_infos(dyld_hdr, sizeof(dyld_hdr), &dh));
+    assert(dh.version == 17u && dh.info_array_count == 2u && dh.info_array_addr == 0x00007FF812340000ULL);
+
+    /* Reject invalid zero address with count > 0 and absurd count. */
+    wr64(dyld_hdr + 8u, 0ULL);
+    assert(!gapu_dyld_parse_all_image_infos(dyld_hdr, sizeof(dyld_hdr), &dh));
+    wr64(dyld_hdr + 8u, 0x10000ULL);
+    wr32(dyld_hdr + 4u, GAPU_DYLD_MAX_IMAGES + 1u);
+    assert(!gapu_dyld_parse_all_image_infos(dyld_hdr, sizeof(dyld_hdr), &dh));
+
+    uint8_t entries[GAPU_DYLD_IMAGE_INFO_SIZE * 2u];
+    memset(entries, 0, sizeof(entries));
+    wr64(entries + GAPU_DYLD_IMAGE_INFO_SIZE + 0u, 0x7FFB10B00000ULL);
+    wr64(entries + GAPU_DYLD_IMAGE_INFO_SIZE + 8u, 0x7FFB10B00100ULL);
+    gapu_dyld_image_entry_t ent;
+    assert(gapu_dyld_parse_image_entry(entries, sizeof(entries), 1u, &ent));
+    assert(ent.image_load_address == 0x7FFB10B00000ULL && ent.image_file_path_addr == 0x7FFB10B00100ULL);
+    assert(!gapu_dyld_parse_image_entry(entries, sizeof(entries), 2u, &ent));
+
+    /* Path matcher component-boundary tests. */
+    assert(gapu_umd_match_image_path("/System/Library/Extensions/AMDRadeonX6000GLDriver.bundle/Contents/MacOS/AMDRadeonX6000GLDriver", 128u) == GAPU_UMD_IMAGE_GL);
+    assert(gapu_umd_match_image_path("/System/Library/Extensions/AMDRadeonX6000MTLDriver.bundle/Contents/MacOS/AMDRadeonX6000MTLDriver", 128u) == GAPU_UMD_IMAGE_MTL);
+    assert(gapu_umd_match_image_path("/System/Library/Extensions/AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2", 128u) == GAPU_UMD_IMAGE_VA2);
+    assert(gapu_umd_match_image_path("AMDRadeonVADriver2", 32u) == GAPU_UMD_IMAGE_VA2);
+    assert(gapu_umd_match_image_path("/tmp/FakeAMDRadeonX6000GLDriver", 64u) == GAPU_UMD_IMAGE_NONE);
+    assert(gapu_umd_match_image_path("/tmp/AMDRadeonX6000GLDriver2", 64u) == GAPU_UMD_IMAGE_NONE);
+}
+
+static void fix_edid_block_checksum(uint8_t blk[128]) {
+    uint8_t sum = 0u;
+    for (size_t i = 0u; i < 127u; ++i) {
+        sum = (uint8_t)(sum + blk[i]);
+    }
+    blk[127] = (uint8_t)(0u - sum);
+}
+
+static void test_dcn_core(void) {
+    /* Register offset helpers & strides. */
+    uint32_t boff = 0u;
+    assert(gapu_dcn_reg_byte_offset(0x40u, GAPU_DCN_REG_OTG0_CONTROL, &boff));
+    assert(boff == (0x40u + GAPU_DCN_REG_OTG0_CONTROL) * 4u);
+    assert(gapu_dcn_otg_reg(1u, GAPU_DCN_REG_OTG0_CONTROL) == GAPU_DCN_REG_OTG1_CONTROL);
+    assert(gapu_dcn_hubp_reg(1u, GAPU_DCN_REG_HUBP0_PRIMARY_SURF_ADDR) == GAPU_DCN_REG_HUBP0_PRIMARY_SURF_ADDR + GAPU_DCN_HUBP_STRIDE);
+    assert(gapu_dcn_dpp_reg(1u, GAPU_DCN_REG_CM0_GAMCOR_CONTROL) == GAPU_DCN_REG_CM0_GAMCOR_CONTROL + GAPU_DCN_DPP_STRIDE);
+    assert(gapu_dcn_aux_reg(1u, GAPU_DCN_REG_DP_AUX0_CONTROL) == GAPU_DCN_REG_DP_AUX0_CONTROL + GAPU_DCN_AUX_STRIDE);
+    assert(gapu_dcn_hpd_reg(1u) == GAPU_DCN_REG_HPD0_INT_STATUS + GAPU_DCN_HPD_STRIDE);
+    assert(gapu_dcn_bl_reg(1u, GAPU_DCN_REG_BL0_PWM_CNTL) == GAPU_DCN_REG_BL0_PWM_CNTL + GAPU_DCN_BL_STRIDE);
+    assert(gapu_dcn_dig_reg(1u, GAPU_DCN_REG_DIG0_FE_CNTL) == GAPU_DCN_REG_DIG0_FE_CNTL + GAPU_DCN_DIG_STRIDE);
+    assert(gapu_dcn_dsc_reg(1u, GAPU_DCN_REG_DSC_TOP0_CONTROL) == GAPU_DCN_REG_DSC_TOP0_CONTROL + GAPU_DCN_DSC_STRIDE);
+    assert(gapu_dcn_az_reg(1u, GAPU_DCN_REG_AZ_EP0_INDEX) == GAPU_DCN_REG_AZ_EP0_INDEX + GAPU_DCN_AZ_STRIDE);
+
+    /* HUBP surface math + lower-UMA scanout bounds. */
+    gapu_dcn_hubp_surface_t surf;
+    assert(gapu_dcn_calc_hubp_surface(0x000000F400200000ULL, 1920u, 1080u, 4u,
+                                      GAPU_DCN_SURF_FMT_ARGB8888, GAPU_DCN_TILE_LINEAR, 0u, &surf));
+    assert(surf.aligned_bytes_per_row >= 1920u * 4u);
+    assert((surf.aligned_bytes_per_row % GAPU_DCN_SURFACE_ALIGN_BYTES) == 0u);
+    assert(surf.addr_lo == 0x00200000u && surf.addr_hi == 0x000000F4u);
+    assert(!gapu_dcn_calc_hubp_surface(GAPU_DCN_DMA_ADDR_LIMIT, 1920u, 1080u, 4u,
+                                       GAPU_DCN_SURF_FMT_ARGB8888, GAPU_DCN_TILE_LINEAR, 0u, &surf));
+    assert(!gapu_dcn_calc_hubp_surface(0x000000F400200004ULL, 1920u, 1080u, 4u,
+                                       GAPU_DCN_SURF_FMT_ARGB8888, GAPU_DCN_TILE_LINEAR, 0u, &surf));
+
+    const uint64_t uma_base = 0x000000F400000000ULL;
+    const uint64_t uma_512m = 512ULL << 20;
+    assert(gapu_dcn_is_mc_addr_in_lower_uma(uma_base + 0x200000ULL, surf.surface_bytes, uma_base, uma_512m));
+    assert(!gapu_dcn_is_mc_addr_in_lower_uma(uma_base + uma_512m, surf.surface_bytes, uma_base, uma_512m));
+    assert(!gapu_dcn_is_mc_addr_in_lower_uma(uma_base + uma_512m - 4096ULL, 8192ULL, uma_base, uma_512m));
+
+    /* DPP scaler bypass vs upscale & scaling eligibility. */
+    gapu_dcn_dpp_scaler_t scl;
+    assert(gapu_dcn_calc_dpp_scaler(3840u, 2160u, 3840u, 2160u, true, &scl) && scl.bypass);
+    assert(gapu_dcn_calc_dpp_scaler(1920u, 1080u, 3840u, 2160u, true, &scl) && !scl.bypass);
+    assert(scl.horz_ratio_reg > 0u && scl.vert_ratio_reg > 0u);
+    assert(gapu_dcn_can_use_dpp_scaling(1920u, 1080u, 60u, 3840u, 2160u, 60u));
+    assert(!gapu_dcn_can_use_dpp_scaling(1920u, 1080u, 120u, 3840u, 2160u, 60u));
+
+    /* OTG timing encode/decode round-trip. */
+    gapu_dcn_timing_t t1080;
+    memset(&t1080, 0, sizeof(t1080));
+    t1080.h_active = 1920u; t1080.h_front_porch = 88u; t1080.h_sync_width = 44u; t1080.h_back_porch = 148u;
+    t1080.v_active = 1080u; t1080.v_front_porch = 4u;  t1080.v_sync_width = 5u;  t1080.v_back_porch = 36u;
+    t1080.pixel_clock_khz = 148500u; t1080.refresh_hz = 60u;
+    t1080.h_sync_positive = true; t1080.v_sync_positive = true;
+
+    gapu_dcn_otg_regs_t otg_regs;
+    assert(gapu_dcn_calc_otg_timing(&t1080, &otg_regs));
+    gapu_dcn_timing_t t_dec;
+    assert(gapu_dcn_decode_otg_timing(&otg_regs, &t_dec));
+    assert(t_dec.h_active == 1920u && t_dec.v_active == 1080u);
+    assert(t_dec.h_front_porch == 88u && t_dec.h_sync_width == 44u && t_dec.h_back_porch == 148u);
+    assert(t_dec.v_front_porch == 4u && t_dec.v_sync_width == 5u && t_dec.v_back_porch == 36u);
+
+    /* DMCUB & AtomBIOS CRTC descriptors. */
+    gapu_dmcub_cmd_t dm_cmd;
+    assert(gapu_dcn_build_dmcub_pclk_cmd(0u, 148500u, 8u, 0u, 1u, &dm_cmd));
+    assert(dm_cmd.bytes[0] == GAPU_DMUB_CMD_TYPE_VBIOS && dm_cmd.bytes[1] == GAPU_DMUB_SUB_SET_PIXEL_CLOCK);
+    assert(gapu_dcn_build_dmcub_crtc_cmd(0u, &t1080, 2u, &dm_cmd));
+    assert(dm_cmd.bytes[0] == GAPU_DMUB_CMD_TYPE_VBIOS && dm_cmd.bytes[1] == GAPU_DMUB_SUB_SET_CRTC_TIMING);
+    gapu_atombios_crtc_params_t atom_crtc;
+    assert(gapu_dcn_build_atombios_crtc_params(0u, &t1080, 8u, 1u, &atom_crtc));
+    assert(atom_crtc.pixel_clock_10khz == 14850u && atom_crtc.h_disp == 1920u && atom_crtc.v_disp == 1080u);
+
+    /* 10-bit 256-entry Gamma LUT encoder (8-bit and 16-bit inputs). */
+    uint8_t gamma8[256];
+    for (size_t i = 0u; i < 256u; ++i) {
+        gamma8[i] = (uint8_t)i;
+    }
+    gapu_dcn_gamma_lut_t lut;
+    assert(gapu_dcn_encode_gamma_lut(1u, 256u, 8u, gamma8, &lut));
+    assert(lut.r[0] == 0u && lut.r[255] == 1023u && lut.g[128] == lut.r[128] && lut.b[128] == lut.r[128]);
+    assert(!gapu_dcn_encode_gamma_lut(2u, 256u, 8u, gamma8, &lut));
+
+    /* eDP PWM backlight encode/decode round-trip. */
+    gapu_dcn_pwm_regs_t pwm;
+    assert(gapu_dcn_calc_pwm_backlight(512u, 1000u, GAPU_DCN_DEFAULT_REFCLK_HZ, &pwm));
+    uint32_t dec_lvl = gapu_dcn_decode_pwm_level(pwm.period_cntl_reg, pwm.pwm_cntl_reg);
+    assert(dec_lvl >= 510u && dec_lvl <= 514u);
+    assert(gapu_dcn_calc_pwm_backlight(0u, 1000u, GAPU_DCN_DEFAULT_REFCLK_HZ, &pwm));
+    assert(gapu_dcn_decode_pwm_level(pwm.period_cntl_reg, pwm.pwm_cntl_reg) == 0u);
+    assert(gapu_dcn_calc_pwm_backlight(1024u, 1000u, GAPU_DCN_DEFAULT_REFCLK_HZ, &pwm));
+    assert(gapu_dcn_decode_pwm_level(pwm.period_cntl_reg, pwm.pwm_cntl_reg) == 1024u);
+
+    /* Full EDID 1.4 + CEA-861 extension (SAD + Speaker Alloc + HDMI Forum VSDB). */
+    uint8_t edid256[256];
+    memset(edid256, 0, sizeof(edid256));
+    gapu_edid_build_vfb(edid256, 0u);
+    edid256[126] = 1u; /* 1 extension block */
+    fix_edid_block_checksum(edid256);
+
+    uint8_t *cea = edid256 + 128u;
+    cea[0] = 0x02u; /* CEA-861 tag */
+    cea[1] = 0x03u; /* rev 3 */
+    size_t cpos = 4u;
+    /* Audio Data Block (tag=1, len=3): LPCM 2ch, 48kHz, 16/24-bit */
+    cea[cpos++] = (1u << 5) | 3u;
+    cea[cpos++] = (1u << 3) | 1u;
+    cea[cpos++] = 0x07u;
+    cea[cpos++] = 0x05u;
+    /* Video Data Block (tag=2, len=2): VIC 97 (4K60), VIC 16 (1080p60) */
+    cea[cpos++] = (2u << 5) | 2u;
+    cea[cpos++] = 97u;
+    cea[cpos++] = 16u;
+    /* Speaker Allocation Data Block (tag=4, len=3) */
+    cea[cpos++] = (4u << 5) | 3u;
+    cea[cpos++] = 0x01u; /* FL/FR */
+    cea[cpos++] = 0x00u;
+    cea[cpos++] = 0x00u;
+    /* HDMI Forum VSDB (OUI 0xC45DD8, len=11): max_tmds=600MHz, FRL=5 (4x10G), DSC 1.2 */
+    cea[cpos++] = (3u << 5) | 11u;
+    cea[cpos++] = 0xD8u; cea[cpos++] = 0x5Du; cea[cpos++] = 0xC4u;
+    cea[cpos++] = 0x01u; /* version */
+    cea[cpos++] = 120u;  /* 600 MHz */
+    cea[cpos++] = 0x00u;
+    cea[cpos++] = 0x00u;
+    cea[cpos++] = (5u << 4); /* max_frl_rate = 5 */
+    cea[cpos++] = 0x00u;
+    cea[cpos++] = 0x00u;
+    cea[cpos++] = 0x80u; /* DSC 1.2 supported */
+    cea[2] = (uint8_t)cpos;
+    fix_edid_block_checksum(cea);
+
+    gapu_dcn_edid_info_t einfo;
+    assert(gapu_dcn_parse_edid(edid256, sizeof(edid256), &einfo));
+    assert(einfo.valid && einfo.is_hdmi && einfo.max_frl_rate == 5u && einfo.dsc_1p2_supported);
+    assert(einfo.sad_count == 1u && einfo.sads[0].format_code == 1u && einfo.speaker_alloc == 0x01u);
+    assert(einfo.mode_count >= 2u);
+
+    /* DisplayID 1.3 extension block (Type I detailed timing). */
+    uint8_t edid_did[256];
+    memcpy(edid_did, edid256, 128u);
+    uint8_t *did = edid_did + 128u;
+    memset(did, 0, 128u);
+    did[0] = 0x70u; /* DisplayID extension tag */
+    did[1] = 0x13u; /* DisplayID v1.3 */
+    did[2] = 23u;   /* payload bytes: 3-byte block hdr + 20-byte Type I timing */
+    did[3] = 0x03u; /* primary use */
+    did[4] = 0x00u; /* ext count */
+    did[5] = 0x03u; /* Type I Detailed Timing block tag */
+    did[6] = 0x00u;
+    did[7] = 20u;
+    /* 2560x1440@120Hz synthetic timing: pclk=(497750/10)-1 = 49774 */
+    uint32_t pclk_did = 49774u;
+    did[8]  = (uint8_t)(pclk_did & 0xFFu);
+    did[9]  = (uint8_t)((pclk_did >> 8) & 0xFFu);
+    did[10] = (uint8_t)((pclk_did >> 16) & 0xFFu);
+    did[11] = 0x80u; /* preferred */
+    wr16(did + 12u, 2559u); /* h_active - 1 */
+    wr16(did + 14u, 159u);  /* h_blank - 1 */
+    wr16(did + 16u, 47u | 0x8000u); /* h_fp - 1 + pos sync */
+    wr16(did + 18u, 31u);   /* h_sw - 1 */
+    wr16(did + 20u, 1439u); /* v_active - 1 */
+    wr16(did + 22u, 80u);   /* v_blank - 1 */
+    wr16(did + 24u, 2u);    /* v_fp - 1 */
+    wr16(did + 26u, 4u);    /* v_sw - 1 */
+    /* DisplayID section checksum at byte 5 + 23 = 28 */
+    uint8_t dsum = 0u;
+    for (size_t i = 1u; i < 28u; ++i) {
+        dsum = (uint8_t)(dsum + did[i]);
+    }
+    did[28] = (uint8_t)(0u - dsum);
+    fix_edid_block_checksum(did);
+
+    gapu_dcn_edid_info_t did_info;
+    assert(gapu_dcn_parse_edid(edid_did, sizeof(edid_did), &did_info));
+    bool found_1440 = false;
+    for (uint32_t i = 0u; i < did_info.mode_count; ++i) {
+        if (did_info.modes[i].timing.h_active == 2560u && did_info.modes[i].timing.v_active == 1440u) {
+            found_1440 = true;
+        }
+    }
+    assert(found_1440);
+
+    /* Fallback GOP ladder. */
+    gapu_dcn_edid_info_t fb_info;
+    assert(gapu_dcn_build_fallback_ladder(&t1080, &fb_info));
+    assert(fb_info.mode_count >= 1u && fb_info.modes[0].timing.h_active == 1920u);
+}
+
+static void test_dcn_advanced(void) {
+    /* 1. DSC 1.2a PPS & DCN register packing. */
+    gapu_dsc_input_t din;
+    memset(&din, 0, sizeof(din));
+    din.pic_width = 3840u;
+    din.pic_height = 2160u;
+    din.bpc = 10u;
+    din.target_bpp_x16 = 128u; /* 8.0 bpp */
+    din.block_pred_enable = true;
+
+    gapu_dsc_config_t dcfg;
+    assert(gapu_dsc_calc_params(&din, &dcfg));
+    assert(dcfg.dsc_version_major == 1u && dcfg.dsc_version_minor == 2u);
+    assert(dcfg.slice_count >= 2u && (3840u % dcfg.slice_count) == 0u);
+    assert(dcfg.chunk_size > 0u);
+
+    uint8_t pps[GAPU_DSC_PPS_SIZE];
+    assert(gapu_dsc_build_pps(&dcfg, pps));
+    assert(pps[0] == 0x12u); /* DSC 1.2 */
+    assert(((uint16_t)pps[6] << 8 | pps[7]) == 2160u);
+    assert(((uint16_t)pps[8] << 8 | pps[9]) == 3840u);
+
+    uint32_t pps_regs[GAPU_DCN_DSC_PPS_REG_COUNT];
+    assert(gapu_dsc_pack_dcn_pps_regs(pps, pps_regs));
+    assert((pps_regs[0] & 0xFFu) == 0x12u);
+
+    /* 2. HDMI 2.1 FRL rate/lane selector & SCDC table. */
+    gapu_frl_mode_req_t freq;
+    memset(&freq, 0, sizeof(freq));
+    freq.pixel_clock_khz = 1188000u; /* 4K@120Hz 10bpc (~35.6 Gbps -> fits uncompressed in FRL 6 4x12G) */
+    freq.bpc = 10u;
+    freq.max_sink_frl_rate = 6u; /* 4x12 Gbps */
+    freq.max_ffe_levels = 3u;
+    freq.dsc_allowed = true;
+    freq.dsc_bpp_x16 = 128u;
+
+    gapu_frl_config_t fcfg;
+    assert(gapu_frl_select_config(&freq, &fcfg));
+    assert(fcfg.frl_rate >= 4u && fcfg.lane_count == 4u && !fcfg.requires_dsc);
+
+    /* High-bandwidth 8K60 requiring DSC when allowed, rejected when disallowed. */
+    freq.pixel_clock_khz = 2376000u;
+    freq.max_sink_frl_rate = 6u;
+    freq.dsc_allowed = false;
+    assert(!gapu_frl_select_config(&freq, &fcfg));
+    freq.dsc_allowed = true;
+    assert(gapu_frl_select_config(&freq, &fcfg) && fcfg.requires_dsc);
+
+    gapu_scdc_write_t scdc[GAPU_SCDC_MAX_WRITES];
+    size_t scdc_cnt = 0u;
+    assert(gapu_frl_build_scdc_table(&fcfg, scdc, GAPU_SCDC_MAX_WRITES, &scdc_cnt));
+    assert(scdc_cnt >= 2u);
+
+    /* 3. DP 1.4 CR + EQ link-training state machine. */
+    gapu_dp_lt_state_t lt;
+    assert(gapu_dp_lt_init(&lt, GAPU_DP_RATE_HBR3, 4u, true, true, true));
+    gapu_dp_lt_action_t act;
+    assert(gapu_dp_lt_step(&lt, NULL, &act));
+    assert(act.next_phase == GAPU_DP_LT_CR && act.training_pattern == GAPU_DP_TPS1 && act.write_link_cfg);
+
+    /* Simulate CR achieved across all 4 lanes -> transitions to EQ with TPS4. */
+    const uint8_t cr_ok[6] = { 0x11u, 0x11u, 0x00u, 0x00u, 0x00u, 0x00u };
+    assert(gapu_dp_lt_step(&lt, cr_ok, &act));
+    assert(act.next_phase == GAPU_DP_LT_EQ && act.training_pattern == GAPU_DP_TPS4);
+
+    /* Simulate EQ + symbol lock + interlane align achieved -> DONE with TPS_DISABLE. */
+    const uint8_t eq_ok[6] = { 0x77u, 0x77u, 0x01u, 0x00u, 0x00u, 0x00u };
+    assert(gapu_dp_lt_step(&lt, eq_ok, &act));
+    assert(act.next_phase == GAPU_DP_LT_DONE && act.training_pattern == GAPU_DP_TPS_DISABLE);
+
+    /* Simulate persistent CR failure -> bounded fallback down to FAILED. */
+    assert(gapu_dp_lt_init(&lt, GAPU_DP_RATE_RBR, 2u, false, false, true));
+    assert(gapu_dp_lt_step(&lt, NULL, &act));
+    const uint8_t cr_fail[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    for (int step = 0; step < 32 && lt.phase != GAPU_DP_LT_FAILED; ++step) {
+        (void)gapu_dp_lt_step(&lt, cr_fail, &act);
+    }
+    assert(lt.phase == GAPU_DP_LT_FAILED);
+
+    /* 4. HDAU / Azalia ELD v2 packet builder. */
+    gapu_dcn_edid_info_t einfo;
+    memset(&einfo, 0, sizeof(einfo));
+    einfo.valid = true;
+    einfo.manufacturer_id = 0x1E6Du;
+    einfo.product_code = 0x5B99u;
+    memcpy(einfo.monitor_name, "GAPU-HDR", 8u);
+    einfo.speaker_alloc = 0x01u;
+    einfo.sad_count = 1u;
+    einfo.sads[0].raw[0] = 0x09u;
+    einfo.sads[0].raw[1] = 0x07u;
+    einfo.sads[0].raw[2] = 0x05u;
+
+    uint8_t eld[GAPU_ELD_MAX_SIZE];
+    size_t eld_len = 0u;
+    assert(gapu_hdau_build_eld_v2(&einfo, 0x0102030405060708ULL, GAPU_ELD_CONN_DP, eld, &eld_len));
+    assert(eld_len >= 20u && (eld_len % 4u) == 0u);
+    assert(((eld[0] >> 3) & 0x1Fu) == 2u); /* ELD v2 */
+    assert(((eld[5] >> 4) & 0x0Fu) == 1u); /* SAD count = 1 */
+    assert(((eld[5] >> 2) & 0x03u) == GAPU_ELD_CONN_DP);
+}
+
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   bit_pos;
+} test_bw_t;
+
+static void bw_write(test_bw_t *bw, uint32_t val, unsigned nbits) {
+    for (unsigned i = 0u; i < nbits; ++i) {
+        size_t byte_i = bw->bit_pos >> 3;
+        unsigned bit_i = 7u - (unsigned)(bw->bit_pos & 7u);
+        assert(byte_i < bw->cap);
+        uint32_t bit = (val >> (nbits - 1u - i)) & 1u;
+        if (bit) {
+            bw->buf[byte_i] |= (uint8_t)(1u << bit_i);
+        }
+        bw->bit_pos++;
+    }
+}
+
+static size_t bw_byte_len(const test_bw_t *bw) {
+    return (bw->bit_pos + 7u) >> 3;
+}
+
+static void test_codec_parse_and_vcn_rdecode(void) {
+    /* 1. AV1 LEB128 + OBU_SEQUENCE_HEADER + av1C + OBU_FRAME keyframe + tile group. */
+    const uint8_t leb_bytes[] = { 0x80u, 0x02u }; /* 256 */
+    uint32_t leb_val = 0u;
+    size_t leb_used = 0u;
+    assert(gapu_av1_read_leb128(leb_bytes, sizeof(leb_bytes), &leb_val, &leb_used) == GAPU_CODEC_OK);
+    assert(leb_val == 256u && leb_used == 2u);
+
+    /* Construct minimal valid AV1 OBU_SEQUENCE_HEADER payload (reduced_still_picture_header=1, 640x360, 8-bit 4:2:0). */
+    uint8_t seq_payload[32];
+    memset(seq_payload, 0, sizeof(seq_payload));
+    test_bw_t bw = { seq_payload, sizeof(seq_payload), 0u };
+    bw_write(&bw, 0u, 3u);   /* seq_profile = 0 (Main) */
+    bw_write(&bw, 1u, 1u);   /* still_picture = 1 */
+    bw_write(&bw, 1u, 1u);   /* reduced_still_picture_header = 1 */
+    bw_write(&bw, 4u, 5u);   /* seq_level_idx[0] = 4 */
+    bw_write(&bw, 9u, 4u);   /* frame_width_bits_minus_1 = 9 -> 10 bits */
+    bw_write(&bw, 8u, 4u);   /* frame_height_bits_minus_1 = 8 -> 9 bits */
+    bw_write(&bw, 639u, 10u);/* max_frame_width_minus_1 */
+    bw_write(&bw, 359u, 9u); /* max_frame_height_minus_1 */
+    bw_write(&bw, 0u, 1u);   /* use_128x128_superblock = 0 (64x64) */
+    bw_write(&bw, 0u, 1u);   /* enable_filter_intra */
+    bw_write(&bw, 0u, 1u);   /* enable_intra_edge_filter */
+    bw_write(&bw, 0u, 1u);   /* enable_superres */
+    bw_write(&bw, 1u, 1u);   /* enable_cdef */
+    bw_write(&bw, 0u, 1u);   /* enable_restoration */
+    /* color_config (profile 0): high_bitdepth=0, mono_chrome=0, color_desc=0, range=0, chroma_pos=0, sep_uv=0 */
+    bw_write(&bw, 0u, 1u);
+    bw_write(&bw, 0u, 1u);
+    bw_write(&bw, 0u, 1u);
+    bw_write(&bw, 0u, 1u);
+    bw_write(&bw, 0u, 2u);
+    bw_write(&bw, 0u, 1u);
+    bw_write(&bw, 0u, 1u);   /* film_grain_params_present = 0 */
+    bw_write(&bw, 1u, 1u);   /* trailing bit */
+    const size_t seq_len = bw_byte_len(&bw);
+
+    gapu_av1_seq_hdr_t av1_seq;
+    assert(gapu_av1_parse_seq_header(seq_payload, seq_len, &av1_seq) == GAPU_CODEC_OK);
+    assert(av1_seq.valid && av1_seq.seq_profile == 0u && av1_seq.bit_depth == 8u);
+    assert(av1_seq.max_frame_width == 640u && av1_seq.max_frame_height == 360u && av1_seq.enable_cdef);
+
+    /* Wrap inside ISO-BMFF av1C box. */
+    uint8_t av1c[64];
+    av1c[0] = 0x81u; /* marker=1, version=1 */
+    av1c[1] = 0x04u; /* profile=0, level=4 */
+    av1c[2] = 0x0Cu; /* 8-bit 4:2:0 */
+    av1c[3] = 0x00u;
+    av1c[4] = (uint8_t)((GAPU_AV1_OBU_SEQUENCE_HEADER << 3) | 0x02u); /* has_size=1 */
+    av1c[5] = (uint8_t)seq_len;
+    memcpy(av1c + 6u, seq_payload, seq_len);
+    gapu_av1_seq_hdr_t av1c_seq;
+    assert(gapu_av1_parse_av1c_config(av1c, 6u + seq_len, &av1c_seq) == GAPU_CODEC_OK);
+    assert(av1c_seq.max_frame_width == 640u && av1c_seq.max_frame_height == 360u);
+
+    /* Construct matching OBU_FRAME (keyframe, reduced still header, 1x1 tile + 8-byte tile data). */
+    uint8_t frm_payload[64];
+    memset(frm_payload, 0, sizeof(frm_payload));
+    test_bw_t fbw = { frm_payload, sizeof(frm_payload), 0u };
+    bw_write(&fbw, 0u, 1u);   /* render_and_frame_size_different = 0 */
+    bw_write(&fbw, 0u, 1u);   /* allow_intrabc = 0 (still_picture sets allow_screen_content_tools=0? wait: seq_force_screen_content_tools=2 -> read 1 bit? No, reduced_still skips to frame_size, then tile_info) */
+    /* Wait: for reduced_still_picture_header=1, seq_force_screen_content_tools=0 so allow_screen_content_tools=0,
+       so allow_intrabc is NOT coded! Let's build exact bit sequence directly below. */
+    memset(frm_payload, 0, sizeof(frm_payload));
+    fbw.bit_pos = 0u;
+    bw_write(&fbw, 0u, 1u);   /* render_and_frame_size_different = 0 */
+    /* tile_info: 640x360 with 64x64 SB => 10x6 SBs -> uniform=1, col_inc=0, row_inc=0 */
+    bw_write(&fbw, 1u, 1u);   /* uniform_tile_spacing_flag = 1 */
+    bw_write(&fbw, 0u, 1u);   /* tile_cols_log2 increment = 0 */
+    bw_write(&fbw, 0u, 1u);   /* tile_rows_log2 increment = 0 */
+    /* quantization_params: base_q_idx=40, diff_uv_delta=0, delta_q_y_dc=0, delta_q_u_dc=0, delta_q_u_ac=0, using_qmatrix=0 */
+    bw_write(&fbw, 40u, 8u);
+    bw_write(&fbw, 0u, 1u);   /* DeltaQYDc present=0 */
+    bw_write(&fbw, 0u, 1u);   /* diff_uv_delta=0 */
+    bw_write(&fbw, 0u, 1u);   /* DeltaQUDc present=0 */
+    bw_write(&fbw, 0u, 1u);   /* DeltaQUAc present=0 */
+    bw_write(&fbw, 0u, 1u);   /* using_qmatrix=0 */
+    /* segmentation_params: enabled=0 */
+    bw_write(&fbw, 0u, 1u);
+    /* delta_q_params (base_q_idx > 0): delta_q_present=0 */
+    bw_write(&fbw, 0u, 1u);
+    /* loop_filter_params: level[0]=10, level[1]=10, level[2]=8, level[3]=8, sharpness=1, delta_enabled=0 */
+    bw_write(&fbw, 10u, 6u);
+    bw_write(&fbw, 10u, 6u);
+    bw_write(&fbw, 8u, 6u);
+    bw_write(&fbw, 8u, 6u);
+    bw_write(&fbw, 1u, 3u);
+    bw_write(&fbw, 0u, 1u);
+    /* cdef_params (enable_cdef=1, !coded_lossless): damping_minus_3=2, bits=0, y_pri=3, y_sec=1, uv_pri=2, uv_sec=0 */
+    bw_write(&fbw, 2u, 2u);
+    bw_write(&fbw, 0u, 2u);
+    bw_write(&fbw, 3u, 4u);
+    bw_write(&fbw, 1u, 2u);
+    bw_write(&fbw, 2u, 4u);
+    bw_write(&fbw, 0u, 2u);
+    /* tx_mode: tx_mode_select=1 */
+    bw_write(&fbw, 1u, 1u);
+    /* reduced_tx_set=0 */
+    bw_write(&fbw, 0u, 1u);
+    /* byte-align before tile group payload */
+    const size_t fhdr_bytes = bw_byte_len(&fbw);
+    memset(frm_payload + fhdr_bytes, 0xA5u, 8u);
+    const size_t frm_total = fhdr_bytes + 8u;
+
+    /* Assemble full AV1 temporal unit: OBU_SEQUENCE_HEADER + OBU_FRAME. */
+    uint8_t av1_pkt[128];
+    size_t p = 0u;
+    av1_pkt[p++] = (uint8_t)((GAPU_AV1_OBU_SEQUENCE_HEADER << 3) | 0x02u);
+    av1_pkt[p++] = (uint8_t)seq_len;
+    memcpy(av1_pkt + p, seq_payload, seq_len); p += seq_len;
+    av1_pkt[p++] = (uint8_t)((GAPU_AV1_OBU_FRAME << 3) | 0x02u);
+    av1_pkt[p++] = (uint8_t)frm_total;
+    memcpy(av1_pkt + p, frm_payload, frm_total); p += frm_total;
+
+    gapu_av1_seq_hdr_t pkt_seq;
+    memset(&pkt_seq, 0, sizeof(pkt_seq));
+    gapu_av1_frame_hdr_t av1_frm;
+    assert(gapu_av1_parse_packet(av1_pkt, p, &pkt_seq, NULL, &av1_frm) == GAPU_CODEC_OK);
+    assert(av1_frm.valid && av1_frm.frame_width == 640u && av1_frm.frame_height == 360u);
+    assert(av1_frm.base_q_idx == 40u && av1_frm.cdef_damping == 5u && av1_frm.tile_count == 1u);
+    assert(av1_frm.tiles[0].size == 8u);
+
+    /* 2. VP9 keyframe + 2-frame superframe parser. */
+    uint8_t vp9_kf[64];
+    memset(vp9_kf, 0, sizeof(vp9_kf));
+    test_bw_t vbw = { vp9_kf, sizeof(vp9_kf), 0u };
+    bw_write(&vbw, 2u, 2u);    /* frame_marker = 2 */
+    bw_write(&vbw, 0u, 1u);    /* profile_low = 0 */
+    bw_write(&vbw, 0u, 1u);    /* profile_high = 0 (Profile 0) */
+    bw_write(&vbw, 0u, 1u);    /* show_existing_frame = 0 */
+    bw_write(&vbw, 0u, 1u);    /* frame_type = 0 (KEY_FRAME) */
+    bw_write(&vbw, 1u, 1u);    /* show_frame = 1 */
+    bw_write(&vbw, 0u, 1u);    /* error_resilient_mode = 0 */
+    /* sync code 0x49 0x83 0x42 */
+    bw_write(&vbw, 0x49u, 8u);
+    bw_write(&vbw, 0x83u, 8u);
+    bw_write(&vbw, 0x42u, 8u);
+    /* color_config (profile 0): color_space=1 (BT.601), color_range=0 */
+    bw_write(&vbw, 1u, 3u);
+    bw_write(&vbw, 0u, 1u);
+    /* frame_size: 1280x720 */
+    bw_write(&vbw, 1279u, 16u);
+    bw_write(&vbw, 719u, 16u);
+    bw_write(&vbw, 0u, 1u);    /* render_and_frame_size_different = 0 */
+    /* refresh_frame_context=0, frame_parallel_decoding_mode=0, frame_context_idx=0 */
+    bw_write(&vbw, 0u, 1u);
+    bw_write(&vbw, 0u, 1u);
+    bw_write(&vbw, 0u, 2u);
+    /* loop_filter_params: level=12, sharpness=2, delta_enabled=0 */
+    bw_write(&vbw, 12u, 6u);
+    bw_write(&vbw, 2u, 3u);
+    bw_write(&vbw, 0u, 1u);
+    /* quantization_params: base_q_idx=50, delta_q_y_dc=0, uv_dc=0, uv_ac=0 */
+    bw_write(&vbw, 50u, 8u);
+    bw_write(&vbw, 0u, 1u);
+    bw_write(&vbw, 0u, 1u);
+    bw_write(&vbw, 0u, 1u);
+    /* segmentation_params: enabled=0 */
+    bw_write(&vbw, 0u, 1u);
+    /* tile_info (1280px -> min_log2=0, max_log2=2): cols_inc=0, rows_inc=0 */
+    bw_write(&vbw, 0u, 1u);
+    bw_write(&vbw, 0u, 1u);
+    /* header_size_in_bytes = 4 */
+    bw_write(&vbw, 4u, 16u);
+    const size_t vp9_hdr_len = bw_byte_len(&vbw);
+    const size_t vp9_kf_len = vp9_hdr_len + 8u;
+
+    gapu_vp9_frame_hdr_t vp9_hdr;
+    assert(gapu_vp9_parse_frame_header(vp9_kf, vp9_kf_len, NULL, &vp9_hdr) == GAPU_CODEC_OK);
+    assert(vp9_hdr.valid && vp9_hdr.keyframe && vp9_hdr.profile == 0u);
+    assert(vp9_hdr.width == 1280u && vp9_hdr.height == 720u && vp9_hdr.bit_depth == 8u);
+    assert(vp9_hdr.loop_filter_level == 12u && vp9_hdr.base_q_idx == 50u);
+
+    /* Wrap 2 frames into a VP9 superframe (bytes_per_framesize=1, frames_in_superframe_minus_1=1 -> marker 0xC1). */
+    uint8_t vp9_sf[128];
+    size_t sp = 0u;
+    memcpy(vp9_sf + sp, vp9_kf, vp9_kf_len); sp += vp9_kf_len;
+    memcpy(vp9_sf + sp, vp9_kf, 12u);        sp += 12u;
+    vp9_sf[sp++] = 0xC1u; /* marker */
+    vp9_sf[sp++] = (uint8_t)vp9_kf_len;
+    vp9_sf[sp++] = 12u;
+    vp9_sf[sp++] = 0xC1u; /* trailing marker */
+
+    gapu_vp9_superframe_t sf;
+    assert(gapu_vp9_parse_superframe(vp9_sf, sp, &sf) == GAPU_CODEC_OK);
+    assert(sf.is_superframe && sf.num_frames == 2u);
+    assert(sf.frame_offsets[0] == 0u && sf.frame_sizes[0] == vp9_kf_len);
+    assert(sf.frame_offsets[1] == vp9_kf_len && sf.frame_sizes[1] == 12u);
+
+    /* 3. VCN 3.x RDECODE DPB manager, message builders, and IB/RB command emitters. */
+    assert(gapu_vcn_align_pitch(1920u, 1u) == 2048u);
+    assert(gapu_vcn_align_height(1080u) == 1088u);
+
+    gapu_vcn_dpb_t dpb;
+    gapu_vcn_dpb_init(&dpb);
+    assert(gapu_vcn_dpb_bind_surface(&dpb, 0u, 100u, 0x0000001000000000ULL, 2048u, 2048u * 1088u, 4u * 1024u * 1024u));
+    assert(gapu_vcn_dpb_bind_surface(&dpb, 1u, 101u, 0x0000001000400000ULL, 2048u, 2048u * 1088u, 4u * 1024u * 1024u));
+    gapu_vcn_dpb_apply_refresh(&dpb, 0u, 0xFFu, 640u, 360u, 1u, 1u);
+
+    uint8_t ref_surf = 0xFFu;
+    uint64_t ref_dma = 0ULL;
+    assert(gapu_vcn_dpb_lookup_ref(&dpb, 0u, &ref_surf, &ref_dma));
+    assert(ref_surf == 0u && ref_dma == 0x0000001000000000ULL);
+
+    gapu_ref_frame_info_t exported_refs[GAPU_VCN_MAX_DPB_SLOTS];
+    gapu_vcn_dpb_export_ref_info(&dpb, exported_refs);
+    assert(exported_refs[0].valid && exported_refs[0].width == 640u && exported_refs[0].height == 360u);
+
+    uint8_t msg_buf[16384];
+    size_t n = gapu_vcn_build_create_msg(msg_buf, sizeof(msg_buf), 1u, 1u, GAPU_VCN_CODEC_AV1, 640u, 360u);
+    assert(n >= sizeof(rvcn_dec_message_header_t) + sizeof(rvcn_dec_message_create_t));
+    assert(gapu_vcn_build_create_msg(msg_buf, 16u, 1u, 1u, GAPU_VCN_CODEC_AV1, 640u, 360u) == 0u);
+
+    gapu_vcn_decode_params_t dparams;
+    memset(&dparams, 0, sizeof(dparams));
+    dparams.stream_handle = 1u;
+    dparams.feedback_number = 2u;
+    dparams.bitstream_size = (uint32_t)p;
+    dparams.output_width = 640u;
+    dparams.output_height = 360u;
+    dparams.output_luma_pitch = gapu_vcn_align_pitch(640u, 1u);
+    dparams.output_chroma_offset = dparams.output_luma_pitch * gapu_vcn_align_height(360u);
+    dparams.output_total_size = dparams.output_chroma_offset + dparams.output_chroma_offset / 2u;
+    dparams.output_dma_addr = 0x0000001000800000ULL;
+    dparams.curr_pic_idx = 0u;
+    dparams.output_p010 = false;
+
+    n = gapu_vcn_build_av1_decode_msg(msg_buf, sizeof(msg_buf), &pkt_seq, &av1_frm, &dpb, &dparams);
+    assert(n > sizeof(rvcn_dec_message_header_t) + sizeof(rvcn_dec_message_av1_t));
+    const rvcn_dec_message_header_t *hdr = (const rvcn_dec_message_header_t *)msg_buf;
+    assert(hdr->msg_type == RDECODE_MSG_DECODE && hdr->num_buffers >= 3u);
+
+    n = gapu_vcn_build_vp9_decode_msg(msg_buf, sizeof(msg_buf), &vp9_hdr, &dpb, &dparams);
+    assert(n > sizeof(rvcn_dec_message_header_t) + sizeof(rvcn_dec_message_vp9_t));
+
+    n = gapu_vcn_build_destroy_msg(msg_buf, sizeof(msg_buf), 1u, 3u);
+    assert(n >= sizeof(rvcn_dec_message_header_t));
+
+    /* IB + RB emitters + 44-bit DMA rejection. */
+    gapu_vcn_ib_addrs_t ib_addrs;
+    memset(&ib_addrs, 0, sizeof(ib_addrs));
+    ib_addrs.valid_mask = RDECODE_CMDBUF_FLAGS_MSG_BUFFER | RDECODE_CMDBUF_FLAGS_BITSTREAM_BUFFER |
+                          RDECODE_CMDBUF_FLAGS_DECODING_TARGET | RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER;
+    ib_addrs.msg_buffer_addr       = 0x0000001001000000ULL;
+    ib_addrs.bitstream_buffer_addr = 0x0000001001010000ULL;
+    ib_addrs.target_buffer_addr    = 0x0000001001020000ULL;
+    ib_addrs.feedback_buffer_addr  = 0x0000001001030000ULL;
+
+    uint32_t ib_dw[64];
+    size_t ib_len = gapu_vcn_build_decode_ib(ib_dw, 64u, &ib_addrs);
+    assert(ib_len >= 8u);
+
+    uint32_t rb_dw[32];
+    size_t rb_len = gapu_vcn_build_rb_submit(rb_dw, 32u, 0x0000001002000000ULL, (uint32_t)ib_len,
+                                             0x0000001002001000ULL, 42u);
+    assert(rb_len >= 6u);
+    /* Reject >44-bit DMA address in RB submit. */
+    assert(gapu_vcn_build_rb_submit(rb_dw, 32u, 0x0000100000000000ULL, (uint32_t)ib_len,
+                                    0x0000001002001000ULL, 42u) == 0u);
+
+    uint8_t evicted = 0xFFu;
+    assert(gapu_vcn_dpb_evict_lru(&dpb, &evicted) && evicted == 1u);
+    gapu_vcn_dpb_unbind_handle(&dpb, 100u);
 }
 
 int main(void) {
@@ -961,6 +1801,11 @@ int main(void) {
     test_mem_policy_and_pte_math();
     test_vfb_edid_and_modes();
     test_abi_probes();
-    printf("PASS: GarnetAPU Phase 0 + 1A host common tests\n");
+    test_ih52_icm();
+    test_macho_and_dyld_scanner();
+    test_dcn_core();
+    test_dcn_advanced();
+    test_codec_parse_and_vcn_rdecode();
+    printf("PASS: GarnetAPU Phase 0 + 1A + 1B + 2 host common tests\n");
     return 0;
 }

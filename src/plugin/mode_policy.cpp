@@ -122,28 +122,20 @@ void refreshCoexistenceNvramSignals(IOService *nvram) {
     }
 }
 
-bool isAuxKcFramebufferAvailable() {
-    // Check whether legacy /L/E AMDGarnetAPUFramebuffer.kext is registered in the kernel catalog.
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("AMDGarnetAPUDisplayController");
-    if (!sym) {
-        return false;
-    }
-    bool found = OSMetaClass::getMetaClassWithName(sym) != nullptr;
-    sym->release();
-    return found;
-}
-
 gapu_boot_env_t buildBootEnv(const GapuDeviceRecord &rec) {
     gapu_boot_env_t env {};
+    const bool reqDisplay        = (gCfg.reqMode == GAPU_REQ_MODE_DISPLAY);
     env.recovery_or_installer    = gCfg.recoveryOrInstaller;
     env.boot_arg_off             = gCfg.bootArgOff;
     env.watchdog_disarmed        = gCfg.watchdogParked;
     env.requested_mode           = gCfg.reqMode;
     env.requested_gva            = gCfg.reqGva;
     env.bootkc_fb_present        = !gCfg.noBootKcFb;
-    env.auxkc_fb_present         = isAuxKcFramebufferAvailable();
-    env.phase1b_display_enabled  = false; // Phase 1A: Mode 3 DCN deferred to Phase 1B
-    env.physical_sink_present    = false;
+    // S4: gapumode=display opts into Mode 3 (actual DCN OTG/sink probing & fail-closed
+    // fallback to Mode 2/1 happens in AMDGarnetAPUBootDisplayController::start);
+    // gapumode=auto stays safely on Mode 1/2.
+    env.phase1b_display_enabled  = reqDisplay;
+    env.physical_sink_present    = reqDisplay;
     env.garnet_pci_present       = GapuPciOwner::hasGarnetRdna4();
     env.boot_arg_garnet_off      = gCfg.garnetOff;
     env.boot_arg_garnet_gva_off  = gCfg.garnetGvaOff;
@@ -167,6 +159,8 @@ bool init() {
     gCfg.vcnEncodeEnabled = true;
     gCfg.vtrimThresholdMB = 3072u;
     gCfg.umdBackend       = 0;
+    gCfg.dccEnabled       = true;
+    gCfg.dcnAdvEnabled    = false;
 
     gCfg.bootArgOff          = checkKernelArgument(GAPU_ARG_OFF);
     gCfg.probeMode           = checkKernelArgument(GAPU_ARG_PROBE);
@@ -176,6 +170,9 @@ bool init() {
     gCfg.noVtrim             = checkKernelArgument(GAPU_ARG_NOVTRIM);
     gCfg.noUmd               = checkKernelArgument(GAPU_ARG_NOUMD);
     gCfg.noBootKcFb          = checkKernelArgument(GAPU_ARG_NO_BOOTKC_FB);
+    gCfg.noIh                = checkKernelArgument(GAPU_ARG_NOIH);
+    gCfg.noPm                = checkKernelArgument(GAPU_ARG_NOPM);
+    gCfg.noMediaExt          = checkKernelArgument(GAPU_ARG_NOMEDIAEXT);
     gCfg.noWatchdog          = checkKernelArgument(GAPU_ARG_NO_WATCHDOG);
     gCfg.garnetOff           = checkKernelArgument(GAPU_ARG_GARNET_OFF) ||
                                parseZeroOrOffArg(GAPU_ARG_GARNET_EQ);
@@ -221,6 +218,12 @@ bool init() {
     }
     if (PE_parse_boot_argn(GAPU_ARG_WATCHDOG_EAGER, &u32, sizeof(u32))) {
         gCfg.watchdogEager = (u32 != 0u);
+    }
+    if (PE_parse_boot_argn(GAPU_ARG_DCC, &u32, sizeof(u32))) {
+        gCfg.dccEnabled = (u32 != 0u);
+    }
+    if (PE_parse_boot_argn(GAPU_ARG_DCN_ADV, &u32, sizeof(u32))) {
+        gCfg.dcnAdvEnabled = (u32 != 0u);
     }
     if (PE_parse_boot_argn(GAPU_ARG_NV_DISABLE, &u32, sizeof(u32)) && u32 != 0u) {
         gCfg.nvOff = true;

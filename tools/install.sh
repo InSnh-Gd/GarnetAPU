@@ -16,6 +16,7 @@ MODE=""
 ESP_MOUNT=""
 BUILD_DIR="$ROOT_DIR/build"
 EXTRA_BOOT_ARGS=""
+APPLY_GVA_DEFAULTS=0
 DRY_RUN=0
 
 STAGE_DIR="/Users/Shared/GarnetAPUTest"
@@ -30,21 +31,22 @@ usage() {
     cat <<'EOF'
 Usage: tools/install.sh <mode> [options]
 
-Modes (choose exactly one):
-  --install-efi        Install BootKC-only GarnetAPU.kext to ESP (Full-SIP default; Mode 1/2/3)
-  --mode1-efi-only     Alias for --install-efi (backward-compatible)
-  --legacy-auxkc       Dev fallback: ESP GarnetAPU.kext + /L/E AMDGarnetAPUFramebuffer.kext (AuxKC)
-  --full-auxkc         Alias for --legacy-auxkc (backward-compatible)
-  --verify-full-sip    Read-only security & coexistence audit (full-sip-standalone /
-                       full-sip-with-garnet / relaxed-sip-with-nullmoth)
-  --restore            Restore EFI/OC/config.plist.garnetapu-pre and remove GarnetAPU artifacts
+Modes (choose one):
+  --install-efi         Install 100% BootKC single-kext GarnetAPU.kext to ESP (Full-SIP; Mode 1/2/3)
+  --mode1-efi-only      Alias for --install-efi (backward-compatible)
+  --apply-gva-defaults  Set verified com.apple.AppleGVA AMD hardware defaults (Full-SIP userspace)
+  --verify-full-sip     Read-only security & coexistence audit (full-sip-standalone /
+                        full-sip-with-garnet / relaxed-sip-with-nullmoth)
+  --restore             Restore EFI/OC/config.plist.garnetapu-pre and remove GarnetAPU artifacts
+                        (including cleaning up any historical /L/E/AMDGarnetAPUFramebuffer.kext)
 
 Options:
-  --esp <mountpoint>   Mounted ESP root containing EFI/OC/config.plist (required for install/restore)
-  --build-dir <dir>    Build output directory containing plugin/ and fbkext/ (default: ./build)
-  --boot-args <args>   Extra GarnetAPU boot-args to append (e.g. "gapumode=vfb")
-                       Note: macOS 26 Tahoe requires Lilu 1.7.2+ (or -lilubetaall on older builds).
-  --dry-run            Print actions without modifying ESP, /Library/Extensions, or LaunchDaemons
+  --esp <mountpoint>    Mounted ESP root containing EFI/OC/config.plist (required for install/restore)
+  --build-dir <dir>     Build output directory containing plugin/GarnetAPU.kext (default: ./build)
+  --boot-args <args>    Extra GarnetAPU boot-args to append (e.g. "gapumode=display")
+                        Note: macOS 26 Tahoe requires Lilu 1.7.2+ (or -lilubetaall on older builds).
+  --apply-gva-defaults  Can also be combined with --install-efi to set AppleGVA defaults after install
+  --dry-run             Print actions without modifying ESP, defaults, or LaunchDaemons
 EOF
 }
 
@@ -369,10 +371,25 @@ verify_full_sip() {
     return 1
 }
 
+apply_gva_defaults() {
+    # Verified Tahoe 26.7.2 (25G332) AppleGVA.framework defaults (100% Full-SIP userspace).
+    local domain="com.apple.AppleGVA"
+    local keys="gvaForceAMDAVCDecode gvaForceAMDHEVCDecode gvaForceAMDAVCEncode gvaAMDPerformanceMode"
+    local k
+    for k in $keys; do
+        if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+            run_cmd sudo -u "$SUDO_USER" defaults write "$domain" "$k" -bool true
+        else
+            run_cmd defaults write "$domain" "$k" -bool true
+        fi
+    done
+    printf 'OK: applied verified %s defaults (%s)\n' "$domain" "$keys"
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --install-efi|--mode1-efi-only) MODE="efi" ;;
-        --legacy-auxkc|--full-auxkc)    MODE="legacy-auxkc" ;;
+        --apply-gva-defaults)           APPLY_GVA_DEFAULTS=1 ;;
         --verify-full-sip)              MODE="verify" ;;
         --restore)                      MODE="restore" ;;
         --esp)                          shift; ESP_MOUNT="${1:-}" ;;
@@ -386,6 +403,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$MODE" ]; then
+    if [ "$APPLY_GVA_DEFAULTS" -eq 1 ]; then
+        apply_gva_defaults
+        exit 0
+    fi
     usage >&2
     exit 2
 fi
@@ -424,6 +445,7 @@ if [ "$MODE" = "restore" ]; then
         run_cmd bash "$WATCHDOG_DST" --disarm || true
     fi
     run_cmd rm -rf "$SUPPORT_DIR"
+    # Clean up any historical retired /L/E/AMDGarnetAPUFramebuffer.kext if still present.
     if [ -d "$FB_DST" ] || [ "$DRY_RUN" -eq 1 ]; then
         run_cmd rm -rf "$FB_DST"
         if command -v kmutil >/dev/null 2>&1 || [ "$DRY_RUN" -eq 1 ]; then
@@ -435,12 +457,8 @@ if [ "$MODE" = "restore" ]; then
 fi
 
 PLUGIN_SRC="$BUILD_DIR/plugin/GarnetAPU.kext"
-FB_SRC="$BUILD_DIR/fbkext/AMDGarnetAPUFramebuffer.kext"
 
 verify_kext_bundle "$PLUGIN_SRC" "GarnetAPU"
-if [ "$MODE" = "legacy-auxkc" ]; then
-    verify_kext_bundle "$FB_SRC" "AMDGarnetAPUFramebuffer"
-fi
 
 if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$CFG_PLIST" ]; then
     printf 'FAIL: OpenCore config.plist not found at %s\n' "$CFG_PLIST" >&2
@@ -460,14 +478,8 @@ plist_ensure_kext_entry "$CFG_PLIST" "GarnetAPU.kext" "Contents/MacOS/GarnetAPU"
 plist_append_boot_args "$CFG_PLIST" "$EXTRA_BOOT_ARGS"
 record_esp_uuid "${ESP_MOUNT:-/Volumes/EFI}"
 
-if [ "$MODE" = "legacy-auxkc" ]; then
-    printf 'WARN: --legacy-auxkc writes to /Library/Extensions and requires relaxed SIP (dev fallback only)\n' >&2
-    run_cmd rm -rf "$FB_DST"
-    run_cmd cp -R "$FB_SRC" "$FB_DST"
-    run_cmd chown -R root:wheel "$FB_DST"
-    run_cmd chmod -R 755 "$FB_DST"
-    run_cmd kmutil install --update-all --check-rebuild
-fi
-
 install_watchdog
-printf 'OK: GarnetAPU install (%s) completed cleanly\n' "$MODE"
+if [ "$APPLY_GVA_DEFAULTS" -eq 1 ]; then
+    apply_gva_defaults
+fi
+printf 'OK: GarnetAPU install (%s, 100%% BootKC single-kext) completed cleanly\n' "$MODE"

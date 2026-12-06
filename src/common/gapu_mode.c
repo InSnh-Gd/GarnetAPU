@@ -19,8 +19,8 @@ gapu_mode_t gapu_resolve_mode(const gapu_boot_env_t *env) {
         return GAPU_MODE_OFF;
     }
 
-    /* Without either built-in BootKC runtime FB or legacy AuxKC FB, stay strictly Mode 1. */
-    if (!env->bootkc_fb_present && !env->auxkc_fb_present) {
+    /* Without built-in BootKC runtime FB (e.g. -gapunobootkcfb), stay strictly Mode 1. */
+    if (!env->bootkc_fb_present) {
         return GAPU_MODE_HEADLESS;
     }
 
@@ -42,9 +42,7 @@ gapu_mode_t gapu_resolve_mode(const gapu_boot_env_t *env) {
         return has_active_companion_display_gpu(env) ? GAPU_MODE_HEADLESS : GAPU_MODE_VFB;
     case GAPU_REQ_MODE_AUTO:
     default:
-        if (env->phase1b_display_enabled && env->physical_sink_present) {
-            return GAPU_MODE_DISPLAY;
-        }
+        /* S4 guardrail: auto stays safely on Mode 1/2; Mode 3 requires explicit gapumode=display. */
         return has_active_companion_display_gpu(env) ? GAPU_MODE_HEADLESS : GAPU_MODE_VFB;
     }
 }

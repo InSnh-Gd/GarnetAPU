@@ -23,8 +23,8 @@ typedef enum {
 typedef enum {
     GAPU_MODE_OFF = 0,
     GAPU_MODE_HEADLESS, /* Mode 1: Co-GPU displayless */
-    GAPU_MODE_VFB,      /* Mode 2: Monitorless virtual display (BootKC runtime FB or AuxKC) */
-    GAPU_MODE_DISPLAY,  /* Mode 3: Physical DCN 3.1.5/3.1.6 display (Phase 1B) */
+    GAPU_MODE_VFB,      /* Mode 2: Monitorless virtual display (100% BootKC runtime FB) */
+    GAPU_MODE_DISPLAY,  /* Mode 3: Physical DCN 3.1.5/3.1.6 display (opt-in gapumode=display) */
 } gapu_mode_t;
 
 typedef enum {
@@ -45,7 +45,6 @@ typedef struct {
     gapu_req_mode_t requested_mode;         /* gapumode=... */
     gapu_req_gva_t  requested_gva;          /* gapugva=... */
     bool            bootkc_fb_present;      /* Built-in BootKC runtime IOFramebuffer active */
-    bool            auxkc_fb_present;       /* Legacy /L/E AMDGarnetAPUFramebuffer.kext available */
     bool            phase1b_display_enabled;/* Mode 3 DCN backend built/enabled */
     bool            physical_sink_present;  /* Active GOP or HPD sink on 610M */
     bool            garnet_pci_present;     /* RDNA 4 PCI present */

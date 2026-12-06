@@ -3,14 +3,13 @@
 #define GARNETAPU_CONTRACT_H
 
 /*
- * Single source of truth for cross-kext IORegistry keys, boot-args, and
- * diagnostic contracts shared by GarnetAPU.kext, AMDGarnetAPUFramebuffer.kext,
- * probes, and host tests.
+ * Single source of truth for IORegistry keys, boot-args, and diagnostic
+ * contracts shared by BootKC GarnetAPU.kext, MediaExtension, probes, and
+ * host tests (100% single-kext BootKC architecture; legacy /L/E AuxKC retired).
  */
 
 /* Bundle and kext identifiers */
 #define GAPU_PLUGIN_BUNDLE_ID       "org.garnetapu.GarnetAPU"
-#define GAPU_FBKEXT_BUNDLE_ID       "org.garnetapu.AMDGarnetAPUFramebuffer"
 #define GAPU_MODEL_DEFAULT          "AMD Radeon 610M"
 
 /* IORegistry ownership & mode handshake keys (published on IOPCIDevice) */
@@ -70,6 +69,11 @@
 #define GAPU_ARG_NO_WATCHDOG        "-gapunowatchdog"
 #define GAPU_ARG_WATCHDOG_EAGER     "gapuwatchdog-eager"
 #define GAPU_ARG_NO_BOOTKC_FB       "-gapunobootkcfb"
+#define GAPU_ARG_NOIH               "-gapunoih"
+#define GAPU_ARG_NOPM               "-gapunopm"
+#define GAPU_ARG_NOMEDIAEXT         "-gapunomediaext"
+#define GAPU_ARG_DCC                "gapudcc"
+#define GAPU_ARG_DCN_ADV            "gapudcnadv"
 
 /* Dedicated Full-SIP non-system vendor GUID NVRAM watchdog key (zero-wear, disjoint from Garnet) */
 #define GAPU_WATCHDOG_VENDOR_GUID   "47415055-6172-4E65-8061-707557646F67"

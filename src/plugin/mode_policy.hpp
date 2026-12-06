@@ -21,6 +21,11 @@ struct GapuBootConfig {
     bool            noUmd;
     int             umdBackend;      // 0=auto, 1=cs, 2=vm
     bool            noBootKcFb;      // -gapunobootkcfb
+    bool            noIh;            // -gapunoih
+    bool            noPm;            // -gapunopm
+    bool            noMediaExt;      // -gapunomediaext
+    bool            dccEnabled;      // gapudcc=0|1 (default 1)
+    bool            dcnAdvEnabled;   // gapudcnadv=1 (default 0)
     bool            noWatchdog;      // -gapunowatchdog
     bool            watchdogEager;   // gapuwatchdog-eager=1
     bool            watchdogParked;  // GarnetAPUBootWatchdog >= 2

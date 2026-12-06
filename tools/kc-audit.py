@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 0 offline macOS 26 Tahoe symbol/binary and firmware-lock auditor for GarnetAPU."""
+"""Offline macOS 26 Tahoe / macOS 15 Sequoia symbol, KC diff, and firmware-lock auditor for GarnetAPU."""
 
 from __future__ import annotations
 
@@ -13,68 +13,103 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+OS_PROFILES = {
+    "tahoe": {
+        "label": "macOS 26.x Tahoe (Darwin 25.x)",
+        "min_darwin": 25,
+        "notes": "Verified baseline: 25G332 BootKC + SysKC + DSC (100% BootKC single-kext).",
+    },
+    "sequoia": {
+        "label": "macOS 15.x Sequoia (Darwin 24.x)",
+        "min_darwin": 24,
+        "notes": "Multi-OS target: verify shifted struct offsets via gapu_abi_probe and compare KC symbols with --diff.",
+    },
+}
+
 PHASE0_TARGETS = {
     "AMDRadeonX6000HWLibs": [
-        "_ttl_initialize",
-        "_ttlSetDeviceCapabilityEntry",
-        "_IpiGetDiscoveryInfo",
         "_gc_get_hw_version",
+        "_create_discovery_tbl",
+        "_ipconfig_get_ip_discovery_info",
+        "__ZN14AmdTtlServices10initializeEP30_TtlLibraryInitializationInput",
+        "__ZN14AmdTtlServices20icmRegisterInterruptEPvP29_TtlIcmRegisterInterruptInputP30_TtlIcmRegisterInterruptOutput",
+        "__ZN14AmdTtlServices22icmUnregisterInterruptEPvP31_TtlIcmUnregisterInterruptInput",
+        "__ZN14AmdTtlServices11getFirmwareEPKcP10_TtlFwInfo",
         "_psp_asic_type_init",
         "_psp_cmd_km_submit",
+        "_psp_full_asic_reset",
+        "_gc_cos_alloc_mem_handle",
+        "_gc_fw_autoload_is_completed",
+        "_sdma_5_2_1_fw_autoload_is_completed",
+        "_sdma_5_2_fw_autoload_is_completed",
         "_smu_sw_init",
         "_smu_hw_init",
+        "_smu_hw_exit",
+        "_smu_sw_exit",
         "_Phw_SwSmu_PowerGateVcn",
-        "_vm_10_3_3_hw_init",
         "_vm_10_1_get_uma_physical_fb_offset",
         "_gc_10_3_1_initialize_utcl2_bypass_groups",
-        "_gc_10_1_cp_dma_copy",
         "_mmhub_2_3_0_initialize_registers",
-        "_sdma_5_2_3_ucode",
-        "__ZN14AmdTtlServices11getFirmwareEPKcP10_TtlFwInfo",
     ],
     "AMDRadeonX6000HWServices": [
-        "__ZN38AMDRadeonX6000_AMDRadeonHWServicesNavi16getMatchPropertyEv",
         "__ZN38AMDRadeonX6000_AMDRadeonHWServicesSWIP18createTtlInterfaceEP11IOPCIDevice",
+        "__ZN38AMDRadeonX6000_AMDRadeonHWServicesNavi16getMatchPropertyEv",
     ],
     "AMDRadeonX6000": [
         "__ZN37AMDRadeonX6000_AMDGraphicsAccelerator19populateAccelConfigEP13IOAccelConfig",
         "__ZN37AMDRadeonX6000_AMDGraphicsAccelerator17createHWInterfaceEP11IOPCIDevice",
-        "__ZN28AMDRadeonX6000_AMDRTHardware12getHWChannelE18_eAMD_CHANNEL_TYPE11SS_PRIORITYj",
-        "__ZN27AMDRadeonX6000_AMDHWDisplay14getDisplayInfoEjbbPvP17_FRAMEBUFFER_INFO",
+        "__ZN37AMDRadeonX6000_AMDGraphicsAccelerator16internalDidSleepEv",
+        "__ZN37AMDRadeonX6000_AMDGraphicsAccelerator15internalDidWakeEv",
+        "__ZN26AMDRadeonX6000_AMDHardware8willWakeEv",
+        "__ZN26AMDRadeonX6000_AMDHardware12getHWChannelE20_eAMD_HW_ENGINE_TYPE18_eAMD_HW_RING_TYPE",
+        "__ZN32AMDRadeonX6000_AMDAccelCPContext13setGPURestartEv",
+        "__ZN33AMDRadeonX6000_AMDHWAlignManager224getPreferredSwizzleMode2EP33_ADDR2_COMPUTE_SURFACE_INFO_INPUT",
         "__ZN27AMDRadeonX6000_AMDHWDisplay13detectBuiltInEv",
         "__ZN26AMDRadeonX6000_AMDHWMemory12initVRAMInfoEv",
-        "__ZN26AMDRadeonX6000_AMDHWMemory17enableAllocationsEv",
-        "__ZN26AMDRadeonX6000_AMDHWMemory19allocateLargeBlocksE",
-        "__ZN26AMDRadeonX6000_AMDHWMemory21allocateNonContiguousE",
+        "__ZN26AMDRadeonX6000_AMDHWMemory19allocateLargeBlocksEP16AMDMemoryElementyyy15_eOP_ORIGINATOR9_eOP_TYPEb",
+        "__ZN26AMDRadeonX6000_AMDHWMemory21allocateNonContiguousEP16AMDMemoryElementyyyybby15_eOP_ORIGINATOR9_eOP_TYPE",
+        "__ZN26AMDRadeonX6000_AMDHWMemory21allocateNonContiguousEP16AMDMemoryElementyy28_eAMD_MEMORY_ALLOCATION_TYPEbby15_eOP_ORIGINATOR9_eOP_TYPE",
         "__ZN26AMDRadeonX6000_AMDHWMemory17adjustVRAMAddressEy",
         "__ZN32AMDRadeonX6000_AMDAccelVidMemory13allocPhysicalEv",
         "__ZN32AMDRadeonX6000_AMDAccelVidMemory15deallocPhysicalEv",
         "__ZN32AMDRadeonX6000_AMDAccelVidMemory18getPhysicalSegmentEyPy",
-        "__ZN26AMDRadeonX6000_AMDGFX10VMM11getPTEValueE",
-        "__ZN29AMDRadeonX6000_AMDGFX10HWGart13getEntryValueEy",
-        "__ZN29AMDRadeonX6000_AMDMMHub_2_1_115fillVMRegistersE",
+        "__ZN26AMDRadeonX6000_AMDGFX10VMM11getPTEValueE15eAMD_VMPT_LEVELyN24AMDRadeonX6000_IAMDHWVMM10VmMapFlagsEj",
+        "__ZN29AMDRadeonX6000_AMDMMHub_2_1_115fillVMRegistersEP25AMD_GFX10_VM_REGS_PER_HUB",
         "__ZN32AMDRadeonX6000_AMDNavi23Hardware11collect_stbEP10AmdStbInfo",
         "__ZN35AMDRadeonX6000_AMDAccelEventMachine12waitForStampEijPj",
         "__ZNK36AMDRadeonX6000_AMDAccelResourceAddr221shouldAllocScanoutDccEjjjj",
+        "__ZN36AMDRadeonX6000_AMDAccelResourceAddr240determineMaskMemoryAllocBytesForDccAddr2EjRjPK31_AMD_MASK_SURFACE_BUFFER_PARAMS",
     ],
     "AMDRadeonX6000Framebuffer": [
+        "__ZN29AMDRadeonX6000_AmdGpuWrangler5probeEP9IOServicePi",
         "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer5startEP9IOService",
-        "AmdGpuWrangler",
-        "__ZN30AMDRadeonX6000_AmdAgdcServices24vendor_doDeviceAttributeE",
     ],
     "IOAcceleratorFamily2": [
         "__ZN13IOAccelMemory12testAllEventEv",
         "__ZN13IOAccelMemory21pruneOrphanedMappingsEv",
-        "__ZN21IOAccelDisplayMachine17found_framebufferEP13IOFramebuffer",
+        "__ZN22IOGraphicsAccelerator213newUserClientEP4taskPvjPP12IOUserClient",
+    ],
+    "IOGraphicsFamily": [
+        "__ZTV13IOFramebuffer",
+        "__ZN13IOFramebufferC2EPK11OSMetaClass",
+        "__ZN13IOFramebufferD2Ev",
+        "__ZN13IOFramebuffer11handleEventEiPv",
+        "__ZN13IOFramebuffer5startEP9IOService",
+        "__ZN13IOFramebuffer16enableControllerEv",
+        "__ZN13IOFramebuffer12getVRAMRangeEv",
+        "__ZN13IOFramebuffer10getVBLTimeEPyS0_",
     ],
     "Userspace_DSC_Targets": [
         "HwlComputePipeBankXor",
-        "isLowPower",
-        "recommendedMaxWorkingSetSize",
-        "newTextureWithDescriptor",
+        "Addr2ComputePipeBankXor",
         "AVD_CreateAVDAccelerator",
+        "gvaForceAMDAVCDecode",
+        "gvaForceAMDHEVCDecode",
+        "gvaForceAMDAVCEncode",
+        "gvaAMDPerformanceMode",
         "spdisplays_builtin",
         "spdisplays_vram_shared",
+        "AAPL,slot-name",
     ],
 }
 
@@ -84,6 +119,7 @@ BUNDLE_MAP = {
     "AMDRadeonX6000": "com.apple.kext.AMDRadeonX6000",
     "AMDRadeonX6000Framebuffer": "com.apple.kext.AMDRadeonX6000Framebuffer",
     "IOAcceleratorFamily2": "com.apple.iokit.IOAcceleratorFamily2",
+    "IOGraphicsFamily": "com.apple.iokit.IOGraphicsFamily",
 }
 
 
@@ -130,12 +166,17 @@ def check_firmware_lock(lock_path: Path) -> int:
     return 0
 
 
-def print_checklist() -> int:
-    print("GarnetAPU Phase 0 Audit Checklist (macOS 26.x Tahoe):")
+def print_checklist(os_name: str) -> int:
+    prof = OS_PROFILES[os_name]
+    print(f"GarnetAPU Audit Checklist ({prof['label']}):")
+    print(f"Notes: {prof['notes']}")
+    total = 0
     for module, needles in PHASE0_TARGETS.items():
-        print(f"\n[{module}]")
+        print(f"\n[{module}] ({len(needles)} symbols)")
         for s in needles:
             print(f"  - {s}")
+            total += 1
+    print(f"\nTotal tracked audit markers ({os_name}): {total}")
     return 0
 
 
@@ -180,7 +221,7 @@ def _extract_fileset_symbols(raw: bytes) -> dict[str, list[str]] | None:
     return out
 
 
-def scan_binary(path: Path, as_json: bool) -> int:
+def scan_binary(path: Path, os_name: str, as_json: bool) -> int:
     if not path.is_file():
         print(f"ERROR: file not found: {path}", file=sys.stderr)
         return 2
@@ -196,7 +237,7 @@ def scan_binary(path: Path, as_json: bool) -> int:
             if proc.returncode == 0 and proc.stdout:
                 haystack = proc.stdout
 
-    report: dict[str, dict[str, bool]] = {}
+    modules: dict[str, dict[str, bool]] = {}
     for module, needles in PHASE0_TARGETS.items():
         hits: dict[str, bool] = {}
         if fileset_syms is not None and module in BUNDLE_MAP:
@@ -206,14 +247,23 @@ def scan_binary(path: Path, as_json: bool) -> int:
         else:
             for needle in needles:
                 hits[needle] = (needle in haystack) or (needle.encode("ascii") in raw)
-        report[module] = hits
+        modules[module] = hits
 
     if as_json:
-        print(json.dumps(report, indent=2))
+        payload = {
+            "_meta": {
+                "os": os_name,
+                "os_label": OS_PROFILES[os_name]["label"],
+                "binary": path.name,
+                "mode": "Mach-O MH_FILESET LC_SYMTAB" if fileset_syms is not None else "raw/nm",
+            },
+            "modules": modules,
+        }
+        print(json.dumps(payload, indent=2))
     else:
         mode = "Mach-O MH_FILESET LC_SYMTAB" if fileset_syms is not None else "raw/nm"
-        print(f"Scanned {path.name} ({mode}):")
-        for module, hits in report.items():
+        print(f"Scanned {path.name} [{OS_PROFILES[os_name]['label']}] ({mode}):")
+        for module, hits in modules.items():
             matched = sum(1 for v in hits.values() if v)
             print(f"{module}: {matched}/{len(hits)} markers present")
             for k, v in hits.items():
@@ -221,22 +271,132 @@ def scan_binary(path: Path, as_json: bool) -> int:
     return 0
 
 
+def _load_scan_modules(path: Path) -> tuple[str, dict[str, dict[str, bool]]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "modules" in data and isinstance(data["modules"], dict):
+        meta = data.get("_meta", {})
+        label = f"{meta.get('os', 'unknown')}:{meta.get('binary', path.name)}"
+        return label, data["modules"]
+    # Backward-compatible with flat module-keyed JSON reports.
+    return path.name, {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+def diff_reports(path_a: Path, path_b: Path, as_json: bool) -> int:
+    for p in (path_a, path_b):
+        if not p.is_file():
+            print(f"ERROR: report file not found: {p}", file=sys.stderr)
+            return 2
+
+    label_a, mods_a = _load_scan_modules(path_a)
+    label_b, mods_b = _load_scan_modules(path_b)
+
+    all_modules = sorted(set(mods_a.keys()) | set(mods_b.keys()))
+    diff_summary: dict[str, dict[str, list[str]]] = {}
+    total_regressions = 0
+    total_gains = 0
+    total_both_hit = 0
+    total_both_miss = 0
+
+    for mod in all_modules:
+        sa = mods_a.get(mod, {})
+        sb = mods_b.get(mod, {})
+        all_syms = sorted(set(sa.keys()) | set(sb.keys()))
+        only_a: list[str] = []
+        only_b: list[str] = []
+        both_hit: list[str] = []
+        both_miss: list[str] = []
+        for sym in all_syms:
+            ha = bool(sa.get(sym, False))
+            hb = bool(sb.get(sym, False))
+            if ha and not hb:
+                only_a.append(sym)
+            elif hb and not ha:
+                only_b.append(sym)
+            elif ha and hb:
+                both_hit.append(sym)
+            else:
+                both_miss.append(sym)
+        total_regressions += len(only_a)
+        total_gains += len(only_b)
+        total_both_hit += len(both_hit)
+        total_both_miss += len(both_miss)
+        diff_summary[mod] = {
+            "only_in_a": only_a,
+            "only_in_b": only_b,
+            "both_present": both_hit,
+            "both_absent": both_miss,
+        }
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "a": label_a,
+                    "b": label_b,
+                    "summary": {
+                        "both_present": total_both_hit,
+                        "only_in_a": total_regressions,
+                        "only_in_b": total_gains,
+                        "both_absent": total_both_miss,
+                    },
+                    "modules": diff_summary,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Multi-OS KC Symbol Diff: A={label_a} vs B={label_b}")
+        print(
+            f"Summary: both_present={total_both_hit} only_in_A={total_regressions} "
+            f"only_in_B={total_gains} both_absent={total_both_miss}"
+        )
+        for mod in all_modules:
+            entry = diff_summary[mod]
+            if not entry["only_in_a"] and not entry["only_in_b"]:
+                print(
+                    f"  [{mod}] parity ({len(entry['both_present'])} present, "
+                    f"{len(entry['both_absent'])} absent)"
+                )
+                continue
+            print(f"  [{mod}] DELTA:")
+            for s in entry["only_in_a"]:
+                print(f"    - A only (missing in B): {s}")
+            for s in entry["only_in_b"]:
+                print(f"    + B only (added in B):   {s}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checklist", action="store_true", help="Print Phase 0 Tahoe 26 audit checklist")
+    parser.add_argument(
+        "--os",
+        choices=sorted(OS_PROFILES.keys()),
+        default="tahoe",
+        help="Target macOS profile (default: tahoe)",
+    )
+    parser.add_argument("--checklist", action="store_true", help="Print audit checklist for selected --os")
     parser.add_argument("--check-lock", action="store_true", help="Validate deps/firmware.lock.json")
-    parser.add_argument("--scan-binary", type=Path, help="Scan a macOS 26 KC/kext/Mach-O binary for Phase 0 symbols")
-    parser.add_argument("--json", action="store_true", help="Emit scan results as JSON")
+    parser.add_argument("--scan-binary", type=Path, help="Scan a macOS KC/kext/Mach-O binary for target symbols")
+    parser.add_argument(
+        "--diff",
+        nargs=2,
+        type=Path,
+        metavar=("JSON_A", "JSON_B"),
+        help="Compare two --scan-binary --json reports (e.g. Tahoe vs Sequoia)",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit scan/diff results as JSON")
     args = parser.parse_args()
 
     rc = 0
     if args.check_lock:
         rc |= check_firmware_lock(ROOT / "deps" / "firmware.lock.json")
     if args.checklist:
-        rc |= print_checklist()
+        rc |= print_checklist(args.os)
     if args.scan_binary is not None:
-        rc |= scan_binary(args.scan_binary, args.json)
-    if not (args.check_lock or args.checklist or args.scan_binary):
+        rc |= scan_binary(args.scan_binary, args.os, args.json)
+    if args.diff is not None:
+        rc |= diff_reports(args.diff[0], args.diff[1], args.json)
+    if not (args.check_lock or args.checklist or args.scan_binary or args.diff):
         parser.print_help()
     return rc
 

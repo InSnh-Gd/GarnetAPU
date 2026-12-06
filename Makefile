@@ -11,18 +11,26 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic \
 COMMON_SRCS := src/common/gapu_abi_probe.c \
                src/common/gapu_asic.c \
                src/common/gapu_atom.c \
+               src/common/gapu_codec_parse.c \
+               src/common/gapu_dcn.c \
+               src/common/gapu_dcn_adv.c \
                src/common/gapu_edid.c \
                src/common/gapu_fw.c \
+               src/common/gapu_ih52.c \
                src/common/gapu_ip_norm.c \
                src/common/gapu_ipdisc.c \
+               src/common/gapu_macho_scan.c \
                src/common/gapu_mem_policy.c \
                src/common/gapu_mode.c \
                src/common/gapu_pattern.c \
+               src/common/gapu_vcn_rdecode.c \
                src/common/gapu_vfct.c
 
-TEST_BIN := $(BUILD)/test_common
+TEST_BIN   := $(BUILD)/test_common
+FUZZ_BIN   := $(BUILD)/fuzz_parsers
+FUZZ_ITERS ?= 20000
 
-.PHONY: all test check-hygiene fw-gen plugin fbkext probes audit-checklist clean distclean
+.PHONY: all test fuzz check-hygiene fw-gen plugin probes audit-checklist clean distclean
 
 all: test
 
@@ -32,10 +40,17 @@ $(BUILD):
 $(TEST_BIN): $(COMMON_SRCS) tests/test_common.c src/common/gapu_contract.h | $(BUILD)
 	$(CC) $(CFLAGS) $(COMMON_SRCS) tests/test_common.c -o $@
 
-test: $(TEST_BIN)
+$(FUZZ_BIN): $(COMMON_SRCS) tests/fuzz_parsers.c src/common/gapu_contract.h | $(BUILD)
+	$(CC) $(CFLAGS) $(COMMON_SRCS) tests/fuzz_parsers.c -o $@
+
+test: $(TEST_BIN) $(FUZZ_BIN)
 	$(TEST_BIN)
+	$(FUZZ_BIN) --iters 2000
 	$(PYTHON) tools/kc-audit.py --check-lock
 	bash tools/check-hygiene.sh
+
+fuzz: $(FUZZ_BIN)
+	$(FUZZ_BIN) --iters $(FUZZ_ITERS)
 
 check-hygiene:
 	bash tools/check-hygiene.sh
@@ -46,9 +61,6 @@ fw-gen:
 plugin:
 	$(MAKE) -C src/plugin BUILD="$(CURDIR)/$(BUILD)/plugin"
 
-fbkext:
-	$(MAKE) -C src/fbkext BUILD="$(CURDIR)/$(BUILD)/fbkext"
-
 probes:
 	$(MAKE) -C tools/probes BUILD="$(CURDIR)/$(BUILD)/probes"
 
@@ -56,7 +68,7 @@ audit-checklist:
 	$(PYTHON) tools/kc-audit.py --checklist
 
 clean:
-	rm -rf $(TEST_BIN) $(BUILD)/plugin $(BUILD)/fbkext $(BUILD)/probes $(BUILD)/fw/gen
+	rm -rf $(TEST_BIN) $(FUZZ_BIN) $(BUILD)/plugin $(BUILD)/probes $(BUILD)/fw/gen
 
 distclean:
 	rm -rf $(BUILD)

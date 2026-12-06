@@ -1,11 +1,16 @@
 # GarnetAPU — AMD Radeon 610M Unified Headed & Dual-Headless macOS Driver Design (Route A+)
 
-- **Status:** Approved v4.2 — macOS 26 Tahoe Primary · Full SIP (`0x00000000`) + Sealed SSV + Stock AMFI + `SecureBootModel=Default` All-Mode BootKC Single-Kext Architecture (macOS 15 Sequoia Deferred to Phase 2+)
-- **Date:** 2026-12-06
-- **Target Repository:** `GarnetAPU` (standalone **MIT** repository — initialized)
+- **Status:** Approved v5.0 — 100% BootKC Single-Kext Architecture (Legacy `src/fbkext/` & `/L/E` AuxKC Retired) · Phase 1A + Phase 1B + Phase 2 Offline Implementation Complete (`garnetapu-offline-completion-spec.md`) · Full SIP (`0x00000000`) + Sealed SSV + Stock AMFI + `SecureBootModel=Default` on macOS 26 Tahoe (with macOS 15 Sequoia Multi-OS ABI Probing & KC Audit Readiness)
+- **Date:** 2026-12-07
+- **Target Repository:** `GarnetAPU` (standalone **MIT** repository — 100% BootKC single-kext)
+- **Offline Full-Stack Completion Specification (Superseding Legacy AuxKC Sections Below):**
+  - [`garnetapu-offline-completion-spec.md`](./garnetapu-offline-completion-spec.md) — Settled decisions `S1–S15`: MIT IH 5.2 hardware ICM (`-gapunoih`), 100% BootKC retirement of `src/fbkext/` and `--legacy-auxkc`, Mode 3 opt-in (`gapumode=display`) DCN 3.1.5/3.1.6 + Advanced DCN (`gapudcnadv=1`), Shared-RAM lower-UMA scanout isolation & `gapudcc`, dynamic Mach-O Backend 2 (`gapuumd=vm`), S3 Power Management (`-gapunopm`), and full AV1/VP9 `RDECODE` `MediaExtension` (`-gapunomediaext`).
 - **Primary Research Artifacts (read alongside this design for hardware tables and register citations):**
+  - [`phase0-tahoe26-audit.md`](../research/phase0-tahoe26-audit.md) — Verified `25G332` Kernel & Userspace (`AMDRadeonVADriver2`, `SPDisplaysReporter`, `AppleGVA`) disassembly audit.
   - [`amd-610m-headless-driver.md`](../research/amd-610m-headless-driver.md) — Hardware IP versions, PCI IDs, firmware blobs, 44-bit DMA, VCN 3.1.x, and WindowServer headless mechanics.
   - [`amd-610m-apple-native-rdna2-analysis.md`](../research/amd-610m-apple-native-rdna2-analysis.md) — Apple `AMDRadeonX6000*` stack anatomy, late-2026 RDNA 2/3/3.5 ecosystem evidence, `Radeonized` custom `IOFramebuffer` (`ATY,fb_offset` + `'amtr'`), `m8-hackintosh` VCN & cross-OS ABI findings, `660m-Metal` `vtrim`, and NullMoth NVIDIA coexistence evidence.
+
+> **v5.0 Supersession Note (`S3` / `S5`):** Legacy `src/fbkext/` (`AMDGarnetAPUFramebuffer.kext`) and `--legacy-auxkc` have been permanently retired. All references to `AMDGarnetAPUFramebuffer.kext` / `AMDGarnetAPUDisplayController` in historical v4.x sections below are superseded by the 100% BootKC single-kext `GarnetAPU.kext` hosting `AMDGarnetAPUBootDisplayController` + late-bound `AMDGarnetAPUFramebuffer`, as specified in [`garnetapu-offline-completion-spec.md`](./garnetapu-offline-completion-spec.md).
 
 ---
 

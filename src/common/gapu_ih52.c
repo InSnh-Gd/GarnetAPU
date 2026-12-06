@@ -127,7 +127,7 @@ bool gapu_ih52_reg_byte_offset(uint32_t  osssys_seg0_base,
     if (out_byte_offset == NULL || osssys_seg0_base == 0u) {
         return false;
     }
-    if (reg_dword_offset > (0x3FFFFFFFu - osssys_seg0_base)) {
+    if (osssys_seg0_base > 0x3FFFFFFFu || reg_dword_offset > (0x3FFFFFFFu - osssys_seg0_base)) {
         return false;
     }
     *out_byte_offset = (osssys_seg0_base + reg_dword_offset) * 4u;

@@ -1,8 +1,8 @@
 # Phase 0 Binary Audit — macOS 26 Tahoe (`25G332`) Kernel & Architecture Findings
 
-- **Date:** 2026-12-06
-- **Target Build Audited (Kernel):** x86_64 macOS 26 Tahoe (`25G332`) `SystemKernelExtensions.kc` & `BootKernelExtensions.kc`
-- **Status:** Kernel audit **COMPLETE** (settled `D9` Mechanism B vs A, `D10` 1-hop vs 2-hop hierarchy & AGDC selectors, `D8` kernel `populateAccelConfig` bits, and full `AMDRadeonX6000*` / `IOAcceleratorFamily2` symbol inventory). Userspace binary audit (`SPDisplaysReporter.spreporter`, `dyld_shared_cache` `AMDRadeonX6000MTLDriver` / `GLDriver` / `AMDRadeonVADriver2` / `AppleGVA`) is **PENDING** next online read-only capture via `tools/audit-userspace-macos.sh`.
+- **Date:** 2026-12-07
+- **Target Build Audited (Kernel & Userspace):** x86_64 macOS 26.7.2 Tahoe (`25G332`) `SystemKernelExtensions.kc`, `BootKernelExtensions.kc`, `dyld_shared_cache_x86_64h`, `AMDRadeonX6000GLDriver.bundle`, and `SPDisplaysReporter.spreporter`
+- **Status:** Kernel audit **COMPLETE** and Userspace audit **COMPLETE** (strictly read-only inspection; zero kext installs, zero ESP edits, zero reboots). Settled `D9` Mechanism B + scanout lower-UMA isolation, `D10` 1-hop BootKC single-kext hierarchy & AGDC selectors, `D8` kernel + `SPDisplaysReporter` + `AppleGVA` semantics, and verified identical `HwlComputePipeBankXor` 35-byte prologue across `AMDRadeonX6000GLDriver`, `AMDRadeonX6000MTLDriver`, and `AMDRadeonVADriver2`.
 
 ---
 
@@ -141,9 +141,18 @@ Direct disassembly of `AMDRadeonX6000HWLibs` and `AMDRadeonX6000` plus MIT Linux
 
 ---
 
-## 3. Remaining Userspace Audit Items (Pending Online Tahoe 26 Capture)
+## 3. Verified Userspace Binary Audit (Tahoe 26.7.2 `25G332` — **COMPLETE**)
 
-Run `tools/audit-userspace-macos.sh` on an online macOS 26 Tahoe host (read-only) to close the remaining userspace checklist:
-1. **`SPDisplaysReporter.spreporter`:** Disassemble pure-IORegistry keys governing `spdisplays_builtin` (`Bus: Built-In`) and `spdisplays_vram_shared` (`VRAM (Dynamic, Max)`).
-2. **`AMDRadeonX6000MTLDriver` / `AMDRadeonX6000GLDriver` / `AMDRadeonVADriver2` (in `dyld_shared_cache_x86_64h`):** Verify exact x86_64 prologue/byte pattern of `Gfx10Lib::HwlComputePipeBankXor` under stock AMFI, `MTLDevice` properties (`isLowPower`, `location`, `recommendedMaxWorkingSetSize`, and `newTextureWithDescriptor:` validation for opt-in `hasUnifiedMemory`), and `AVD_CreateAVDAccelerator`.
-3. **`AppleGVA.framework`:** Verify Tahoe 26 Board-ID/router gate for automatic `gapugva=auto|prefer` routing.
+Strictly read-only inspection of `dyld_shared_cache_x86_64h`, `AMDRadeonX6000GLDriver.bundle`, `SPDisplaysReporter.spreporter`, and `AppleGVA.framework` on Tahoe `25G332` closed all three userspace items:
+
+1. **`AMDRadeonVADriver2`, `AMDRadeonX6000MTLDriver` & `AMDRadeonX6000GLDriver` (`HwlComputePipeBankXor`):**
+   - `AMDRadeonVADriver2` (in `dyld_shared_cache_x86_64h`, `__TEXT` unslid `0x7ffb10b00000`, `vmsize=0xb7850`) exports `_AVD_CreateAVDAccelerator` (`+0x9E0`), `_Addr2ComputePipeBankXor` (`+0x607D0`), and `_ZNK4Addr2V28Gfx10Lib21HwlComputePipeBankXor...` (`+0x81F20`, unslid `0x7ffb10b81f20`).
+   - All three UMDs — on-disk `AMDRadeonX6000GLDriver` (`+0x8bab0`), DSC `AMDRadeonX6000MTLDriver` (`__TEXT` unslid `0x7ffb110d4000`, `vmsize=0x4e8570`, `+0x188e50`), and DSC `AMDRadeonVADriver2` (`+0x81f20`) — share a **unique 1/1 identical 35-byte `HwlComputePipeBankXor` prologue**, enabling a single verified pattern across GL, Metal, and VideoToolbox in both Backend 1 (`_cs_validate_range`) and dynamic Backend 2 (`TASK_DYLD_INFO` + 64-bit Mach-O `__TEXT` scanner in `src/common/gapu_macho_scan.c` + `src/plugin/umd/cs_patch.cpp`, with zero hardcoded virtual addresses).
+2. **`SPDisplaysReporter.spreporter` (Pure-IORegistry Constraints):**
+   - `spdisplays_builtin` (`Bus: Built-In`) and `spdisplays_vram_shared` (`VRAM (Dynamic, Max)`) are hardcoded to PCI `vendor-id == 0x8086` (`+0x8959`) or Apple `device_type == "sgx"` (`+0xa013..+0xa17e`). No pure IORegistry property flips AMD `0x1002` into those branches (and per `D8`, GarnetAPU never spoofs `vendor-id = 0x8086` or binary-patches `SPDisplaysReporter`).
+   - `SPDisplaysReporter` reads `AAPL,slot-name` directly (`+0xa1ef` `objectForKey:` -> `sppci_slot_name`), alongside `VRAM,totalMB` / `VRAM,totalsize`, `model`, `gpu-core-count`, `MetalPluginName`, and `IOPCITunnelled`. `pci_owner.cpp` publishes `AAPL,slot-name = "Built In"` cleanly via pure IORegistry.
+3. **`AppleGVA.framework` (Defaults, Board-IDs & IORegistry Keys):**
+   - Domain: `com.apple.AppleGVA`.
+   - Verified defaults keys: `gvaForceAMDAVCDecode`, `gvaForceAMDHEVCDecode`, `gvaForceAMDAVCEncode`, `gvaForceAMDKE`, `gvaAMDPerformanceMode`, `forceOfflineRenderer`, `enableGVALB`. `tools/install.sh --apply-gva-defaults` exposes a Full-SIP userspace helper configuring the four verified AMD decode/encode/performance defaults (`gvaForceAMDAVCDecode`, `gvaForceAMDHEVCDecode`, `gvaForceAMDAVCEncode`, `gvaAMDPerformanceMode`).
+   - `hasOfflineRenderer` checks `board-id` against `Mac-27AD2F918AE68F61`, `Mac-7BA5B2D9E42DDD94`, and `Mac-F60DEB81FF30ACF6`.
+   - IORegistry keys read by `AppleGVA`: `IOGVACodec`, `IOGVAHEVCDecode`, `IOGVAHEVCDecodeCapabilities`, `IOGVAVP9Decode`, `IOGVAVP9DecodeCapabilities`, and `IOGVAScaler` (all stripped fail-closed by `pci_owner.cpp` when `-gapunovcn`, `gapugva=off`, or `!vcnHealthy`).
