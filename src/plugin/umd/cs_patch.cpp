@@ -18,10 +18,36 @@
 
 namespace {
 
-// shortcut: exact Tahoe 26 AMDRadeonX6000MTLDriver/GLDriver Gfx10Lib::HwlComputePipeBankXor
-// pattern bytes and Cryptex shared-cache offsets await online capture via
-// tools/audit-userspace-macos.sh; both tables stay empty until verified bytes are pinned,
-// so zero unverified page mutations ever happen (strict fail-safe to kernel swizzle remap).
+// Verified on live macOS 26.7.2 (25G332) x86_64h:
+// Addr2V2::Gfx10Lib::HwlComputePipeBankXor has an identical 35-byte prologue in BOTH
+// on-disk AMDRadeonX6000GLDriver (0x8bab0, unique 1/1) AND Cryptex shared-cache
+// AMDRadeonX6000MTLDriver (unslid VA 0x7ffb1125ce50, unique 1/1; stays within 1 page).
+// Replacing the prologue with `mov dword ptr [rdx+4], 0; xor eax, eax; ret` guarantees
+// pOut->pipeBankXor = 0 and returns ADDR_OK without relying on caller zero-init.
+static constexpr uint8_t kGfx10PipeBankXorFind[35] = {
+    0x55, 0x48, 0x89, 0xe5,                               // push rbp; mov rbp, rsp
+    0x8b, 0x46, 0x0c,                                     // mov eax, [rsi+0xc]
+    0x8b, 0x8c, 0x87, 0x88, 0x00, 0x00, 0x00,             // mov ecx, [rdi+rax*4+0x88]
+    0x41, 0x89, 0xc8,                                     // mov r8d, ecx
+    0x41, 0x81, 0xe0, 0x00, 0x06, 0x00, 0x00,             // and r8d, 0x600
+    0x31, 0xc0,                                           // xor eax, eax
+    0x41, 0x81, 0xf8, 0x00, 0x02, 0x00, 0x00,             // cmp r8d, 0x200
+    0x75, 0x7e,                                           // jne +0x7e
+};
+
+static constexpr uint8_t kGfx10PipeBankXorReplace[35] = {
+    0xc7, 0x42, 0x04, 0x00, 0x00, 0x00, 0x00,             // mov dword ptr [rdx+4], 0
+    0x31, 0xc0,                                           // xor eax, eax (ADDR_OK)
+    0xc3,                                                 // ret
+    // Remaining 25 bytes unchanged (never executed; preserves exact 35-byte span)
+    0x88, 0x00, 0x00, 0x00,
+    0x41, 0x89, 0xc8,
+    0x41, 0x81, 0xe0, 0x00, 0x06, 0x00, 0x00,
+    0x31, 0xc0,
+    0x41, 0x81, 0xf8, 0x00, 0x02, 0x00, 0x00,
+    0x75, 0x7e,
+};
+
 struct GapuUmdCodePatch {
     const char    *label;
     const uint8_t *find;
@@ -36,13 +62,33 @@ struct GapuUmdVmPatch {
     const uint8_t *find;
     const uint8_t *mask;
     const uint8_t *replace;
-    size_t         len;
+    size_t         verifyLen;
+    size_t         writeLen;
 };
 
-static const GapuUmdCodePatch *kUmdPatches      = nullptr;
-static constexpr size_t        kUmdPatchCount   = 0;
-static const GapuUmdVmPatch   *kUmdVmPatches    = nullptr;
-static constexpr size_t        kUmdVmPatchCount = 0;
+static const GapuUmdCodePatch kUmdPatches[] = {
+    {
+        "Tahoe25G332_Gfx10Lib_HwlComputePipeBankXor",
+        kGfx10PipeBankXorFind,
+        nullptr,
+        kGfx10PipeBankXorReplace,
+        sizeof(kGfx10PipeBankXorFind),
+    },
+};
+static constexpr size_t kUmdPatchCount = sizeof(kUmdPatches) / sizeof(kUmdPatches[0]);
+
+static const GapuUmdVmPatch kUmdVmPatches[] = {
+    {
+        "Tahoe25G332_MTLDriver_HwlComputePipeBankXor",
+        0x7FFB1125CE50ULL,
+        kGfx10PipeBankXorFind,
+        nullptr,
+        kGfx10PipeBankXorReplace,
+        sizeof(kGfx10PipeBankXorFind),
+        10u,
+    },
+};
+static constexpr size_t kUmdVmPatchCount = sizeof(kUmdVmPatches) / sizeof(kUmdVmPatches[0]);
 
 using CsValidateRangeFn = boolean_t (*)(void                   *blobs,
                                         memory_object_t         pager,
@@ -112,12 +158,16 @@ bool shouldPatchUserspaceCommon() {
 }
 
 bool shouldPatchCsPages() {
-    return shouldPatchUserspaceCommon() && kUmdPatchCount > 0 && kUmdPatches != nullptr;
+    return shouldPatchUserspaceCommon() && kUmdPatchCount > 0;
 }
 
 bool shouldPatchVmPages() {
-    return shouldPatchUserspaceCommon() && gVmBackendReady && gSharedSlideCaptured &&
-           kUmdVmPatchCount > 0 && kUmdVmPatches != nullptr;
+    // Under Full SIP + Stock AMFI, Backend 1 (_cs_validate_range) patches both on-disk GLDriver
+    // and Cryptex shared-cache MTLDriver pages cleanly before CS validation without triggering
+    // CS_KILL. Backend 2 (vm_protect) is opt-in via gapuumd=vm.
+    return GapuModePolicy::config().umdBackend == 2 &&
+           shouldPatchUserspaceCommon() && gVmBackendReady && gSharedSlideCaptured &&
+           kUmdVmPatchCount > 0;
 }
 
 void applyPatchesToValidatedRange(void *writableData, size_t len) {
@@ -143,28 +193,29 @@ void applyPatchesToValidatedRange(void *writableData, size_t len) {
 }
 
 bool applyVmPatch(vm_map_t map, const GapuUmdVmPatch &p) {
-    if (!map || !p.find || !p.replace || p.len == 0 || p.len > 64u ||
+    if (!map || !p.find || !p.replace || p.verifyLen == 0 || p.verifyLen > 64u ||
+        p.writeLen == 0 || p.writeLen > p.verifyLen ||
         !gVmMapReadUser || !gVmMapWriteUser || !gVmProtect) {
         return false;
     }
     const mach_vm_address_t addr = p.unslidAddr + static_cast<mach_vm_address_t>(gSharedCacheSlide);
     uint8_t probe[64] {};
-    if (gVmMapReadUser(map, static_cast<vm_map_address_t>(addr), probe, static_cast<vm_size_t>(p.len)) != KERN_SUCCESS) {
+    if (gVmMapReadUser(map, static_cast<vm_map_address_t>(addr), probe, static_cast<vm_size_t>(p.verifyLen)) != KERN_SUCCESS) {
         return false;
     }
     size_t matchOff = 0;
-    if (!gapu_pattern_find(probe, p.len, p.find, p.mask, p.len, &matchOff) || matchOff != 0u) {
+    if (!gapu_pattern_find(probe, p.verifyLen, p.find, p.mask, p.verifyLen, &matchOff) || matchOff != 0u) {
         return false; // Strict byte verification failed — never write blind.
     }
 
     const vm_offset_t pageStart = static_cast<vm_offset_t>(addr & ~static_cast<mach_vm_address_t>(PAGE_MASK));
-    const vm_size_t   pageSpan  = (((addr + p.len - 1u) & ~static_cast<mach_vm_address_t>(PAGE_MASK)) - pageStart) + PAGE_SIZE;
+    const vm_size_t   pageSpan  = (((addr + p.writeLen - 1u) & ~static_cast<mach_vm_address_t>(PAGE_MASK)) - pageStart) + PAGE_SIZE;
 
     kern_return_t kr = gVmProtect(map, pageStart, pageSpan, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
         return false;
     }
-    kr = gVmMapWriteUser(map, p.replace, static_cast<vm_map_address_t>(addr), static_cast<vm_size_t>(p.len));
+    kr = gVmMapWriteUser(map, p.replace, static_cast<vm_map_address_t>(addr), static_cast<vm_size_t>(p.writeLen));
     (void)gVmProtect(map, pageStart, pageSpan, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     if (kr != KERN_SUCCESS) {
         return false;
@@ -314,7 +365,7 @@ bool installKernelHooks(KernelPatcher &patcher) {
     if (backend == 0 || backend == 1) {
         csOk = installCsBackend(patcher);
     }
-    if (backend == 0 || backend == 2) {
+    if (backend == 2 || (backend == 0 && !csOk)) {
         vmOk = installVmBackend(patcher);
     }
 

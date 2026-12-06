@@ -13,6 +13,7 @@
 #include "probe/probe.hpp"
 #include "umd/cs_patch.hpp"
 #include "umd/igpu_identity.hpp"
+#include "vbios_vfct.hpp"
 #include "vcn/vcn3.hpp"
 
 #include <Headers/kern_api.hpp>
@@ -28,6 +29,9 @@ namespace {
 
 static const char *kPathIOPCIFamily[] = {
     "/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"
+};
+static const char *kPathAcpiPlatform[] = {
+    "/System/Library/Extensions/AppleACPIPlatform.kext/Contents/MacOS/AppleACPIPlatform"
 };
 static const char *kPathIOGraphics[] = {
     "/System/Library/Extensions/IOGraphicsFamily.kext/Contents/MacOS/IOGraphicsFamily"
@@ -50,26 +54,37 @@ static const char *kPathIOAccel2[] = {
 
 enum TargetKextIdx : size_t {
     kIdxPci        = 0,
-    kIdxIOGraphics = 1,
-    kIdxHWLibs     = 2,
-    kIdxHWServices = 3,
-    kIdxX6000      = 4,
-    kIdxX6000Fb    = 5,
-    kIdxIOAccel2   = 6,
-    kIdxCount      = 7,
+    kIdxAcpi       = 1,
+    kIdxIOGraphics = 2,
+    kIdxHWLibs     = 3,
+    kIdxHWServices = 4,
+    kIdxX6000      = 5,
+    kIdxX6000Fb    = 6,
+    kIdxIOAccel2   = 7,
+    kIdxCount      = 8,
 };
 
 KernelPatcher::KextInfo gKexts[kIdxCount] = {
-    { "com.apple.iokit.IOPCIFamily",               kPathIOPCIFamily, 1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
-    { "com.apple.iokit.IOGraphicsFamily",          kPathIOGraphics,  1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
-    { "com.apple.kext.AMDRadeonX6000HWLibs",       kPathHWLibs,      1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
-    { "com.apple.kext.AMDRadeonX6000HWServices",   kPathHWServices,  1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
-    { "com.apple.kext.AMDRadeonX6000",             kPathX6000,       1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
-    { "com.apple.kext.AMDRadeonX6000Framebuffer",  kPathX6000Fb,     1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
-    { "com.apple.iokit.IOAcceleratorFamily2",      kPathIOAccel2,    1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.iokit.IOPCIFamily",               kPathIOPCIFamily,  1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.driver.AppleACPIPlatform",        kPathAcpiPlatform, 1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.iokit.IOGraphicsFamily",          kPathIOGraphics,   1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000HWLibs",       kPathHWLibs,       1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000HWServices",   kPathHWServices,   1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000",             kPathX6000,        1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.kext.AMDRadeonX6000Framebuffer",  kPathX6000Fb,      1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.iokit.IOAcceleratorFamily2",      kPathIOAccel2,     1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
 };
 
 bool gPatched[kIdxCount] = {};
+
+void onProbeKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
+                     mach_vm_address_t /*address*/, size_t /*size*/) {
+    if (index == gKexts[kIdxAcpi].loadIndex && !gPatched[kIdxAcpi]) {
+        gPatched[kIdxAcpi] = true;
+        // Strictly read-only symbol lookup (zero hooks, zero code patches).
+        (void)GapuVbiosVfct::resolveAcpiSymbols(patcher, index);
+    }
+}
 
 void onPatcherLoad(void * /*user*/, KernelPatcher &patcher) {
     (void)GapuCsPatch::installKernelHooks(patcher);
@@ -79,6 +94,12 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
                 mach_vm_address_t address, size_t size) {
     (void)address;
     (void)size;
+
+    if (index == gKexts[kIdxAcpi].loadIndex && !gPatched[kIdxAcpi]) {
+        gPatched[kIdxAcpi] = true;
+        (void)GapuVbiosVfct::resolveAcpiSymbols(patcher, index);
+        return;
+    }
 
     if (index == gKexts[kIdxPci].loadIndex && !gPatched[kIdxPci]) {
         gPatched[kIdxPci] = true;
@@ -166,6 +187,7 @@ static void gapuPluginStart() {
     // Phase 0 strictly read-only probe path: zero PCI spoofing, zero Apple hooks, zero MMIO/NVRAM writes.
     if (checkKernelArgument(GAPU_ARG_PROBE)) {
         SYSLOG("gapu", "starting in Phase 0 strictly read-only probe mode (%s)", GAPU_ARG_PROBE);
+        lilu.onKextLoadForce(&gKexts[kIdxAcpi], 1, onProbeKextLoad);
         GapuProbe::start();
         return;
     }

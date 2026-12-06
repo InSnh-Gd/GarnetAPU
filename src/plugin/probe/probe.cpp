@@ -5,6 +5,7 @@
 #include "gapu_contract.h"
 #include "gapu_ipdisc.h"
 #include "gapu_vfct.h"
+#include "vbios_vfct.hpp"
 
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
@@ -57,23 +58,12 @@ void setU32Prop(IOPCIDevice *pci, const char *key, uint32_t val) {
 }
 
 void probeAcpiVfctReadOnly(IOPCIDevice *pci, uint16_t vendorId, uint16_t deviceId) {
-    OSDictionary *match = IOService::serviceMatching("AppleACPIPlatformExpert");
-    if (!match) {
-        pci->setProperty(GAPU_PROBE_PROP_VFCT_STATUS, "no-matching-dict");
-        return;
-    }
-    IOService *acpi = IOService::waitForMatchingService(match, 0);
-    match->release();
-    if (!acpi) {
-        pci->setProperty(GAPU_PROBE_PROP_VFCT_STATUS, "no-acpi-expert");
-        return;
-    }
-
-    auto *tables = OSDynamicCast(OSDictionary, acpi->getProperty("ACPI Tables"));
-    auto *vfct   = tables ? OSDynamicCast(OSData, tables->getObject("VFCT")) : nullptr;
+    OSData *vfct = GapuVbiosVfct::copyAcpiTable("VFCT");
     if (!vfct || !vfct->getBytesNoCopy() || vfct->getLength() == 0) {
         pci->setProperty(GAPU_PROBE_PROP_VFCT_STATUS, "vfct-absent");
-        acpi->release();
+        if (vfct) {
+            vfct->release();
+        }
         return;
     }
 
@@ -100,7 +90,7 @@ void probeAcpiVfctReadOnly(IOPCIDevice *pci, uint16_t vendorId, uint16_t deviceI
                static_cast<int>(st), len);
     }
 
-    acpi->release();
+    vfct->release();
 }
 
 void probeNvramReadOnly(IOPCIDevice *pci) {

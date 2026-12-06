@@ -11,7 +11,58 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 
+namespace {
+
+using GetAcpiTableDataFn = OSData *(*)(IOService *acpiExpert, const char *tableName, uint32_t tableIndex);
+GetAcpiTableDataFn gGetAcpiTableData = nullptr;
+
+} // namespace
+
 namespace GapuVbiosVfct {
+
+bool resolveAcpiSymbols(KernelPatcher &patcher, size_t acpiKextIndex) {
+    mach_vm_address_t addr = patcher.solveSymbol(
+        acpiKextIndex, "__ZN23AppleACPIPlatformExpert16getACPITableDataEPKcj");
+    patcher.clearError();
+    if (addr != 0) {
+        gGetAcpiTableData = reinterpret_cast<GetAcpiTableDataFn>(addr);
+        SYSLOG("gapu", "[vbios] resolved AppleACPIPlatformExpert::getACPITableData");
+        return true;
+    }
+    SYSLOG("gapu", "[vbios] getACPITableData not resolved — using ACPI Tables property fallback");
+    return false;
+}
+
+OSData *copyAcpiTable(const char *tableName) {
+    if (!tableName) {
+        return nullptr;
+    }
+    OSDictionary *match = IOService::serviceMatching("AppleACPIPlatformExpert");
+    if (!match) {
+        return nullptr;
+    }
+    IOService *acpi = IOService::waitForMatchingService(match, 0);
+    match->release();
+    if (!acpi) {
+        return nullptr;
+    }
+
+    OSData *tbl = nullptr;
+    // Primary on macOS 26 Tahoe: read directly from AppleACPIPlatformExpert::fACPITables.
+    if (gGetAcpiTableData) {
+        tbl = gGetAcpiTableData(acpi, tableName, 0u);
+    }
+    // Fallback for macOS 15 Sequoia and earlier where "ACPI Tables" is published in IORegistry.
+    if (!tbl) {
+        auto *tables = OSDynamicCast(OSDictionary, acpi->getProperty("ACPI Tables"));
+        tbl = tables ? OSDynamicCast(OSData, tables->getObject(tableName)) : nullptr;
+    }
+    if (tbl) {
+        tbl->retain();
+    }
+    acpi->release();
+    return tbl;
+}
 
 bool attachToDevice(GapuDeviceRecord &rec) {
     if (!rec.pci) {
@@ -25,23 +76,12 @@ bool attachToDevice(GapuDeviceRecord &rec) {
         return true;
     }
 
-    OSDictionary *match = IOService::serviceMatching("AppleACPIPlatformExpert");
-    if (!match) {
-        rec.pci->setProperty(GAPU_PROP_VBIOS_SOURCE, "no-acpi-dict");
-        return false;
-    }
-    IOService *acpi = IOService::waitForMatchingService(match, 0);
-    match->release();
-    if (!acpi) {
-        rec.pci->setProperty(GAPU_PROP_VBIOS_SOURCE, "no-acpi-expert");
-        return false;
-    }
-
-    auto *tables = OSDynamicCast(OSDictionary, acpi->getProperty("ACPI Tables"));
-    auto *vfct   = tables ? OSDynamicCast(OSData, tables->getObject("VFCT")) : nullptr;
+    OSData *vfct = copyAcpiTable("VFCT");
     if (!vfct || !vfct->getBytesNoCopy() || vfct->getLength() == 0) {
         rec.pci->setProperty(GAPU_PROP_VBIOS_SOURCE, "vfct-absent");
-        acpi->release();
+        if (vfct) {
+            vfct->release();
+        }
         return false;
     }
 
@@ -52,7 +92,7 @@ bool attachToDevice(GapuDeviceRecord &rec) {
     if (gapu_vfct_extract_vbios(tableBytes, tableLen,
                                 rec.realVendorId, rec.realDeviceId, &img) != GAPU_VFCT_OK) {
         rec.pci->setProperty(GAPU_PROP_VBIOS_SOURCE, "vfct-parse-failed");
-        acpi->release();
+        vfct->release();
         return false;
     }
 
@@ -88,7 +128,7 @@ bool attachToDevice(GapuDeviceRecord &rec) {
         }
     }
 
-    acpi->release();
+    vfct->release();
     SYSLOG("gapu", "[vbios] VFCT attach=%d raw=%zuB atom_status=%d cksum=%d",
            ok ? 1 : 0, rawLen, static_cast<int>(ast), info.checksum_valid ? 1 : 0);
     return ok;

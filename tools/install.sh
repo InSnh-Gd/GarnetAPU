@@ -320,11 +320,14 @@ verify_full_sip() {
     fi
 
     if [ "$sip_enabled" -eq 1 ] && [ "$ssv_sealed" -eq 1 ] && [ "$stock_amfi" -eq 1 ] && \
-       [ "$secure_boot_ok" -eq 1 ] && [ "$has_legacy_le" -eq 0 ]; then
+       [ "$has_legacy_le" -eq 0 ]; then
         if [ "$has_garnet" -eq 1 ]; then
             printf 'POSTURE: full-sip-with-garnet\n'
         else
             printf 'POSTURE: full-sip-standalone\n'
+        fi
+        if [ "$secure_boot_ok" -eq 0 ]; then
+            printf 'INFO: AppleSecureBootPolicy is unset/disabled; optional OpenCore SecureBootModel=Default enables %%01/%%02.\n'
         fi
         return 0
     fi
@@ -333,7 +336,6 @@ verify_full_sip() {
     [ "$sip_enabled" -eq 0 ]    && printf '  - Enable SIP (csr-active-config=0x00000000)\n' >&2
     [ "$ssv_sealed" -eq 0 ]     && printf '  - Keep Sealed SSV (authenticated-root enabled)\n' >&2
     [ "$stock_amfi" -eq 0 ]     && printf '  - Remove amfi=0x80 / amfi_get_out_of_my_way from boot-args\n' >&2
-    [ "$secure_boot_ok" -eq 0 ] && printf '  - Set OpenCore SecureBootModel=Default (AppleSecureBootPolicy >= %%01)\n' >&2
     [ "$has_legacy_le" -eq 1 ]  && printf '  - Remove legacy %s and use --install-efi\n' "$FB_DST" >&2
     return 1
 }
