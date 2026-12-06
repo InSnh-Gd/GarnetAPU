@@ -56,6 +56,8 @@ void *hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
     GapuIpDiscovery::leaveOwnedScope();
 
     if (hwIface != nullptr) {
+        GapuPciOwner::bindHw(rec, hwIface);
+        GapuPciOwner::syncGvaProperties(*rec);
         GapuVtrim::startBackgroundTimer();
     }
     return hwIface;
@@ -65,7 +67,8 @@ void hookPopulateAccelConfig(void *accel, void *ioAccelConfig) {
     auto orig = reinterpret_cast<PopulateAccelConfigFn>(gOrgPopulateAccelConfig);
     orig(accel, ioAccelConfig);
 
-    if (!ioAccelConfig || GapuPciOwner::findByAccel(accel) == nullptr) {
+    GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel);
+    if (!ioAccelConfig || !rec) {
         return;
     }
 
@@ -74,16 +77,17 @@ void hookPopulateAccelConfig(void *accel, void *ioAccelConfig) {
     auto *bytes = static_cast<uint8_t *>(ioAccelConfig);
     auto *configBits = reinterpret_cast<uint32_t *>(bytes + 0x08);
     *configBits |= kAccelConfigLowPowerBit;
+    GapuPciOwner::syncGvaProperties(*rec);
 }
 
 int sysctlVcnBoostHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     (void)oidp;
     (void)arg1;
     (void)arg2;
-    int val = GapuVcn3::getVcnBoost() ? 1 : 0;
+    int val = GapuVcn3::getVcnBoostMode();
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        (void)GapuVcn3::setVcnBoost(val != 0);
+        (void)GapuVcn3::setVcnBoostMode(val);
     }
     return err;
 }
@@ -100,7 +104,7 @@ int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
              GapuPciOwner::isGlobalCoreFailed() ? 1 : 0,
              rec ? static_cast<int>(rec->mode) : 0,
              rec ? (rec->vcnHealthy ? 1 : 0) : 0,
-             GapuVcn3::getVcnBoost() ? 1 : 0,
+             GapuVcn3::getVcnBoostMode(),
              static_cast<unsigned long long>(GapuSharedRam::getWiredSysmemBytes() >> 20),
              GapuSharedRam::getWiredObjectCount(),
              static_cast<unsigned long long>(GapuCsPatch::getPatchedPageCount()));
@@ -110,7 +114,7 @@ int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
 SYSCTL_PROC(_debug, OID_AUTO, gapu_vcnboost,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlVcnBoostHandler, "I",
-            "GarnetAPU VCN minimum clock boost toggle (0/1)");
+            "GarnetAPU VCN clock boost mode (0=off, 1=auto 3s decay, 2=always)");
 
 SYSCTL_PROC(_debug, OID_AUTO, gapu_status,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

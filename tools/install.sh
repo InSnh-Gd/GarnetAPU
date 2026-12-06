@@ -35,6 +35,7 @@ Options:
   --esp <mountpoint>   Mounted ESP root containing EFI/OC/config.plist (required unless --dry-run)
   --build-dir <dir>    Build output directory containing plugin/ and fbkext/ (default: ./build)
   --boot-args <args>   Extra GarnetAPU boot-args to append (e.g. "gapumode=vfb")
+                       Note: macOS 26 Tahoe (Darwin 25) requires Lilu 1.7+ or -lilubetaall.
   --dry-run            Print actions without modifying ESP, /Library/Extensions, or LaunchDaemons
 EOF
 }

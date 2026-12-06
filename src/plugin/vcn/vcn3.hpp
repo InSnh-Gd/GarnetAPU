@@ -15,9 +15,9 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex);
 // Install MMHUB 2.3/2.4 VM remap + waitForStamp poller in AMDRadeonX6000 (Optional tier).
 bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index);
 
-// Runtime VCN clock boost toggle (exposed via debug.gapu_vcnboost sysctl).
-bool setVcnBoost(bool enable);
-bool getVcnBoost();
+// Runtime VCN clock boost mode (debug.gapu_vcnboost: 0=off, 1=auto 3s idle decay, 2=always).
+bool setVcnBoostMode(int mode);
+int  getVcnBoostMode();
 
 } // namespace GapuVcn3
 

@@ -123,6 +123,22 @@ Cross-disassembly of `AMDRadeonX6000_AMDMMHub_2_1_1::fillVMRegisters` and `AMDRa
 - **18 Invalidation Engines (`+0x1f0..+0x354`, 5 dwords = 20 bytes/engine):** `ADDR_RANGE_LO/HI` (`seg1 + 0xa03/0xa04 + 8*e`), `REQ` (`seg1 + 0xa01 + 8*e`), `ACK` (`seg1 + 0xa02 + 8*e`), `SEM` (`seg1 + 0xa00 + 8*e`).
 - **Additional Verified `25G332` Offsets:** `_vm_10_1_get_uma_physical_fb_offset` checks `vm+0xc & 0x18` (storing `fb_offset << 24` at `vm+0x210`); `AMDAccelEventMachine::waitForStamp` reads hw event pointer at `+0xd38` and accelerator at `+0x10`; `AMDGFX10Hardware::updateHWInfoClocks` writes clock field at `+0x198`.
 
+### 2.2 Verified IP Discovery, SMU 13, Firmware Autoload, UTCL2 & Swizzle Details (`25G332`)
+
+Direct disassembly of `AMDRadeonX6000HWLibs` and `AMDRadeonX6000` plus MIT Linux `amdgpu` reference headers (`soc15_hw_ip.h`, `mp_13_0_5_offset.h`, `smu_v13_0_5_ppsmc.h`, `smu_v13_0_1_ppsmc.h`) verified the following real-silicon invariants:
+- **IP Discovery Normalization at `_create_discovery_tbl` (`0xc4af0d4`):** Rather than patching `_IpiGetDiscoveryInfo` (which returns a `0xe44`-byte SWIP table), post-hooking `_create_discovery_tbl(void *ipConfig)` normalizes all v1/v2/v3 tables once at the source (`+0x1c`: `numSlots`, `+0x20 + s*0x260`: `{appleBlockType, numInst, inst[10]}` with `0x3c`-byte per-instance records storing `uint32_t major/minor/rev` at `+0x00/+0x04/+0x08`). Verified `_get_hw_block_type` inverse map: `4=MP1(1)`, `6=THM(3)`, `7=SMUIO(4)`, `11=GC(11)`, `12=VCN(12)`, `16=DMU(271)`, `27=MMHUB(34)`, `28=ATHUB(35)`, `33=OSSSYS(40)`, `34=HDP(41)`, `35=SDMA0(42)`, `66=NBIF(108)`, `70=UMC(150)`, `75=MP0(255)`.
+- **SMU 13.0.5 (`gc_10_3_6`) vs SMU 13.0.8 (`gc_10_3_7`) Mailboxes & PPSMC:**
+  - SMU 13.0.5 SMN: `C2PMSG_2 = 0x03B10508`, `C2PMSG_33 (RESP) = 0x03B10984`, `C2PMSG_34 (ARG) = 0x03B10988`; PPSMC IDs `PowerDownVcn=0x05`, `PowerUpVcn=0x06`, `SetHardMinVcn=0x07`, `PowerDownJpeg=0x12`, `PowerUpJpeg=0x13`, `DisallowGfxOff=0x17`.
+  - SMU 13.0.8 SMN: `C2PMSG_66 = 0x03B10A08`, `C2PMSG_90 (RESP) = 0x03B10A68`, `C2PMSG_82 (ARG) = 0x03B10A48`; PPSMC IDs `PowerDownVcn=0x06`, `PowerUpVcn=0x07`, `SetHardMinVcn=0x08`, `PowerDownJpeg=0x21`, `PowerUpJpeg=0x22`, `DisallowGfxOff=0x1A`, `DisallowZstates=0x26`.
+  - `SetHardMinVcn` packs `(VCLK_MHz << 16) | DCLK_MHz` (`0` clears the floor); VCN boost defaults to `auto` (`1`) with a 3-second `thread_call` idle decay so display-awake SMU clamping at 400 MHz does not bottleneck decode throughput.
+- **VCN Firmware Format & Fail-Closed `IOGVA*` Suppression:** `AMDRadeonX6000HWLibs` expects `ativvaxy_vcn3_1.dat` without the 256-byte `amdgpu` common header (`findPayload`, not `findRaw`). When `-gapunovcn`, `gapugva=off`, or runtime `vcnHealthy == false`, stripping `IOGVACodec` / `IOGVAHEVC*` / `IOGVAH264*` / `IOGVAScaler` / `IOGVAXDecode` prevents VideoToolbox from submitting work to an unpowered VCN engine.
+- **APU PSP Autoload & UTCL2 / STB / Swizzle Guards:**
+  - `_gc_fw_autoload_is_completed` (`0xc2816d9`), `_sdma_5_2_1_fw_autoload_is_completed` (`0xc2ce8ae`), and `_sdma_5_2_fw_autoload_is_completed` (`0xc2cdb3c`) poll discrete-only `RLC_RLCS_BOOTLOAD_STATUS` bit 31 and must return completed (`1`) on owned 610M devices.
+  - `_gc_10_3_1_initialize_utcl2_bypass_groups` (`0xc2a5586`, writing GC reg `0x67`) must be skipped on GC 10.3.6/10.3.7.
+  - `AMDNavi23Hardware::collect_stb` (`0xbe5d8ca`) returns `bool` (`false` on owned 610M via runtime `hwObj` lookup) to prevent 40-second WindowServer hang-recovery deadlocks.
+  - `AMDHWAlignManager2::init` (`0xbe2054e`) stores `IAMDHWInterface*` (`AMDHardware*`, returned by `createHWInterface`) at `this+0x10`; `getPreferredSwizzleMode2` (`0xbe2078a`) remaps GFX10 `_X` XOR modes (`21→5`, `22→6`, `25→9`, `26→10`, `27→9/10`) using Tahoe's verified `0xbed6200` swizzle table (leaving `24` `64KB_Z_X` untouched since index `8` is unmapped).
+- **Standalone `AMDRadeonX6000GLDriver`:** Unlike `AMDRadeonX6000MTLDriver` (inside `dyld_shared_cache_x86_64h`), `AMDRadeonX6000GLDriver.bundle` ships on disk with its own AddrLib swizzle path (`glrAMD_GFX10_DetermineSwizzleMode`) and is now inspected separately by `tools/audit-userspace-macos.sh`.
+
 ---
 
 ## 3. Remaining Userspace Audit Items (Pending Online Tahoe 26 Capture)

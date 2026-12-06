@@ -334,6 +334,22 @@ GapuDeviceRecord *findByAccel(void *accelObj) {
     return nullptr;
 }
 
+GapuDeviceRecord *findByHw(void *hwObj) {
+    if (!hwObj || !gLock) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].hwObj == hwObj) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+    return nullptr;
+}
+
 GapuDeviceRecord *findByHwMem(void *hwMemObj) {
     if (!hwMemObj || !gLock) {
         return nullptr;
@@ -370,9 +386,54 @@ void bindAccel(IOPCIDevice *pci, void *accelObj) {
     }
 }
 
+void bindHw(GapuDeviceRecord *rec, void *hwObj) {
+    if (rec) {
+        rec->hwObj = hwObj;
+    }
+}
+
 void bindHwMem(GapuDeviceRecord *rec, void *hwMemObj) {
     if (rec) {
         rec->hwMemObj = hwMemObj;
+    }
+}
+
+void syncGvaProperties(GapuDeviceRecord &rec) {
+    const bool hideAll = (rec.gvaState == GAPU_GVA_OFF) || !rec.vcnHealthy ||
+                         GapuModePolicy::config().noVcn;
+    const bool hideEnc = hideAll || !GapuModePolicy::config().vcnEncodeEnabled;
+
+    if (rec.pci) {
+        rec.pci->setProperty(GAPU_PROP_GVA_STATE, hideAll ? "off" : "active");
+    }
+    if (!hideAll && !hideEnc) {
+        return;
+    }
+
+    static const char *const kEncodeKeys[] = {
+        "IOGVAHEVCEncode", "IOGVAHEVCEncodeCapabilities",
+        "IOGVAH264EncodeCapabilities", "IOGVABGRAEnc",
+    };
+    static const char *const kAllGvaKeys[] = {
+        "IOGVACodec", "IOGVAHEVCDecode", "IOGVAHEVCDecodeCapabilities",
+        "IOGVAScaler", "IOGVAXDecode",
+    };
+
+    IOService *targets[2] = { rec.pci, static_cast<IOService *>(rec.accelObj) };
+    for (IOService *t : targets) {
+        if (!t) {
+            continue;
+        }
+        if (hideEnc) {
+            for (const char *k : kEncodeKeys) {
+                t->removeProperty(k);
+            }
+        }
+        if (hideAll) {
+            for (const char *k : kAllGvaKeys) {
+                t->removeProperty(k);
+            }
+        }
     }
 }
 
@@ -522,6 +583,7 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
     }
 
     rec.propertiesPublished = true;
+    syncGvaProperties(rec);
     SYSLOG("gapu", "[pci] finalized %s mode=%s gva=%s mem=%uMB",
            rec.profile ? rec.profile->name : "610M",
            modeToString(mode),

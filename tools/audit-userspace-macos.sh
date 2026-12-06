@@ -47,6 +47,17 @@ if [ -n "$DSC" ] && command -v dyld_info >/dev/null 2>&1; then
     done
 fi
 
+# Standalone on-disk GLDriver bundle (lives outside dyld_shared_cache on macOS with its own AddrLib).
+GL_BIN="/System/Library/Extensions/AMDRadeonX6000GLDriver.bundle/Contents/MacOS/AMDRadeonX6000GLDriver"
+if [ -f "$GL_BIN" ]; then
+    if command -v nm >/dev/null 2>&1; then
+        nm -gU "$GL_BIN" | grep -E 'DetermineSwizzleMode|HwlComputePipeBankXor|Addr' > "$OUT_DIR/AMDRadeonX6000GLDriver.syms.txt" 2>/dev/null || true
+    fi
+    if command -v otool >/dev/null 2>&1; then
+        otool -tvV "$GL_BIN" | grep -A 40 -E 'glrAMD_GFX10_DetermineSwizzleMode|HwlComputePipeBankXor' > "$OUT_DIR/AMDRadeonX6000GLDriver.swizzle.txt" 2>/dev/null || true
+    fi
+fi
+
 # Capture non-mutating IORegistry GPU snapshot for baseline comparison.
 ioreg -r -c IOPCIDevice -l > "$OUT_DIR/ioreg-pci.txt" 2>/dev/null || true
 

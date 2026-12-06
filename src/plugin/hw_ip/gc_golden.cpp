@@ -2,6 +2,7 @@
 #include "gc_golden.hpp"
 
 #include "ip_discovery.hpp"
+#include "mode_policy.hpp"
 #include "resolver.hpp"
 
 #include <Headers/kern_util.hpp>
@@ -17,13 +18,17 @@ constexpr uint32_t kRegSdma0GbAddrConfig   = 0x0044u;
 
 using VmHwInitFn       = uint32_t (*)(void *vmCtx);
 using VmGetUmaFbOffFn  = uint32_t (*)(void *vmCtx);
+using Utcl2BypassFn    = void (*)(void *vmCtx);
 using PcieIpSwInitFn   = uint32_t (*)(void *pcieCtx, void *arg1);
-using CollectStbFn     = uint32_t (*)(void *hw, void *stbInfo);
+using CollectStbFn     = bool (*)(void *hw, void *stbInfo);
+using PrefSwizzleFn    = uint32_t (*)(void *alignMgr, const void *surfIn);
 
 mach_vm_address_t gOrgVm1033HwInit     = 0;
 mach_vm_address_t gOrgVmGetUmaFbOffset = 0;
+mach_vm_address_t gOrgUtcl2Bypass      = 0;
 mach_vm_address_t gOrgPcieIpSwInit     = 0;
 mach_vm_address_t gOrgCollectStb       = 0;
+mach_vm_address_t gOrgPrefSwizzle2     = 0;
 
 uint32_t hookVm1033HwInit(void *vmCtx) {
     auto orig = reinterpret_cast<VmHwInitFn>(gOrgVm1033HwInit);
@@ -56,6 +61,14 @@ uint32_t hookVmGetUmaFbOffset(void *vmCtx) {
     return rc;
 }
 
+void hookUtcl2BypassGroups(void *vmCtx) {
+    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
+    if (rec && rec->profile && rec->profile->skip_gc1031_utcl2_bypass) {
+        return;
+    }
+    reinterpret_cast<Utcl2BypassFn>(gOrgUtcl2Bypass)(vmCtx);
+}
+
 uint32_t hookPcieIpSwInit(void *pcieCtx, void *arg1) {
     if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
         // Integrated AM5 APU has no discrete PCIe Gen4 link-width/BACO engine.
@@ -64,11 +77,39 @@ uint32_t hookPcieIpSwInit(void *pcieCtx, void *arg1) {
     return reinterpret_cast<PcieIpSwInitFn>(gOrgPcieIpSwInit)(pcieCtx, arg1);
 }
 
-uint32_t hookCollectStb(void *hw, void *stbInfo) {
-    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
-        return 0u;
+bool hookCollectStb(void *hw, void *stbInfo) {
+    if (GapuPciOwner::findByHw(hw) != nullptr || GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+        // Prevent 40s WindowServer hang-recovery deadlock on APU without discrete STB FIFO.
+        return false;
     }
     return reinterpret_cast<CollectStbFn>(gOrgCollectStb)(hw, stbInfo);
+}
+
+uint32_t hookGetPreferredSwizzleMode2(void *alignMgr, const void *surfIn) {
+    auto orig = reinterpret_cast<PrefSwizzleFn>(gOrgPrefSwizzle2);
+    uint32_t sw = orig(alignMgr, surfIn);
+    if (!alignMgr || GapuModePolicy::config().noUmd) {
+        return sw;
+    }
+
+    // Verified Tahoe 25G332 AMDHWAlignManager2::init stores IAMDHWInterface* at +0x10.
+    void *hw = *reinterpret_cast<void **>(static_cast<uint8_t *>(alignMgr) + 0x10);
+    if (GapuPciOwner::findByHw(hw) == nullptr && GapuIpDiscovery::currentOwnedDevice() == nullptr) {
+        return sw;
+    }
+
+    // Remap GFX10 _X XOR modes to Tahoe-verified non-XOR siblings (table 0xbed6200);
+    // keep 24 (64KB_Z_X) untouched since non-XOR 64KB_Z (8) is unmapped in Apple's GFX10 table.
+    const bool isDisplay = surfIn != nullptr &&
+        ((*reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(surfIn) + 0x04) & 0x20u) != 0u);
+    switch (sw) {
+    case 21u: return 5u;                      // 4KB_S_X  -> 4KB_S
+    case 22u: return 6u;                      // 4KB_D_X  -> 4KB_D
+    case 25u: return 9u;                      // 64KB_S_X -> 64KB_S
+    case 26u: return 10u;                     // 64KB_D_X -> 64KB_D
+    case 27u: return isDisplay ? 10u : 9u;    // 64KB_R_X -> 64KB_D / 64KB_S
+    default:  return sw;
+    }
 }
 
 } // namespace
@@ -116,6 +157,11 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
             &gOrgVmGetUmaFbOffset, nullptr, nullptr, 0, GapuHookTier::Core, "gc"
         },
         {
+            "_gc_10_3_1_initialize_utcl2_bypass_groups",
+            reinterpret_cast<mach_vm_address_t>(hookUtcl2BypassGroups),
+            &gOrgUtcl2Bypass, nullptr, nullptr, 0, GapuHookTier::Core, "gc-utcl2"
+        },
+        {
             "_pcie_ip_sw_init",
             reinterpret_cast<mach_vm_address_t>(hookPcieIpSwInit),
             &gOrgPcieIpSwInit, nullptr, nullptr, 0, GapuHookTier::Optional, "pcie"
@@ -131,6 +177,11 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
             "__ZN32AMDRadeonX6000_AMDNavi23Hardware11collect_stbEP10AmdStbInfo",
             reinterpret_cast<mach_vm_address_t>(hookCollectStb),
             &gOrgCollectStb, nullptr, nullptr, 0, GapuHookTier::Optional, "stb"
+        },
+        {
+            "__ZN33AMDRadeonX6000_AMDHWAlignManager224getPreferredSwizzleMode2EP33_ADDR2_COMPUTE_SURFACE_INFO_INPUT",
+            reinterpret_cast<mach_vm_address_t>(hookGetPreferredSwizzleMode2),
+            &gOrgPrefSwizzle2, nullptr, nullptr, 0, GapuHookTier::Optional, "swizzle"
         },
     };
     GapuResolveSummary summary {};

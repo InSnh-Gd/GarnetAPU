@@ -50,6 +50,7 @@ struct GapuDeviceRecord {
 
     // Linked Apple runtime objects (for multi-GPU isolation)
     void                      *accelObj;
+    void                      *hwObj;
     void                      *hwMemObj;
     void                      *smuCtx;
 };
@@ -68,12 +69,17 @@ bool isGlobalCoreFailed();
 // Ownership & lookup queries (strict per-instance matching for multi-GPU coexistence).
 GapuDeviceRecord *findByPci(IOPCIDevice *pci);
 GapuDeviceRecord *findByAccel(void *accelObj);
+GapuDeviceRecord *findByHw(void *hwObj);
 GapuDeviceRecord *findByHwMem(void *hwMemObj);
 GapuDeviceRecord *getPrimaryDevice();
 size_t            getOwnedDeviceCount();
 
 void bindAccel(IOPCIDevice *pci, void *accelObj);
+void bindHw(GapuDeviceRecord *rec, void *hwObj);
 void bindHwMem(GapuDeviceRecord *rec, void *hwMemObj);
+
+// Enforce fail-closed IOGVA* codec property suppression on PCI & accelerator nodes.
+void syncGvaProperties(GapuDeviceRecord &rec);
 
 // Companion GPU flags gathered during PCI config inspection.
 bool hasGarnetRdna4();

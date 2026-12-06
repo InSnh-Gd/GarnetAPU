@@ -11,14 +11,44 @@
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
 
 namespace {
 
-constexpr uint32_t kVcnBoostMinMHz   = 800u;
-constexpr uint32_t kVcnDefaultMinMHz = 0u;
+constexpr uint32_t kVcnBoostMinMHz    = 800u;
+constexpr uint32_t kVcnDefaultMinMHz  = 0u;
+constexpr uint32_t kVcnIdleDecayMs    = 3000u;
 
-IOLock *gVcnLock  = nullptr;
-bool    gVcnBoost = false;
+IOLock       *gVcnLock        = nullptr;
+thread_call_t gVcnDecayTimer  = nullptr;
+int           gVcnBoostMode   = 1; // 0=off, 1=auto (boost on ungate + 3s idle decay), 2=always
+bool          gVcnBoostActive = false;
+bool          gVcnUngated     = false;
+
+void vcnIdleDecayCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
+    if (!gVcnLock) {
+        return;
+    }
+    IOLockLock(gVcnLock);
+    if (gVcnBoostMode == 1 && gVcnBoostActive && !gVcnUngated) {
+        GapuDeviceRecord *rec = GapuPciOwner::getPrimaryDevice();
+        if (rec && rec->vcnHealthy) {
+            (void)GapuSmu13::setVcnMinClockMHz(*rec, kVcnDefaultMinMHz);
+        }
+        gVcnBoostActive = false;
+    }
+    IOLockUnlock(gVcnLock);
+}
+
+void armIdleDecayLocked() {
+    if (!gVcnDecayTimer) {
+        return;
+    }
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kVcnIdleDecayMs, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(gVcnDecayTimer, deadline);
+}
 
 using PowerGateVcnFn = uint32_t (*)(void *hwmgr, uint32_t bgate, uint32_t instance);
 using FillVmRegsFn   = void (*)(void *hub, gapu_gfx10_vm_hub_regs_t *outRegs);
@@ -50,16 +80,30 @@ uint32_t hookPowerGateVcn(void *hwmgr, uint32_t bgate, uint32_t instance) {
     }
 
     IOLockLock(gVcnLock);
-    bool ok = GapuSmu13::powerGateVcn(*rec, bgate != 0u);
-    if (ok && bgate == 0u && gVcnBoost) {
-        (void)GapuSmu13::setVcnMinClockMHz(*rec, kVcnBoostMinMHz);
-    }
-    if (!ok) {
+    const bool gate = (bgate != 0u);
+    bool ok = GapuSmu13::powerGateVcn(*rec, gate);
+    if (ok) {
+        gVcnUngated = !gate;
+        if (!gate && gVcnBoostMode >= 1) {
+            if (gVcnDecayTimer) {
+                (void)thread_call_cancel(gVcnDecayTimer);
+            }
+            if (!gVcnBoostActive) {
+                (void)GapuSmu13::setVcnMinClockMHz(*rec, kVcnBoostMinMHz);
+                gVcnBoostActive = true;
+            }
+        } else if (gate && gVcnBoostMode == 1 && gVcnBoostActive) {
+            armIdleDecayLocked();
+        }
+    } else {
         rec->vcnHealthy = false;
         SYSLOG("gapu", "[vcn3] SMU PowerGateVcn(gate=%u) failed — marking VCN unhealthy (fail-closed)",
                bgate);
     }
     IOLockUnlock(gVcnLock);
+    if (!ok) {
+        GapuPciOwner::syncGvaProperties(*rec);
+    }
     return ok ? 0u : 1u;
 }
 
@@ -110,9 +154,12 @@ int hookWaitForStamp(void *eventMachine, int ring, uint32_t stamp, uint32_t *out
 namespace GapuVcn3 {
 
 bool init() {
-    gVcnLock = IOLockAlloc();
-    gVcnBoost = false;
-    return gVcnLock != nullptr;
+    gVcnLock        = IOLockAlloc();
+    gVcnDecayTimer  = thread_call_allocate(vcnIdleDecayCallback, nullptr);
+    gVcnBoostMode   = 1;
+    gVcnBoostActive = false;
+    gVcnUngated     = false;
+    return gVcnLock != nullptr && gVcnDecayTimer != nullptr;
 }
 
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
@@ -154,24 +201,32 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
     return GapuResolver::applyHooks(patcher, x6000Index, specs, arrsize(specs), &summary);
 }
 
-bool setVcnBoost(bool enable) {
+bool setVcnBoostMode(int mode) {
     if (!gVcnLock) {
         return false;
     }
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+
     IOLockLock(gVcnLock);
-    gVcnBoost = enable;
+    gVcnBoostMode = mode;
+    if (gVcnDecayTimer) {
+        (void)thread_call_cancel(gVcnDecayTimer);
+    }
     GapuDeviceRecord *rec = GapuPciOwner::getPrimaryDevice();
     bool ok = true;
     if (rec && rec->vcnHealthy) {
-        rec->vcnBoost = enable;
-        ok = GapuSmu13::setVcnMinClockMHz(*rec, enable ? kVcnBoostMinMHz : kVcnDefaultMinMHz);
+        const bool wantBoost = (mode == 2) || (mode == 1 && gVcnUngated);
+        rec->vcnBoost = wantBoost;
+        ok = GapuSmu13::setVcnMinClockMHz(*rec, wantBoost ? kVcnBoostMinMHz : kVcnDefaultMinMHz);
+        gVcnBoostActive = wantBoost && ok;
     }
     IOLockUnlock(gVcnLock);
     return ok;
 }
 
-bool getVcnBoost() {
-    return gVcnBoost;
+int getVcnBoostMode() {
+    return gVcnBoostMode;
 }
 
 } // namespace GapuVcn3
