@@ -3,6 +3,7 @@
 #include "display/fb_latebind.hpp"
 
 #include "gapu_contract.h"
+#include "gapu_mem_policy.h"
 #include "mode_policy.hpp"
 
 #include <Headers/kern_util.hpp>
@@ -150,14 +151,17 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
         vramTotalMB_ = 512u;
     }
 
-    uint64_t fbOffset = GAPU_FB_OFFSET_ALIGN_BYTES;
-    uint32_t fbSize   = 32u * 1024u * 1024u;
+    gapu_mem_plan_t memPlan {};
+    gapu_plan_shared_ram(bar0Len, 0u, true, &memPlan);
+    uint64_t fbOffset = memPlan.fb_offset_bytes ? memPlan.fb_offset_bytes : GAPU_FB_OFFSET_ALIGN_BYTES;
+    uint32_t fbSize   = memPlan.fb_size_bytes ? memPlan.fb_size_bytes : (4u * 1024u * 1024u);
     if (bar0Len <= fbOffset + fbSize) {
         if (bar0Len > fbOffset) {
             uint64_t avail = (bar0Len - fbOffset) & ~(uint64_t)(GAPU_FB_OFFSET_ALIGN_BYTES - 1u);
             fbSize = avail > 0 ? static_cast<uint32_t>(avail) : (4u * 1024u * 1024u);
         } else {
-            fbSize = 4u * 1024u * 1024u;
+            fbOffset = 0u;
+            fbSize = static_cast<uint32_t>(bar0Len < (4u * 1024u * 1024u) ? bar0Len : (4u * 1024u * 1024u));
         }
     }
 

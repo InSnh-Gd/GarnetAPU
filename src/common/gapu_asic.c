@@ -87,7 +87,9 @@ bool gapu_is_garnet_rdna4_pci(uint16_t vendor_id, uint16_t device_id) {
     if (vendor_id != GAPU_PCI_VENDOR_AMD) {
         return false;
     }
-    return device_id == 0x7550u || device_id == 0x7551u || device_id == 0x7590u;
+    /* Cover Navi 48 (0x7550..0x755F) and Navi 44 (0x7590..0x759F) RDNA 4 SKUs. */
+    return (device_id >= 0x7550u && device_id <= 0x755Fu) ||
+           (device_id >= 0x7590u && device_id <= 0x759Fu);
 }
 
 bool gapu_is_nullmoth_nvidia_pci(uint16_t vendor_id, uint32_t class_code) {
@@ -99,20 +101,6 @@ bool gapu_is_apple_navi2x_dgpu_pci(uint16_t vendor_id, uint16_t device_id) {
     if (vendor_id != GAPU_PCI_VENDOR_AMD) {
         return false;
     }
-    switch (device_id) {
-    case 0x73A2u:
-    case 0x73A3u:
-    case 0x73A5u:
-    case 0x73ABu:
-    case 0x73AFu:
-    case 0x73BFu:
-    case 0x73DFu:
-    case 0x73E0u:
-    case 0x73E3u:
-    case 0x73EFu:
-    case 0x73FFu:
-        return true;
-    default:
-        return false;
-    }
+    /* Cover all discrete Navi 10/12/14/21/22/23/24 GPUs driven by Apple AMDRadeonX6000*. */
+    return device_id >= 0x7310u && device_id <= 0x73FFu;
 }

@@ -2,7 +2,9 @@
 #include "psp13.hpp"
 
 #include "fw_store.hpp"
+#include "gapu_abi_probe.h"
 #include "ip_discovery.hpp"
+#include "pci_owner.hpp"
 #include "resolver.hpp"
 
 #include <Headers/kern_util.hpp>
@@ -31,15 +33,18 @@ mach_vm_address_t gOrgTtlGetFirmware       = 0;
 mach_vm_address_t gOrgGcAutoloadDone       = 0;
 mach_vm_address_t gOrgSdma521AutoloadDone  = 0;
 mach_vm_address_t gOrgSdma52AutoloadDone   = 0;
+uint32_t          gPspAsicTypeOffset       = 0;
 
 uint32_t hookPspAsicTypeInit(void *pspCtx, const void *asicInfo) {
     auto orig = reinterpret_cast<PspAsicTypeInitFn>(gOrgPspAsicTypeInit);
     uint32_t rc = orig(pspCtx, asicInfo);
-    if (rc != 0u && GapuIpDiscovery::currentOwnedDevice() != nullptr && pspCtx != nullptr) {
-        // Verified Tahoe 25G332 _psp_asic_type_init writes enum at pspCtx + 0x7d94.
+    if (rc != 0u && GapuIpDiscovery::currentOwnedDevice() != nullptr &&
+        pspCtx != nullptr && gPspAsicTypeOffset != 0u) {
+        // Dynamically probed from _psp_asic_type_init (0x7d94 on Tahoe 25G332).
         // Force Navi 23 PSP ASIC enum (0x10) when APU IP version wasn't in Apple's table.
         auto *bytes = static_cast<uint8_t *>(pspCtx);
-        *reinterpret_cast<uint32_t *>(bytes + 0x7d94) = 0x10u;
+        *reinterpret_cast<uint32_t *>(bytes + gPspAsicTypeOffset) = 0x10u;
+        IOLog("GarnetAPU: psp13 mapped ASIC enum at +0x%x -> 0x10\n", gPspAsicTypeOffset);
         SYSLOG("gapu", "[psp13] mapped APU PSP ASIC type to Navi 23 compatibility flow");
         return 0u;
     }
@@ -101,7 +106,10 @@ uint32_t hookSdma52AutoloadDone(void *sdmaCtx) {
 
 bool hookTtlGetFirmware(void *ttlServices, const char *fwName, GapuTtlFwInfo *outInfo) {
     auto orig = reinterpret_cast<TtlGetFirmwareFn>(gOrgTtlGetFirmware);
-    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
+    GapuDeviceRecord *rec = GapuPciOwner::findByTtlServices(ttlServices);
+    if (!rec) {
+        rec = GapuIpDiscovery::currentOwnedDevice();
+    }
     if (rec && rec->profile && fwName && outInfo && GapuFwStore::isEmbeddedBuild()) {
         GapuFwStore::BlobView sub {};
         if (GapuFwStore::findByTtlName(rec->profile->fw_profile, fwName, &sub)) {
@@ -130,6 +138,17 @@ bool hookTtlGetFirmware(void *ttlServices, const char *fwName, GapuTtlFwInfo *ou
 namespace GapuPsp13 {
 
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
+    // Probe pspCtx::asicType store offset from pristine _psp_asic_type_init before routing.
+    mach_vm_address_t pspInitAddr = patcher.solveSymbol(hwLibsIndex, "_psp_asic_type_init");
+    patcher.clearError();
+    if (!pspInitAddr ||
+        !gapu_probe_psp_asic_offset(reinterpret_cast<const uint8_t *>(pspInitAddr), 256u,
+                                    &gPspAsicTypeOffset)) {
+        IOLog("GarnetAPU: [psp13] failed to probe _psp_asic_type_init offset — fail-closed\n");
+        return false;
+    }
+    SYSLOG("gapu", "[psp13] probed ABI: pspAsicType=+0x%x", gPspAsicTypeOffset);
+
     const GapuHookSpec specs[] = {
         {
             "_psp_asic_type_init",

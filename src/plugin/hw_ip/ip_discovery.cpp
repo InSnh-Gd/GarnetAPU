@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "ip_discovery.hpp"
 
+#include "gapu_abi_probe.h"
 #include "gapu_contract.h"
 #include "gapu_ip_norm.h"
 #include "gapu_ipdisc.h"
@@ -55,6 +56,8 @@ struct GapuTtlIcmCallbacks {
 
 uint32_t gTtlIcmDummyToken = 0x47415055u;
 uint32_t gTtlIcmLogCount   = 0u;
+uint32_t gTtlIcmOffset     = 0u;
+gapu_ipconfig_layout_t gIpCfgLayout {};
 
 IOReturn ttlIcmRegisterInterrupt(void * /*ctx*/, const void *in, void **out) {
     if (gTtlIcmLogCount < 8u) {
@@ -128,26 +131,32 @@ uint32_t hookCreateDiscoveryTbl(void *ipConfig) {
         return rc;
     }
 
-    // Verified Tahoe 25G332 _create_discovery_tbl / _ipconfig_get_ip_discovery_info layout:
-    // +0x1c: uint32_t numSlots (19 for v2/v3), +0x20 + s*0x260: { hwBlockType, numInstances, inst[10] },
-    // each inst is 0x3c bytes with uint32_t major (+0x00), minor (+0x04), revision (+0x08).
+    // Layout dynamically extracted from _ipconfig_get_ip_discovery_info at HWLibs load time
+    // (on Tahoe 25G332: +0x1c numSlots, +0x20 + s*0x260, inst stride 0x3c).
+    if (gIpCfgLayout.slot_stride == 0u) {
+        return rc;
+    }
     auto *base = static_cast<uint8_t *>(ipConfig);
-    uint32_t numSlots = *reinterpret_cast<const uint32_t *>(base + 0x1c);
+    uint32_t numSlots = *reinterpret_cast<const uint32_t *>(base + gIpCfgLayout.num_slots_off);
     if (numSlots > 24u) {
         numSlots = 24u;
     }
 
     uint32_t rewritten = 0u;
     for (uint32_t s = 0u; s < numSlots; ++s) {
-        uint8_t *slot = base + 0x20 + static_cast<size_t>(s) * 0x260u;
+        uint8_t *slot = base + gIpCfgLayout.array_start_off +
+                        static_cast<size_t>(s) * gIpCfgLayout.slot_stride;
         uint32_t appleBlock = *reinterpret_cast<const uint32_t *>(slot + 0x00);
         uint16_t amdHwid = gapu_apple_hwblock_to_hwid(appleBlock);
         if (amdHwid == 0u) {
             continue;
         }
         uint32_t numInst = *reinterpret_cast<const uint32_t *>(slot + 0x04);
-        if (numInst > 10u) {
-            numInst = 10u;
+        const uint32_t maxInst = (gIpCfgLayout.slot_stride > 0x08u)
+                                     ? static_cast<uint32_t>((gIpCfgLayout.slot_stride - 0x08u) / 0x3cu)
+                                     : 0u;
+        if (numInst > maxInst) {
+            numInst = maxInst;
         }
         for (uint32_t i = 0u; i < numInst; ++i) {
             auto *ver = reinterpret_cast<uint32_t *>(slot + 0x08 + static_cast<size_t>(i) * 0x3cu);
@@ -171,16 +180,18 @@ uint32_t hookCreateDiscoveryTbl(void *ipConfig) {
 
 IOReturn hookTtlInitialize(void *ttlServices, void *input) {
     auto orig = reinterpret_cast<TtlInitializeFn>(gOrgTtlInitialize);
-    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
+    GapuDeviceRecord *rec = GapuPciOwner::findByTtlServices(ttlServices);
+    if (!rec) {
+        rec = GapuIpDiscovery::currentOwnedDevice();
+    }
     if (!rec) {
         return orig(ttlServices, input);
     }
 
-    if (ttlServices != nullptr && input != nullptr) {
-        // Verified Tahoe 25G332 AmdTtlServices::initialize(Input*):
-        // input+0x10 is icmCallbacks (NULL from Accel); ttlServices+0x578 (1400) must be non-NULL.
+    if (ttlServices != nullptr && input != nullptr && gTtlIcmOffset != 0u) {
+        // input+0x10 is icmCallbacks (NULL from Accel); ttlServices+gTtlIcmOffset must be non-NULL.
         auto *inIcm = *reinterpret_cast<void *const *>(static_cast<const uint8_t *>(input) + 0x10);
-        auto **svcIcm = reinterpret_cast<void **>(static_cast<uint8_t *>(ttlServices) + 0x578);
+        auto **svcIcm = reinterpret_cast<void **>(static_cast<uint8_t *>(ttlServices) + gTtlIcmOffset);
         if (inIcm == nullptr && *svcIcm == nullptr) {
             *svcIcm = &gTtlIcmCallbacks;
         }
@@ -206,6 +217,9 @@ void *hookCreateTtlInterface(void *self, IOPCIDevice *pci) {
     GapuIpDiscovery::enterOwnedScope(rec);
     void *res = orig(self, pci);
     GapuIpDiscovery::leaveOwnedScope();
+    if (res != nullptr) {
+        GapuPciOwner::bindTtlServices(rec, res);
+    }
     return res;
 }
 
@@ -320,6 +334,32 @@ GapuDeviceRecord *currentOwnedDevice() {
 }
 
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
+    // Dynamically probe struct offsets from live HWLibs instructions before routing any hook.
+    mach_vm_address_t icmRegAddr = patcher.solveSymbol(
+        hwLibsIndex,
+        "__ZN14AmdTtlServices20icmRegisterInterruptEPvP29_TtlIcmRegisterInterruptInputP30_TtlIcmRegisterInterruptOutput");
+    mach_vm_address_t icmUnregAddr = patcher.solveSymbol(
+        hwLibsIndex,
+        "__ZN14AmdTtlServices22icmUnregisterInterruptEPvP31_TtlIcmUnregisterInterruptInput");
+    mach_vm_address_t ipInfoAddr = patcher.solveSymbol(hwLibsIndex, "_ipconfig_get_ip_discovery_info");
+    patcher.clearError();
+
+    if (!icmRegAddr || !icmUnregAddr ||
+        !gapu_probe_ttl_icm_offset(reinterpret_cast<const uint8_t *>(icmRegAddr), 96u,
+                                   reinterpret_cast<const uint8_t *>(icmUnregAddr), 64u,
+                                   &gTtlIcmOffset)) {
+        IOLog("GarnetAPU: [ipdisc] failed to probe AmdTtlServices icmCallbacks offset — fail-closed\n");
+        return false;
+    }
+    if (!ipInfoAddr ||
+        !gapu_probe_ipconfig_layout(reinterpret_cast<const uint8_t *>(ipInfoAddr), 48u, &gIpCfgLayout)) {
+        IOLog("GarnetAPU: [ipdisc] failed to probe ipConfig layout — fail-closed\n");
+        return false;
+    }
+    SYSLOG("gapu", "[ipdisc] probed ABI: ttlIcm=+0x%x ipCfg=(+0x%x,+0x%x,stride=0x%x)",
+           gTtlIcmOffset, gIpCfgLayout.num_slots_off, gIpCfgLayout.array_start_off,
+           gIpCfgLayout.slot_stride);
+
     const GapuHookSpec specs[] = {
         {
             "_gc_get_hw_version",

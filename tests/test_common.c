@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "gapu_abi_probe.h"
 #include "gapu_asic.h"
 #include "gapu_atom.h"
 #include "gapu_contract.h"
@@ -61,12 +62,19 @@ static void test_asic_and_multigpu_isolation(void) {
     assert(gapu_match_pci_device(0x1002u, 0x164Eu, 0x040300u) == NULL); /* HDA audio func */
 
     assert(gapu_is_garnet_rdna4_pci(0x1002u, 0x7590u));
+    assert(gapu_is_garnet_rdna4_pci(0x1002u, 0x7591u));
+    assert(gapu_is_garnet_rdna4_pci(0x1002u, 0x7552u));
     assert(!gapu_is_garnet_rdna4_pci(0x1002u, 0x164Eu));
     assert(gapu_is_nullmoth_nvidia_pci(0x10DEu, vga));
     assert(!gapu_is_nullmoth_nvidia_pci(0x10DEu, 0x040300u));
-    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x73BFu));
-    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x73FFu));
+    /* All Apple AMDRadeonX6000 discrete Navi 10/12/14/21/22/23/24 GPUs must be recognized. */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x731Fu)); /* Navi 10 RX 5700 XT */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x7340u)); /* Navi 14 RX 5500 XT */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x7360u)); /* Navi 12 Pro 5600M */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x73BFu)); /* Navi 21 RX 6800/6900 */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x73FFu)); /* Navi 23 RX 6600 */
     assert(!gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x164Eu));
+    assert(!gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x7590u));
 }
 
 static void test_mode_and_gva_arbitration(void) {
@@ -246,6 +254,31 @@ static void test_vfct_parser(void) {
 
     /* Truncated buffer rejected. */
     assert(gapu_vfct_extract_vbios(buf, 40u, 0x1002u, 0x164Eu, &img) == GAPU_VFCT_ERR_TRUNCATED);
+
+    /* OEM BIOS fallback: single valid AMD ATOM ROM with header device=0x0000 or 0xFFFF. */
+    wr16(e0 + 12u, 0x1002u);
+    wr16(e0 + 14u, 0x7590u);
+    wr16(e1 + 12u, 0x1002u);
+    wr16(e1 + 14u, 0x0000u);
+    wr32(e1 + 24u, (uint32_t)rom2_len);
+    fix_acpi_checksum(buf, total_len);
+    assert(gapu_vfct_extract_vbios(buf, total_len, 0x1002u, 0x164Eu, &img) == GAPU_VFCT_OK);
+    assert(img.rom_offset == (size_t)(rom2 - buf));
+
+    wr16(e1 + 14u, 0xFFFFu);
+    fix_acpi_checksum(buf, total_len);
+    assert(gapu_vfct_extract_vbios(buf, total_len, 0x1002u, 0x13C0u, &img) == GAPU_VFCT_OK);
+    assert(img.rom_offset == (size_t)(rom2 - buf));
+
+    /* Ambiguous multi-wildcard OEM VFCT (2 valid wildcard ROMs) must fail closed. */
+    uint8_t *rom1 = e0 + hdr_size;
+    rom1[0] = 0x55u;
+    rom1[1] = 0xAAu;
+    wr16(rom1 + 0x48u, 0x0100u);
+    memcpy(rom1 + 0x0100u + 4u, "ATOM", 4u);
+    wr16(e0 + 14u, 0x0000u);
+    fix_acpi_checksum(buf, total_len);
+    assert(gapu_vfct_extract_vbios(buf, total_len, 0x1002u, 0x164Eu, &img) == GAPU_VFCT_ERR_NO_MATCH);
 }
 
 static void test_fw_slicer_synthetic_and_bounds(void) {
@@ -726,6 +759,195 @@ static void test_vfb_edid_and_modes(void) {
     assert(!gapu_edid_validate(edid, sizeof(edid)));
 }
 
+static void test_abi_probes(void) {
+    /* 1. AmdTtlServices icmCallbacks offset cross-validation (icmRegister + icmUnregister). */
+    const uint8_t icm_reg_25g[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x85, 0xff, 0x74, 0x10,
+        0x4d, 0x8b, 0xbf, 0x78, 0x05, 0x00, 0x00, /* mov r15, [r15+0x578] */
+        0x4d, 0x85, 0xff, 0x5d, 0xc3
+    };
+    const uint8_t icm_unreg_25g[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x85, 0xff, 0x74, 0x10,
+        0x4d, 0x8b, 0xb6, 0x78, 0x05, 0x00, 0x00, /* mov r14, [r14+0x578] */
+        0x4d, 0x85, 0xf6, 0x5d, 0xc3
+    };
+    const uint8_t icm_unreg_mismatch[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x85, 0xff, 0x74, 0x10,
+        0x4d, 0x8b, 0xb6, 0x80, 0x05, 0x00, 0x00, /* mov r14, [r14+0x580] */
+        0x4d, 0x85, 0xf6, 0x5d, 0xc3
+    };
+    uint32_t off = 0u;
+    assert(gapu_probe_ttl_icm_offset(icm_reg_25g, sizeof(icm_reg_25g),
+                                     icm_unreg_25g, sizeof(icm_unreg_25g), &off));
+    assert(off == 0x578u);
+    assert(!gapu_probe_ttl_icm_offset(icm_reg_25g, sizeof(icm_reg_25g),
+                                      icm_unreg_mismatch, sizeof(icm_unreg_mismatch), &off));
+    assert(!gapu_probe_ttl_icm_offset(icm_reg_25g, 8u, icm_unreg_25g, sizeof(icm_unreg_25g), &off));
+
+    /* Shifted future-macOS icmCallbacks offset (0x620). */
+    const uint8_t icm_reg_future[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8b, 0x87, 0x20, 0x06, 0x00, 0x00, 0x5d, 0xc3
+    };
+    const uint8_t icm_unreg_future[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0x8b, 0x9f, 0x20, 0x06, 0x00, 0x00, 0x5d, 0xc3
+    };
+    assert(gapu_probe_ttl_icm_offset(icm_reg_future, sizeof(icm_reg_future),
+                                     icm_unreg_future, sizeof(icm_unreg_future), &off));
+    assert(off == 0x620u);
+
+    /* 2. _psp_asic_type_init enum store offset (including REX.B single-store non-double-count). */
+    const uint8_t psp_25g[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0xc7, 0x83, 0x94, 0x7d, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0xeb, 0x0a,
+        0xc7, 0x83, 0x94, 0x7d, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_psp_asic_offset(psp_25g, sizeof(psp_25g), &off) && off == 0x7d94u);
+
+    const uint8_t psp_single_rex[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x41, 0xc7, 0x83, 0x00, 0x81, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x5d, 0xc3
+    };
+    assert(!gapu_probe_psp_asic_offset(psp_single_rex, sizeof(psp_single_rex), &off));
+
+    const uint8_t psp_double_rex[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x41, 0xc7, 0x83, 0x00, 0x81, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x41, 0xc7, 0x83, 0x00, 0x81, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_psp_asic_offset(psp_double_rex, sizeof(psp_double_rex), &off) && off == 0x8100u);
+
+    /* 3. _smu_sw_init layout (25G332 imm8 out_size AND future imm32 out_size >= 0x80). */
+    const uint8_t smu_sw_25g[80] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0xbe, 0xb0, 0x07, 0x00, 0x00,             /* mov esi, 0x7b0 */
+        0x41, 0x81, 0x3e, 0xc0, 0x02, 0x00, 0x00, /* cmp dword [r14], 0x2c0 */
+        0x75, 0x20,
+        0x83, 0x3b, 0x50,                         /* cmp dword [rbx], 0x50 */
+        0x75, 0x1b,
+        0xba, 0xb0, 0x07, 0x00, 0x00,             /* mov edx, 0x7b0 */
+        0x5d, 0xc3
+    };
+    gapu_smu_sw_layout_t smu_sw;
+    assert(gapu_probe_smu_sw_layout(smu_sw_25g, sizeof(smu_sw_25g), &smu_sw));
+    assert(smu_sw.ctx_size == 0x7b0u && smu_sw.init_in_size == 0x2c0u && smu_sw.init_out_size == 0x50u);
+
+    const uint8_t smu_sw_future[80] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0xbe, 0x40, 0x08, 0x00, 0x00,             /* mov esi, 0x840 */
+        0x41, 0x81, 0x3e, 0x10, 0x03, 0x00, 0x00, /* cmp dword [r14], 0x310 */
+        0x75, 0x20,
+        0x81, 0x3b, 0x90, 0x00, 0x00, 0x00,       /* cmp dword [rbx], 0x90 */
+        0x75, 0x18,
+        0xbe, 0x40, 0x08, 0x00, 0x00,             /* mov esi, 0x840 */
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_smu_sw_layout(smu_sw_future, sizeof(smu_sw_future), &smu_sw));
+    assert(smu_sw.ctx_size == 0x840u && smu_sw.init_in_size == 0x310u && smu_sw.init_out_size == 0x90u);
+    assert(!gapu_probe_smu_sw_layout(smu_sw_25g, 16u, &smu_sw));
+
+    /* 4. _smu_hw_init callback table range + stop before next function prologue. */
+    uint8_t smu_hw[256];
+    memset(smu_hw, 0x90, sizeof(smu_hw));
+    size_t pos = 0u;
+    smu_hw[pos++] = 0x55; smu_hw[pos++] = 0x48; smu_hw[pos++] = 0x89; smu_hw[pos++] = 0xe5;
+    for (uint32_t k = 0u; k < 10u; ++k) {
+        uint32_t slot = 0x10u + k * 8u;
+        smu_hw[pos++] = 0x48; smu_hw[pos++] = 0x8d; smu_hw[pos++] = 0x05;
+        wr32(smu_hw + pos, 0x100u + k * 4u); pos += 4u;
+        smu_hw[pos++] = 0x48; smu_hw[pos++] = 0x89; smu_hw[pos++] = 0x43;
+        smu_hw[pos++] = (uint8_t)slot;
+    }
+    smu_hw[pos++] = 0x5d; smu_hw[pos++] = 0xc3;
+    /* Next function with bogus +0x180 store must NOT bleed into count/max_off. */
+    smu_hw[pos++] = 0x55; smu_hw[pos++] = 0x48; smu_hw[pos++] = 0x89; smu_hw[pos++] = 0xe5;
+    smu_hw[pos++] = 0x48; smu_hw[pos++] = 0x8d; smu_hw[pos++] = 0x05; wr32(smu_hw + pos, 0x200u); pos += 4u;
+    smu_hw[pos++] = 0x48; smu_hw[pos++] = 0x89; smu_hw[pos++] = 0x83; wr32(smu_hw + pos, 0x180u); pos += 4u;
+    uint32_t hw_min = 0u, hw_max = 0u, hw_cnt = 0u;
+    assert(gapu_probe_smu_hw_table(smu_hw, pos, &hw_min, &hw_max, &hw_cnt));
+    assert(hw_min == 0x10u && hw_max == 0x58u && hw_cnt == 10u);
+    assert(!gapu_probe_smu_hw_table(smu_hw, 32u, &hw_min, &hw_max, &hw_cnt));
+
+    /* 5. _ipconfig_get_ip_discovery_info layout (25G332 + shifted lea/add r64). */
+    const uint8_t ipcfg_25g[] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0x8b, 0x4f, 0x1c,                         /* mov ecx, [rdi+0x1c] */
+        0x48, 0x89, 0xf8,
+        0x48, 0x83, 0xc0, 0x20,                   /* add rax, 0x20 */
+        0x48, 0x05, 0x60, 0x02, 0x00, 0x00,       /* add rax, 0x260 */
+        0x5d, 0xc3, 0x90, 0x90
+    };
+    gapu_ipconfig_layout_t ipcfg;
+    assert(gapu_probe_ipconfig_layout(ipcfg_25g, sizeof(ipcfg_25g), &ipcfg));
+    assert(ipcfg.num_slots_off == 0x1cu && ipcfg.array_start_off == 0x20u && ipcfg.slot_stride == 0x260u);
+
+    const uint8_t ipcfg_future[] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0x8b, 0x4f, 0x24,                         /* mov ecx, [rdi+0x24] */
+        0x48, 0x8d, 0x47, 0x28,                   /* lea rax, [rdi+0x28] */
+        0x48, 0x81, 0xc3, 0x80, 0x02, 0x00, 0x00, /* add rbx, 0x280 */
+        0x5d, 0xc3, 0x90, 0x90, 0x90, 0x90
+    };
+    assert(gapu_probe_ipconfig_layout(ipcfg_future, sizeof(ipcfg_future), &ipcfg));
+    assert(ipcfg.num_slots_off == 0x24u && ipcfg.array_start_off == 0x28u && ipcfg.slot_stride == 0x280u);
+    assert(!gapu_probe_ipconfig_layout(ipcfg_25g, 10u, &ipcfg));
+
+    /* 6. _vm_10_1_get_uma_physical_fb_offset store after shlq $24, %rax. */
+    const uint8_t vm_fb_25g[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x25, 0xff, 0xff, 0xff, 0x00,
+        0x48, 0xc1, 0xe0, 0x18,                   /* shl rax, 24 */
+        0x48, 0x89, 0x83, 0x10, 0x02, 0x00, 0x00, /* mov [rbx+0x210], rax */
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_vm_fb_offset(vm_fb_25g, sizeof(vm_fb_25g), &off) && off == 0x210u);
+    const uint8_t vm_fb_future[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x48, 0xc1, 0xe0, 0x18,
+        0x49, 0x89, 0x86, 0x48, 0x02, 0x00, 0x00, /* mov [r14+0x248], rax */
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_vm_fb_offset(vm_fb_future, sizeof(vm_fb_future), &off) && off == 0x248u);
+    assert(!gapu_probe_vm_fb_offset(ipcfg_25g, sizeof(ipcfg_25g), &off));
+
+    /* 7. AMDHWMemory::initVRAMInfo (including r8..r10 REX.R variant). */
+    const uint8_t hwmem_future[64] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0x48, 0x8b, 0x7f, 0x18,                   /* mov rdi, [rdi+0x18] (hw_iface) */
+        0x90, 0x90, 0x90, 0x90,
+        0x4c, 0x8b, 0x45, 0xa8,                   /* mov r8, [rbp-0x58] (S) */
+        0x4c, 0x89, 0x43, 0x60,                   /* mov [rbx+0x60], r8 (mc_base) */
+        0x4c, 0x8b, 0x4d, 0xb0,                   /* mov r9, [rbp-0x50] (S+8) */
+        0x4c, 0x89, 0x4b, 0x50,                   /* mov [rbx+0x50], r9 (total) */
+        0x4c, 0x8b, 0x55, 0xb8,                   /* mov r10, [rbp-0x48] (S+16) */
+        0x4c, 0x89, 0x53, 0x58,                   /* mov [rbx+0x58], r10 (visible) */
+        0x5d, 0xc3
+    };
+    gapu_hwmem_vram_layout_t hwmem;
+    assert(gapu_probe_hwmem_vram_layout(hwmem_future, sizeof(hwmem_future), &hwmem));
+    assert(hwmem.hw_iface_off == 0x18u && hwmem.mc_base_off == 0x60u &&
+           hwmem.total_off == 0x50u && hwmem.visible_off == 0x58u);
+    assert(!gapu_probe_hwmem_vram_layout(hwmem_future, 24u, &hwmem));
+
+    /* 8. AMDAccelVidMemory::getPhysicalSegment layout. */
+    const uint8_t vidmem_future[48] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x4c, 0x8b, 0x6f, 0x48,                   /* mov r13, [rdi+0x48] (size_off) */
+        0x90, 0x90, 0x90, 0x90,
+        0x49, 0x8b, 0xbf, 0x38, 0x01, 0x00, 0x00, /* mov rdi, [r15+0x138] (hw_mem_off) */
+        0x49, 0x8d, 0xb7, 0x40, 0x01, 0x00, 0x00, /* lea rsi, [r15+0x140] (+8) */
+        0x5d, 0xc3
+    };
+    gapu_vidmem_layout_t vidmem;
+    assert(gapu_probe_vidmem_layout(vidmem_future, sizeof(vidmem_future), &vidmem));
+    assert(vidmem.size_off == 0x48u && vidmem.hw_mem_off == 0x138u);
+    assert(!gapu_probe_vidmem_layout(vidmem_future, 16u, &vidmem));
+}
+
 int main(void) {
     test_asic_and_multigpu_isolation();
     test_mode_and_gva_arbitration();
@@ -738,6 +960,7 @@ int main(void) {
     test_ip_norm_and_mmhub23();
     test_mem_policy_and_pte_math();
     test_vfb_edid_and_modes();
+    test_abi_probes();
     printf("PASS: GarnetAPU Phase 0 + 1A host common tests\n");
     return 0;
 }

@@ -92,6 +92,9 @@ gapu_vfct_status_t gapu_vfct_extract_vbios(const uint8_t     *table,
 
     size_t cursor = (size_t)img_off;
     bool   matched_any = false;
+    size_t wildcard_hits = 0u;
+    gapu_vfct_image_t wildcard_img;
+    memset(&wildcard_img, 0, sizeof(wildcard_img));
 
     while (cursor < (size_t)acpi_len) {
         if ((size_t)acpi_len - cursor < VFCT_IMG_HDR_SIZE) {
@@ -136,7 +139,27 @@ gapu_vfct_status_t gapu_vfct_extract_vbios(const uint8_t     *table,
             return GAPU_VFCT_OK;
         }
 
+        /* OEM BIOS fallback candidate: valid AMD ATOM ROM whose VFCT header left device wildcarded. */
+        if (vendor == target_vendor && (device == 0u || device == 0xFFFFu) &&
+            valid_atom_rom(table + payload_off, (size_t)img_len)) {
+            wildcard_hits++;
+            if (wildcard_hits == 1u) {
+                wildcard_img.rom_offset = payload_off;
+                wildcard_img.rom_length = (size_t)img_len;
+                wildcard_img.vendor_id  = vendor;
+                wildcard_img.device_id  = device;
+                wildcard_img.pci_bus    = (uint16_t)pci_bus;
+                wildcard_img.pci_dev    = (uint8_t)pci_dev;
+                wildcard_img.pci_func   = (uint8_t)pci_func;
+            }
+        }
+
         cursor = payload_off + (size_t)img_len;
+    }
+
+    if (!matched_any && wildcard_hits == 1u) {
+        *out_image = wildcard_img;
+        return GAPU_VFCT_OK;
     }
 
     return matched_any ? GAPU_VFCT_ERR_BAD_ROM : GAPU_VFCT_ERR_NO_MATCH;

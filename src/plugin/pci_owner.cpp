@@ -634,6 +634,38 @@ GapuDeviceRecord *findByHwMem(void *hwMemObj) {
     return nullptr;
 }
 
+GapuDeviceRecord *findByTtlServices(void *ttlServicesObj) {
+    if (!ttlServicesObj || !gLock) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].ttlServicesObj == ttlServicesObj) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+    return nullptr;
+}
+
+GapuDeviceRecord *findBySmuCtx(void *smuCtx) {
+    if (!smuCtx || !gLock) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].smuCtx == smuCtx) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+    return nullptr;
+}
+
 GapuDeviceRecord *getPrimaryDevice() {
     if (!gLock) {
         return nullptr;
@@ -663,6 +695,12 @@ void bindHw(GapuDeviceRecord *rec, void *hwObj) {
 void bindHwMem(GapuDeviceRecord *rec, void *hwMemObj) {
     if (rec) {
         rec->hwMemObj = hwMemObj;
+    }
+}
+
+void bindTtlServices(GapuDeviceRecord *rec, void *ttlServicesObj) {
+    if (rec) {
+        rec->ttlServicesObj = ttlServicesObj;
     }
 }
 

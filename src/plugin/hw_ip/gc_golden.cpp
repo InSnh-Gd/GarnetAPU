@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "gc_golden.hpp"
 
+#include "gapu_abi_probe.h"
 #include "ip_discovery.hpp"
 #include "mode_policy.hpp"
 #include "resolver.hpp"
 
 #include <Headers/kern_util.hpp>
+#include <IOKit/IOLib.h>
 #include <stdint.h>
 
 namespace {
@@ -29,6 +31,7 @@ mach_vm_address_t gOrgUtcl2Bypass      = 0;
 mach_vm_address_t gOrgPcieIpSwInit     = 0;
 mach_vm_address_t gOrgCollectStb       = 0;
 mach_vm_address_t gOrgPrefSwizzle2     = 0;
+uint32_t          gVmFbOffset          = 0;
 
 uint32_t hookVm1033HwInit(void *vmCtx) {
     auto orig = reinterpret_cast<VmHwInitFn>(gOrgVm1033HwInit);
@@ -48,14 +51,14 @@ uint32_t hookVmGetUmaFbOffset(void *vmCtx) {
         return orig(vmCtx);
     }
 
-    // Verified Tahoe 25G332 _vm_10_1_get_uma_physical_fb_offset stores (fb_offset << 24) at vm+0x210.
+    // Dynamically probed from _vm_10_1_get_uma_physical_fb_offset (+0x210 on Tahoe 25G332).
     uint32_t rc = orig(vmCtx);
-    if (rec->ipDiscReady && rec->gcSeg0Base != 0) {
+    if (gVmFbOffset != 0u && rec->ipDiscReady && rec->gcSeg0Base != 0) {
         uint32_t fbOffReg = 0;
         const uint32_t byteOff = (rec->gcSeg0Base + kRegGcMcVmFbOffset) * 4u;
         if (GapuPciOwner::readMmio32(*rec, byteOff, &fbOffReg)) {
             auto *bytes = static_cast<uint8_t *>(vmCtx);
-            *reinterpret_cast<uint64_t *>(bytes + 0x210) = static_cast<uint64_t>(fbOffReg) << 24;
+            *reinterpret_cast<uint64_t *>(bytes + gVmFbOffset) = static_cast<uint64_t>(fbOffReg) << 24;
         }
     }
     return rc;
@@ -131,8 +134,13 @@ void applyGoldenRegisters(GapuDeviceRecord &rec) {
     if (rec.gcSeg0Base != 0) {
         const uint32_t gbOff   = (rec.gcSeg0Base + kRegGcGbAddrConfig) * 4u;
         const uint32_t gl2cOff = (rec.gcSeg0Base + kRegGcGl2cAddrMatchMask) * 4u;
+        uint32_t prevGb = 0, prevGl2c = 0;
+        (void)GapuPciOwner::readMmio32(rec, gbOff, &prevGb);
+        (void)GapuPciOwner::readMmio32(rec, gl2cOff, &prevGl2c);
         (void)GapuPciOwner::writeMmio32(rec, gbOff, rec.profile->gb_addr_config);
         (void)GapuPciOwner::writeMmio32(rec, gl2cOff, rec.profile->gl2c_addr_match_mask);
+        IOLog("GarnetAPU: gc golden GB 0x%x->0x%x GL2C 0x%x->0x%x\n",
+              prevGb, rec.profile->gb_addr_config, prevGl2c, rec.profile->gl2c_addr_match_mask);
     }
 
     if (rec.sdma0Seg0Base != 0) {
@@ -145,6 +153,17 @@ void applyGoldenRegisters(GapuDeviceRecord &rec) {
 }
 
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
+    // Probe vmCtx fb_offset store offset from pristine _vm_10_1_get_uma_physical_fb_offset.
+    mach_vm_address_t vmFbAddr = patcher.solveSymbol(hwLibsIndex, "_vm_10_1_get_uma_physical_fb_offset");
+    patcher.clearError();
+    if (!vmFbAddr ||
+        !gapu_probe_vm_fb_offset(reinterpret_cast<const uint8_t *>(vmFbAddr), 160u, &gVmFbOffset)) {
+        gVmFbOffset = 0u;
+        IOLog("GarnetAPU: [gc] WARN: failed to probe vm_fb_offset — skipping manual override\n");
+    } else {
+        SYSLOG("gapu", "[gc] probed ABI: vmFbOffset=+0x%x", gVmFbOffset);
+    }
+
     const GapuHookSpec specs[] = {
         {
             "_vm_10_3_3_hw_init",

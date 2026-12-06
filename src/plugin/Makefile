@@ -72,6 +72,7 @@ CXXFLAGS := -std=c++17 $(BASE_FLAGS) \
 	-fapple-kext -fno-exceptions -fno-rtti -fno-c++-static-destructors -fcheck-new
 
 COMMON_C_SRCS := \
+	$(COMMON_DIR)/gapu_abi_probe.c \
 	$(COMMON_DIR)/gapu_asic.c \
 	$(COMMON_DIR)/gapu_atom.c \
 	$(COMMON_DIR)/gapu_edid.c \

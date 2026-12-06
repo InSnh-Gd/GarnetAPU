@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "smu13.hpp"
 
+#include "gapu_abi_probe.h"
 #include "ip_discovery.hpp"
 #include "resolver.hpp"
 
@@ -64,6 +65,11 @@ mach_vm_address_t gOrgSmuHwInit = 0;
 mach_vm_address_t gOrgSmuHwExit = 0;
 mach_vm_address_t gOrgSmuSwExit = 0;
 
+gapu_smu_sw_layout_t gSmuSwLayout {};
+uint32_t             gSmuHwMinOff = 0;
+uint32_t             gSmuHwMaxOff = 0;
+uint32_t             gSmuHwCount  = 0;
+
 void selectMailboxRegs(const GapuDeviceRecord &rec,
                        uint32_t *msgReg,
                        uint32_t *respReg,
@@ -89,23 +95,30 @@ uint32_t hookSmuSwInit(const void *initIn, void *initOut) {
         return reinterpret_cast<SmuSwInitFn>(gOrgSmuSwInit)(initIn, initOut);
     }
 
-    if (!initOut) {
+    if (!initIn || !initOut || gSmuSwLayout.ctx_size == 0u ||
+        gSmuSwLayout.init_out_size < 0x10u) {
+        return 1;
+    }
+    const uint32_t inSz  = *reinterpret_cast<const uint32_t *>(initIn);
+    const uint32_t outSz = *reinterpret_cast<const uint32_t *>(initOut);
+    if (inSz != gSmuSwLayout.init_in_size || outSz != gSmuSwLayout.init_out_size) {
+        IOLog("GarnetAPU: smu13 sw_init ABI mismatch in=%u/%u out=%u/%u\n",
+              inSz, gSmuSwLayout.init_in_size, outSz, gSmuSwLayout.init_out_size);
         return 1;
     }
 
-    // Allocate a clean opaque SMU context matching Tahoe 25G332 0x7b0 size and bind it to rec.
+    // Allocate an opaque SMU context sized from live _smu_sw_init probe (0x7b0 on Tahoe 25G332).
     if (!rec->smuCtx) {
-        rec->smuCtx = IOMalloc(0x7b0);
+        rec->smuCtx = IOMalloc(gSmuSwLayout.ctx_size);
         if (!rec->smuCtx) {
             return 2;
         }
-        memset(rec->smuCtx, 0, 0x7b0);
+        memset(rec->smuCtx, 0, gSmuSwLayout.ctx_size);
     }
 
-    // Verified Tahoe 25G332 _smu_sw_init expects 0x50-byte initOut (size at +0x00, ctx at +0x08).
     auto *outBytes = static_cast<uint8_t *>(initOut);
     *reinterpret_cast<void **>(outBytes + 0x08) = rec->smuCtx;
-    memset(outBytes + 0x10, 0, 0x40);
+    memset(outBytes + 0x10, 0, gSmuSwLayout.init_out_size - 0x10u);
 
     uint32_t smuVer = 0;
     if (GapuSmu13::getSmuVersion(*rec, &smuVer)) {
@@ -120,37 +133,39 @@ uint32_t hookSmuSwInit(const void *initIn, void *initOut) {
 }
 
 uint32_t hookSmuHwInit(void *smuCtx, void *hwIn, void *fnTableOut) {
-    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
-    if (!rec || smuCtx != rec->smuCtx) {
+    GapuDeviceRecord *rec = GapuPciOwner::findBySmuCtx(smuCtx);
+    if (!rec) {
         return reinterpret_cast<SmuHwInitFn>(gOrgSmuHwInit)(smuCtx, hwIn, fnTableOut);
     }
-    if (!fnTableOut) {
+    if (!fnTableOut || gSmuHwCount == 0u || gSmuHwMaxOff < gSmuHwMinOff) {
         return 1;
     }
 
-    // Verified Tahoe 25G332 _smu_hw_init populates 21 function pointers at +0x08..+0xa8.
+    // Populate callback table range dynamically probed from _smu_hw_init (+0x08..+0xa8 on 25G332).
     auto *tbl = static_cast<uint8_t *>(fnTableOut);
-    for (size_t off = 0x08; off <= 0xa8; off += sizeof(void *)) {
+    for (size_t off = gSmuHwMinOff; off <= gSmuHwMaxOff; off += sizeof(void *)) {
         *reinterpret_cast<void **>(tbl + off) = reinterpret_cast<void *>(stubSmuCallbackOk);
     }
-    IOLog("GarnetAPU: smu13 hw_init bypassed\n");
-    SYSLOG("gapu", "[smu13] bypassed discrete SMU 11.0.12 hw_init for APU");
+    IOLog("GarnetAPU: smu13 hw_init bypassed (%u stubs)\n", gSmuHwCount);
+    SYSLOG("gapu", "[smu13] bypassed discrete SMU 11.0.12 hw_init for APU (%u stubs)", gSmuHwCount);
     return 0;
 }
 
 uint32_t hookSmuHwExit(void *smuCtx) {
-    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
-    if (rec && smuCtx == rec->smuCtx) {
+    if (GapuPciOwner::findBySmuCtx(smuCtx) != nullptr) {
         return 0;
     }
     return reinterpret_cast<SmuExitFn>(gOrgSmuHwExit)(smuCtx);
 }
 
 uint32_t hookSmuSwExit(void *smuCtx) {
-    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
-    if (rec && smuCtx == rec->smuCtx) {
-        IOFree(rec->smuCtx, 0x7b0);
+    GapuDeviceRecord *rec = GapuPciOwner::findBySmuCtx(smuCtx);
+    if (rec) {
+        void *ctx = rec->smuCtx;
         rec->smuCtx = nullptr;
+        if (ctx && gSmuSwLayout.ctx_size != 0u) {
+            IOFree(ctx, gSmuSwLayout.ctx_size);
+        }
         return 0;
     }
     return reinterpret_cast<SmuExitFn>(gOrgSmuSwExit)(smuCtx);
@@ -166,6 +181,27 @@ bool init() {
 }
 
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
+    // Dynamically probe SMU context/table layout from pristine functions before routing.
+    mach_vm_address_t swInitAddr = patcher.solveSymbol(hwLibsIndex, "_smu_sw_init");
+    mach_vm_address_t hwInitAddr = patcher.solveSymbol(hwLibsIndex, "_smu_hw_init");
+    patcher.clearError();
+
+    if (!swInitAddr ||
+        !gapu_probe_smu_sw_layout(reinterpret_cast<const uint8_t *>(swInitAddr), 320u,
+                                  &gSmuSwLayout)) {
+        IOLog("GarnetAPU: [smu13] failed to probe _smu_sw_init layout — fail-closed\n");
+        return false;
+    }
+    if (!hwInitAddr ||
+        !gapu_probe_smu_hw_table(reinterpret_cast<const uint8_t *>(hwInitAddr), 512u,
+                                 &gSmuHwMinOff, &gSmuHwMaxOff, &gSmuHwCount)) {
+        IOLog("GarnetAPU: [smu13] failed to probe _smu_hw_init table — fail-closed\n");
+        return false;
+    }
+    SYSLOG("gapu", "[smu13] probed ABI: ctx=0x%x in=%u out=%u tbl=+0x%x..+0x%x (%u)",
+           gSmuSwLayout.ctx_size, gSmuSwLayout.init_in_size, gSmuSwLayout.init_out_size,
+           gSmuHwMinOff, gSmuHwMaxOff, gSmuHwCount);
+
     const GapuHookSpec specs[] = {
         {
             "_smu_sw_init",

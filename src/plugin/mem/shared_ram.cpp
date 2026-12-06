@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "shared_ram.hpp"
 
+#include "gapu_abi_probe.h"
 #include "gapu_mem_policy.h"
 #include "hw_ip/ip_discovery.hpp"
 #include "mode_policy.hpp"
@@ -55,6 +56,9 @@ mach_vm_address_t gOrgGetPhysSeg     = 0;
 mach_vm_address_t gOrgAdjustVramAddr = 0;
 mach_vm_address_t gOrgGetPteValue    = 0;
 mach_vm_address_t gOrgShouldAllocDcc = 0;
+
+gapu_hwmem_vram_layout_t gHwMemLayout  {};
+gapu_vidmem_layout_t     gVidMemLayout {};
 
 size_t hashPtr(void *p) {
     uintptr_t v = reinterpret_cast<uintptr_t>(p);
@@ -145,35 +149,42 @@ void releaseBackingNode(SysmemBackingNode *node) {
 bool hookInitVramInfo(void *hwMem) {
     auto orig = reinterpret_cast<InitVramInfoFn>(gOrgInitVramInfo);
     const bool ok = orig(hwMem);
-    if (!ok) {
-        return false;
+    if (!ok || !hwMem || !gMemLock || gHwMemLayout.total_off == 0u) {
+        return ok;
     }
 
+    auto *bytes = static_cast<uint8_t *>(hwMem);
     GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
-    if (!rec || !hwMem || !gMemLock) {
+    if (!rec && gHwMemLayout.hw_iface_off != 0u) {
+        void *hwIface = *reinterpret_cast<void **>(bytes + gHwMemLayout.hw_iface_off);
+        rec = GapuPciOwner::findByHw(hwIface);
+    }
+    if (!rec) {
         return ok;
     }
     GapuPciOwner::bindHwMem(rec, hwMem);
 
-    // Verified Tahoe 25G332 AMDRadeonX6000_AMDHWMemory offsets:
-    // +0x40 total_size, +0x48 cpu_visible_size, +0x50 mc_base.
-    auto *bytes = static_cast<uint8_t *>(hwMem);
-    uint64_t *totalPtr   = reinterpret_cast<uint64_t *>(bytes + 0x40);
-    uint64_t *visiblePtr = reinterpret_cast<uint64_t *>(bytes + 0x48);
-    uint64_t  mcBase     = *reinterpret_cast<uint64_t *>(bytes + 0x50);
+    // Dynamically probed AMDRadeonX6000_AMDHWMemory offsets (+0x40/+0x48/+0x50 on Tahoe 25G332).
+    uint64_t *totalPtr   = reinterpret_cast<uint64_t *>(bytes + gHwMemLayout.total_off);
+    uint64_t *visiblePtr = reinterpret_cast<uint64_t *>(bytes + gHwMemLayout.visible_off);
+    uint64_t  mcBase     = *reinterpret_cast<uint64_t *>(bytes + gHwMemLayout.mc_base_off);
 
-    uint64_t realUma = *visiblePtr;
-    if (realUma == 0) {
-        realUma = *totalPtr;
-    }
+    const uint64_t origTotal   = *totalPtr;
+    const uint64_t origVisible = *visiblePtr;
+    // Prefer total_size (full BIOS UMA) over cpu_visible_size (PCI BAR0) so BAR0 < UMA
+    // (e.g. 256MB BAR0 / 512MB UMA) never misclassifies upper real UMA/TMR as Mechanism B.
+    uint64_t realUma = (origTotal != 0u) ? origTotal : origVisible;
     uint64_t hostRam = max_mem;
 
     gapu_mem_plan_t plan {};
     gapu_plan_shared_ram(realUma, hostRam, GapuModePolicy::config().noGtt, &plan);
 
     if (plan.mech_b_enabled) {
-        *totalPtr   = plan.virtual_vram_bytes;
-        *visiblePtr = plan.real_uma_bytes;
+        *totalPtr = plan.virtual_vram_bytes;
+        // Never inflate CPU-visible VRAM beyond the actual PCI BAR0 window.
+        if (origVisible == 0u || origVisible > plan.real_uma_bytes) {
+            *visiblePtr = plan.real_uma_bytes;
+        }
     }
 
     IOLockLock(gMemLock);
@@ -188,14 +199,16 @@ bool hookInitVramInfo(void *hwMem) {
     }
     IOLockUnlock(gMemLock);
 
-    IOLog("GarnetAPU: initVRAMInfo mechB=%d uma=%lluMB virt=%lluMB mcBase=0x%llx\n",
+    IOLog("GarnetAPU: initVRAMInfo mechB=%d uma=%lluMB vis=%lluMB virt=%lluMB mcBase=0x%llx\n",
           plan.mech_b_enabled ? 1 : 0,
           static_cast<unsigned long long>(plan.real_uma_bytes >> 20),
+          static_cast<unsigned long long>((*visiblePtr) >> 20),
           static_cast<unsigned long long>(plan.virtual_vram_bytes >> 20),
           static_cast<unsigned long long>(mcBase));
-    SYSLOG("gapu", "[mem] initVRAMInfo mechB=%d uma=%lluMB virtual=%lluMB mcBase=0x%llx",
+    SYSLOG("gapu", "[mem] initVRAMInfo mechB=%d uma=%lluMB vis=%lluMB virtual=%lluMB mcBase=0x%llx",
            plan.mech_b_enabled ? 1 : 0,
            plan.real_uma_bytes >> 20,
+           (*visiblePtr) >> 20,
            plan.virtual_vram_bytes >> 20,
            mcBase);
     return ok;
@@ -206,14 +219,14 @@ bool hookAllocPhysical(void *vidMem) {
     if (!origAlloc(vidMem)) {
         return false;
     }
-    if (!vidMem || !gMemLock) {
+    if (!vidMem || !gMemLock || gVidMemLayout.size_off == 0u || gVidMemLayout.hw_mem_off == 0u) {
         return true;
     }
 
-    // Verified Tahoe 25G332 AMDAccelVidMemory offsets: +0x40 allocSize, +0x110 hwMem.
-    auto *bytes      = static_cast<uint8_t *>(vidMem);
-    uint64_t size    = *reinterpret_cast<uint64_t *>(bytes + 0x40);
-    void    *hwMem   = *reinterpret_cast<void **>(bytes + 0x110);
+    // Dynamically probed AMDAccelVidMemory offsets (+0x40 allocSize, +0x110 hwMem on Tahoe 25G332).
+    auto *bytes    = static_cast<uint8_t *>(vidMem);
+    uint64_t size  = *reinterpret_cast<uint64_t *>(bytes + gVidMemLayout.size_off);
+    void    *hwMem = *reinterpret_cast<void **>(bytes + gVidMemLayout.hw_mem_off);
     if (!hwMem || size == 0) {
         return true;
     }
@@ -394,6 +407,28 @@ bool init() {
 }
 
 bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
+    // Dynamically probe AMDHWMemory and AMDAccelVidMemory layouts before routing.
+    // On unrecognized macOS versions, gracefully degrade to pure UMA instead of panicking.
+    mach_vm_address_t initVramAddr = patcher.solveSymbol(
+        x6000Index, "__ZN26AMDRadeonX6000_AMDHWMemory12initVRAMInfoEv");
+    mach_vm_address_t getSegAddr = patcher.solveSymbol(
+        x6000Index, "__ZN32AMDRadeonX6000_AMDAccelVidMemory18getPhysicalSegmentEyPy");
+    patcher.clearError();
+
+    if (!initVramAddr || !getSegAddr ||
+        !gapu_probe_hwmem_vram_layout(reinterpret_cast<const uint8_t *>(initVramAddr), 160u,
+                                      &gHwMemLayout) ||
+        !gapu_probe_vidmem_layout(reinterpret_cast<const uint8_t *>(getSegAddr), 96u,
+                                  &gVidMemLayout)) {
+        memset(&gHwMemLayout, 0, sizeof(gHwMemLayout));
+        memset(&gVidMemLayout, 0, sizeof(gVidMemLayout));
+        IOLog("GarnetAPU: [mem] shared-ram ABI probe failed — Mechanism B disabled (pure UMA)\n");
+        return true;
+    }
+    SYSLOG("gapu", "[mem] probed ABI: hwMem=(hw:+0x%x tot:+0x%x vis:+0x%x mc:+0x%x) vidMem=(sz:+0x%x hwMem:+0x%x)",
+           gHwMemLayout.hw_iface_off, gHwMemLayout.total_off, gHwMemLayout.visible_off,
+           gHwMemLayout.mc_base_off, gVidMemLayout.size_off, gVidMemLayout.hw_mem_off);
+
     const GapuHookSpec specs[] = {
         {
             "__ZN26AMDRadeonX6000_AMDHWMemory12initVRAMInfoEv",

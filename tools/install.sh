@@ -134,7 +134,7 @@ plist_ensure_kext_entry() {
                 lilu_found=1
                 must_follow_max="$idx"
                 ;;
-            AMFIAnchor.kext|GarnetAnchorInjector.kext|AMFIPass.kext|GarnetPCIBarCompat.kext|Garnet.kext|GarnetAccel.kext)
+            AMFIAnchor.kext|GarnetAnchorInjector.kext|AMFIPass.kext|GarnetPCIBarCompat.kext|Garnet.kext|GarnetAccel.kext|NullMoth*.kext|NMGopFB.kext|NVBridge*.kext)
                 must_follow_max="$idx"
                 ;;
             "$bundle_name")
@@ -161,18 +161,28 @@ plist_ensure_kext_entry() {
         "$PLIST_BUDDY" -c "Set :Kernel:Add:${found}:Enabled true" "$cfg"
         "$PLIST_BUDDY" -c "Set :Kernel:Add:${found}:ExecutablePath ${exec_rel}" "$cfg"
         "$PLIST_BUDDY" -c "Set :Kernel:Add:${found}:PlistPath Contents/Info.plist" "$cfg"
-        return 0
+    else
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx} dict" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:Arch string x86_64" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:BundlePath string ${bundle_name}" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:Comment string GarnetAPU" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:Enabled bool true" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:ExecutablePath string ${exec_rel}" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:MaxKernel string" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:MinKernel string 24.0.0" "$cfg"
+        "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:PlistPath string Contents/Info.plist" "$cfg"
+        found="$idx"
     fi
 
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx} dict" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:Arch string x86_64" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:BundlePath string ${bundle_name}" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:Comment string GarnetAPU" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:Enabled bool true" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:ExecutablePath string ${exec_rel}" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:MaxKernel string" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:MinKernel string 24.0.0" "$cfg"
-    "$PLIST_BUDDY" -c "Add :Kernel:Add:${idx}:PlistPath string Contents/Info.plist" "$cfg"
+    local verify_bp=""
+    local verify_en=""
+    verify_bp=$("$PLIST_BUDDY" -c "Print :Kernel:Add:${found}:BundlePath" "$cfg" 2>/dev/null || true)
+    verify_en=$("$PLIST_BUDDY" -c "Print :Kernel:Add:${found}:Enabled" "$cfg" 2>/dev/null || true)
+    if [ "$verify_bp" != "$bundle_name" ] || [ "$verify_en" != "true" ]; then
+        printf 'FAIL: Kernel:Add verification failed for %s (got BundlePath=%s Enabled=%s)\n' \
+            "$bundle_name" "$verify_bp" "$verify_en" >&2
+        exit 1
+    fi
 }
 
 plist_append_boot_args() {
@@ -185,7 +195,19 @@ plist_append_boot_args() {
         return 0
     fi
 
-    local key=":NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args"
+    local guid="7C436110-AB2A-4BBB-A880-FE41995C9F82"
+    local parent=":NVRAM:Add:${guid}"
+    local key="${parent}:boot-args"
+    if ! "$PLIST_BUDDY" -c "Print :NVRAM" "$cfg" >/dev/null 2>&1; then
+        "$PLIST_BUDDY" -c "Add :NVRAM dict" "$cfg"
+    fi
+    if ! "$PLIST_BUDDY" -c "Print :NVRAM:Add" "$cfg" >/dev/null 2>&1; then
+        "$PLIST_BUDDY" -c "Add :NVRAM:Add dict" "$cfg"
+    fi
+    if ! "$PLIST_BUDDY" -c "Print ${parent}" "$cfg" >/dev/null 2>&1; then
+        "$PLIST_BUDDY" -c "Add ${parent} dict" "$cfg"
+    fi
+
     local cur=""
     cur=$("$PLIST_BUDDY" -c "Print ${key}" "$cfg" 2>/dev/null || true)
     local token
@@ -203,6 +225,13 @@ plist_append_boot_args() {
     done
     "$PLIST_BUDDY" -c "Set ${key} ${cur}" "$cfg" 2>/dev/null || \
         "$PLIST_BUDDY" -c "Add ${key} string ${cur}" "$cfg"
+
+    local del_list=""
+    del_list=$("$PLIST_BUDDY" -c "Print :NVRAM:Delete:${guid}" "$cfg" 2>/dev/null || true)
+    if ! printf '%s\n' "$del_list" | grep 'boot-args' >/dev/null 2>&1; then
+        printf 'WARN: NVRAM:Delete:%s does not list boot-args; persistent NVRAM may shadow config.plist\n' \
+            "$guid" >&2
+    fi
 }
 
 install_watchdog() {

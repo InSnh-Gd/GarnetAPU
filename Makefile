@@ -8,7 +8,8 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic \
            -fsanitize=address,undefined -fno-omit-frame-pointer \
            -Isrc/common
 
-COMMON_SRCS := src/common/gapu_asic.c \
+COMMON_SRCS := src/common/gapu_abi_probe.c \
+               src/common/gapu_asic.c \
                src/common/gapu_atom.c \
                src/common/gapu_edid.c \
                src/common/gapu_fw.c \

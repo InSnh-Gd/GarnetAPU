@@ -35,6 +35,19 @@ static constexpr uint8_t kGfx10PipeBankXorFind[35] = {
     0x75, 0x7e,                                           // jne +0x7e
 };
 
+// Mask out byte 34 (jne rel8 branch displacement) so minor compiler reordering across
+// macOS sub-versions still matches uniquely on the 34-byte prologue + addrlib checks.
+static constexpr uint8_t kGfx10PipeBankXorMask[35] = {
+    0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x00,
+};
+
 static constexpr uint8_t kGfx10PipeBankXorReplace[35] = {
     0xc7, 0x42, 0x04, 0x00, 0x00, 0x00, 0x00,             // mov dword ptr [rdx+4], 0
     0x31, 0xc0,                                           // xor eax, eax (ADDR_OK)
@@ -70,7 +83,7 @@ static const GapuUmdCodePatch kUmdPatches[] = {
     {
         "Tahoe25G332_Gfx10Lib_HwlComputePipeBankXor",
         kGfx10PipeBankXorFind,
-        nullptr,
+        kGfx10PipeBankXorMask,
         kGfx10PipeBankXorReplace,
         sizeof(kGfx10PipeBankXorFind),
     },
@@ -82,7 +95,7 @@ static const GapuUmdVmPatch kUmdVmPatches[] = {
         "Tahoe25G332_MTLDriver_HwlComputePipeBankXor",
         0x7FFB1125CE50ULL,
         kGfx10PipeBankXorFind,
-        nullptr,
+        kGfx10PipeBankXorMask,
         kGfx10PipeBankXorReplace,
         sizeof(kGfx10PipeBankXorFind),
         10u,
@@ -186,6 +199,9 @@ void applyPatchesToValidatedRange(void *writableData, size_t len) {
             memcpy(bytes + off, p.replace, p.len);
             (void)MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
             ++gPatchedPages;
+            if (gPatchedPages == 1u) {
+                IOLog("GarnetAPU: umd patched '%s'\n", p.label);
+            }
             DBGLOG("gapu", "[umd/cs] patched '%s' at +0x%zx (total=%llu)",
                    p.label, off, gPatchedPages);
         }
