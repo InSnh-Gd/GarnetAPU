@@ -7,16 +7,21 @@
 #include "pci_owner.hpp"
 #include "resolver.hpp"
 
+#include <Headers/kern_mach.hpp>
 #include <Headers/kern_util.hpp>
 #include <mach/memory_object_types.h>
+#include <mach/vm_prot.h>
+#include <mach/vm_types.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/proc.h>
 
 namespace {
 
 // shortcut: exact Tahoe 26 AMDRadeonX6000MTLDriver/GLDriver Gfx10Lib::HwlComputePipeBankXor
-// pattern bytes await online capture via tools/audit-userspace-macos.sh; table is empty until
-// verified bytes are pinned, so zero unverified page mutations ever happen.
+// pattern bytes and Cryptex shared-cache offsets await online capture via
+// tools/audit-userspace-macos.sh; both tables stay empty until verified bytes are pinned,
+// so zero unverified page mutations ever happen (strict fail-safe to kernel swizzle remap).
 struct GapuUmdCodePatch {
     const char    *label;
     const uint8_t *find;
@@ -25,8 +30,19 @@ struct GapuUmdCodePatch {
     size_t         len;
 };
 
-static const GapuUmdCodePatch *kUmdPatches     = nullptr;
-static constexpr size_t        kUmdPatchCount  = 0;
+struct GapuUmdVmPatch {
+    const char    *label;
+    uint64_t       unslidAddr;  // dyld shared cache unslid VA (added to gSharedCacheSlide)
+    const uint8_t *find;
+    const uint8_t *mask;
+    const uint8_t *replace;
+    size_t         len;
+};
+
+static const GapuUmdCodePatch *kUmdPatches      = nullptr;
+static constexpr size_t        kUmdPatchCount   = 0;
+static const GapuUmdVmPatch   *kUmdVmPatches    = nullptr;
+static constexpr size_t        kUmdVmPatchCount = 0;
 
 using CsValidateRangeFn = boolean_t (*)(void                   *blobs,
                                         memory_object_t         pager,
@@ -41,11 +57,46 @@ using CsValidatePageFn  = boolean_t (*)(void                   *blobs,
                                         const void             *data,
                                         unsigned               *tainted);
 
-mach_vm_address_t gOrgCsValidateRange = 0;
-mach_vm_address_t gOrgCsValidatePage  = 0;
-uint64_t          gPatchedPages       = 0;
+using VmSharedRegionSlideFn = int (*)(uint32_t                 slide,
+                                      mach_vm_offset_t         entryStartAddress,
+                                      mach_vm_size_t           entrySize,
+                                      mach_vm_offset_t         slideStart,
+                                      mach_vm_size_t           slideSize,
+                                      mach_vm_offset_t         slidMapping,
+                                      memory_object_control_t  srFileControl);
 
-bool shouldPatchUserspace() {
+using TaskSetMainThreadQosFn = void (*)(task_t task, thread_t mainThread);
+using GetTaskMapFn           = vm_map_t (*)(task_t task);
+using VmMapReadUserFn        = kern_return_t (*)(vm_map_t         map,
+                                                 vm_map_address_t srcAddr,
+                                                 void            *dstKernel,
+                                                 vm_size_t        size);
+using VmMapWriteUserFn       = kern_return_t (*)(vm_map_t         map,
+                                                 const void      *srcKernel,
+                                                 vm_map_address_t dstAddr,
+                                                 vm_size_t        size);
+using VmProtectFn            = kern_return_t (*)(vm_map_t         map,
+                                                 vm_offset_t      start,
+                                                 vm_size_t        size,
+                                                 boolean_t        setMaximum,
+                                                 vm_prot_t        newProtection);
+
+mach_vm_address_t   gOrgCsValidateRange    = 0;
+mach_vm_address_t   gOrgCsValidatePage     = 0;
+mach_vm_address_t   gOrgVmSharedSlide      = 0;
+mach_vm_address_t   gOrgTaskSetMainQos     = 0;
+
+GetTaskMapFn        gGetTaskMap            = nullptr;
+VmMapReadUserFn     gVmMapReadUser         = nullptr;
+VmMapWriteUserFn    gVmMapWriteUser        = nullptr;
+VmProtectFn         gVmProtect             = nullptr;
+
+uint32_t            gSharedCacheSlide      = 0;
+bool                gSharedSlideCaptured   = false;
+bool                gVmBackendReady        = false;
+uint64_t            gPatchedPages          = 0;
+
+bool shouldPatchUserspaceCommon() {
     if (GapuModePolicy::config().noUmd || GapuPciOwner::isGlobalCoreFailed()) {
         return false;
     }
@@ -57,24 +108,71 @@ bool shouldPatchUserspace() {
     if (GapuPciOwner::hasAppleNavi2xDgpu()) {
         return false;
     }
-    return kUmdPatchCount > 0 && kUmdPatches != nullptr;
+    return true;
+}
+
+bool shouldPatchCsPages() {
+    return shouldPatchUserspaceCommon() && kUmdPatchCount > 0 && kUmdPatches != nullptr;
+}
+
+bool shouldPatchVmPages() {
+    return shouldPatchUserspaceCommon() && gVmBackendReady && gSharedSlideCaptured &&
+           kUmdVmPatchCount > 0 && kUmdVmPatches != nullptr;
 }
 
 void applyPatchesToValidatedRange(void *writableData, size_t len) {
-    if (!writableData || len == 0 || !shouldPatchUserspace()) {
+    if (!writableData || len == 0 || !shouldPatchCsPages()) {
         return;
     }
     auto *bytes = static_cast<uint8_t *>(writableData);
     for (size_t i = 0; i < kUmdPatchCount; ++i) {
         const GapuUmdCodePatch &p = kUmdPatches[i];
         size_t off = 0;
-        if (gapu_pattern_find(bytes, len, p.find, p.mask, p.len, &off)) {
+        if (!gapu_pattern_find(bytes, len, p.find, p.mask, p.len, &off)) {
+            continue;
+        }
+        // Toggle CR0.WP under Lilu's kernelWriteLock so RO code pages never fault on write.
+        if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
             memcpy(bytes + off, p.replace, p.len);
+            (void)MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
             ++gPatchedPages;
-            DBGLOG("gapu", "[umd] patched '%s' at +0x%zx (total=%llu)",
+            DBGLOG("gapu", "[umd/cs] patched '%s' at +0x%zx (total=%llu)",
                    p.label, off, gPatchedPages);
         }
     }
+}
+
+bool applyVmPatch(vm_map_t map, const GapuUmdVmPatch &p) {
+    if (!map || !p.find || !p.replace || p.len == 0 || p.len > 64u ||
+        !gVmMapReadUser || !gVmMapWriteUser || !gVmProtect) {
+        return false;
+    }
+    const mach_vm_address_t addr = p.unslidAddr + static_cast<mach_vm_address_t>(gSharedCacheSlide);
+    uint8_t probe[64] {};
+    if (gVmMapReadUser(map, static_cast<vm_map_address_t>(addr), probe, static_cast<vm_size_t>(p.len)) != KERN_SUCCESS) {
+        return false;
+    }
+    size_t matchOff = 0;
+    if (!gapu_pattern_find(probe, p.len, p.find, p.mask, p.len, &matchOff) || matchOff != 0u) {
+        return false; // Strict byte verification failed — never write blind.
+    }
+
+    const vm_offset_t pageStart = static_cast<vm_offset_t>(addr & ~static_cast<mach_vm_address_t>(PAGE_MASK));
+    const vm_size_t   pageSpan  = (((addr + p.len - 1u) & ~static_cast<mach_vm_address_t>(PAGE_MASK)) - pageStart) + PAGE_SIZE;
+
+    kern_return_t kr = gVmProtect(map, pageStart, pageSpan, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        return false;
+    }
+    kr = gVmMapWriteUser(map, p.replace, static_cast<vm_map_address_t>(addr), static_cast<vm_size_t>(p.len));
+    (void)gVmProtect(map, pageStart, pageSpan, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        return false;
+    }
+    ++gPatchedPages;
+    DBGLOG("gapu", "[umd/vm] patched '%s' @ 0x%llx (total=%llu)",
+           p.label, static_cast<unsigned long long>(addr), gPatchedPages);
+    return true;
 }
 
 boolean_t hookCsValidateRange(void                   *blobs,
@@ -104,16 +202,39 @@ boolean_t hookCsValidatePage(void                   *blobs,
     return ok;
 }
 
-} // namespace
-
-namespace GapuCsPatch {
-
-bool installKernelHooks(KernelPatcher &patcher) {
-    if (GapuModePolicy::config().noUmd) {
-        SYSLOG("gapu", "[umd] disabled by %s", GAPU_ARG_NOUMD);
-        return true;
+int hookVmSharedRegionSlide(uint32_t                 slide,
+                            mach_vm_offset_t         entryStartAddress,
+                            mach_vm_size_t           entrySize,
+                            mach_vm_offset_t         slideStart,
+                            mach_vm_size_t           slideSize,
+                            mach_vm_offset_t         slidMapping,
+                            memory_object_control_t  srFileControl) {
+    if (!gSharedSlideCaptured && slide != 0u) {
+        gSharedCacheSlide    = slide;
+        gSharedSlideCaptured = true;
+        DBGLOG("gapu", "[umd/vm] captured dyld shared cache slide=0x%x", slide);
     }
+    auto orig = reinterpret_cast<VmSharedRegionSlideFn>(gOrgVmSharedSlide);
+    return orig(slide, entryStartAddress, entrySize, slideStart, slideSize, slidMapping, srFileControl);
+}
 
+void hookTaskSetMainThreadQos(task_t task, thread_t mainThread) {
+    auto orig = reinterpret_cast<TaskSetMainThreadQosFn>(gOrgTaskSetMainQos);
+    orig(task, mainThread);
+
+    if (!task || !shouldPatchVmPages() || !gGetTaskMap) {
+        return;
+    }
+    vm_map_t map = gGetTaskMap(task);
+    if (!map) {
+        return;
+    }
+    for (size_t i = 0; i < kUmdVmPatchCount; ++i) {
+        (void)applyVmPatch(map, kUmdVmPatches[i]);
+    }
+}
+
+bool installCsBackend(KernelPatcher &patcher) {
     const GapuHookSpec rangeSpec[] = {
         {
             "_cs_validate_range",
@@ -124,8 +245,7 @@ bool installKernelHooks(KernelPatcher &patcher) {
     GapuResolveSummary summary {};
     (void)GapuResolver::applyHooks(patcher, KernelPatcher::KernelID, rangeSpec, 1, &summary);
     if (summary.applied == 1) {
-        SYSLOG("gapu", "[umd] armed stock-AMFI-safe _cs_validate_range hook (patterns=%zu)",
-               kUmdPatchCount);
+        SYSLOG("gapu", "[umd] Backend 1 armed: _cs_validate_range (patterns=%zu)", kUmdPatchCount);
         return true;
     }
 
@@ -138,17 +258,83 @@ bool installKernelHooks(KernelPatcher &patcher) {
     };
     (void)GapuResolver::applyHooks(patcher, KernelPatcher::KernelID, pageSpec, 1, &summary);
     if (summary.applied == 1) {
-        SYSLOG("gapu", "[umd] armed stock-AMFI-safe _cs_validate_page hook (patterns=%zu)",
-               kUmdPatchCount);
+        SYSLOG("gapu", "[umd] Backend 1 armed: _cs_validate_page (patterns=%zu)", kUmdPatchCount);
+        return true;
+    }
+    return false;
+}
+
+bool installVmBackend(KernelPatcher &patcher) {
+    gGetTaskMap     = reinterpret_cast<GetTaskMapFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_get_task_map"));
+    gVmMapReadUser  = reinterpret_cast<VmMapReadUserFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_vm_map_read_user"));
+    gVmMapWriteUser = reinterpret_cast<VmMapWriteUserFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_vm_map_write_user"));
+    gVmProtect      = reinterpret_cast<VmProtectFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_vm_protect"));
+
+    if (!gGetTaskMap || !gVmMapReadUser || !gVmMapWriteUser || !gVmProtect) {
+        SYSLOG("gapu", "[umd] Backend 2 VM helpers incomplete (taskMap=%d read=%d write=%d prot=%d)",
+               gGetTaskMap ? 1 : 0, gVmMapReadUser ? 1 : 0, gVmMapWriteUser ? 1 : 0, gVmProtect ? 1 : 0);
+        return false;
+    }
+
+    const GapuHookSpec vmSpecs[] = {
+        {
+            "_vm_shared_region_slide",
+            reinterpret_cast<mach_vm_address_t>(hookVmSharedRegionSlide),
+            &gOrgVmSharedSlide, nullptr, nullptr, 0, GapuHookTier::Optional, "umd"
+        },
+        {
+            "_task_set_main_thread_qos",
+            reinterpret_cast<mach_vm_address_t>(hookTaskSetMainThreadQos),
+            &gOrgTaskSetMainQos, nullptr, nullptr, 0, GapuHookTier::Optional, "umd"
+        },
+    };
+    GapuResolveSummary summary {};
+    (void)GapuResolver::applyHooks(patcher, KernelPatcher::KernelID, vmSpecs, arrsize(vmSpecs), &summary);
+    gVmBackendReady = (summary.applied == arrsize(vmSpecs));
+    if (gVmBackendReady) {
+        SYSLOG("gapu", "[umd] Backend 2 armed: vm_protect/vm_map_write_user (patterns=%zu)", kUmdVmPatchCount);
+    }
+    return gVmBackendReady;
+}
+
+} // namespace
+
+namespace GapuCsPatch {
+
+bool installKernelHooks(KernelPatcher &patcher) {
+    if (GapuModePolicy::config().noUmd) {
+        SYSLOG("gapu", "[umd] disabled by %s", GAPU_ARG_NOUMD);
         return true;
     }
 
-    SYSLOG("gapu", "[umd] neither _cs_validate_range nor _cs_validate_page resolved — UMD patching inactive");
-    return false;
+    const int backend = GapuModePolicy::config().umdBackend; // 0=auto, 1=cs, 2=vm
+    bool csOk = false;
+    bool vmOk = false;
+
+    if (backend == 0 || backend == 1) {
+        csOk = installCsBackend(patcher);
+    }
+    if (backend == 0 || backend == 2) {
+        vmOk = installVmBackend(patcher);
+    }
+
+    if (!csOk && !vmOk) {
+        SYSLOG("gapu", "[umd] no userspace patch backend armed — relying on kernel swizzle remap");
+        return false;
+    }
+    return true;
 }
 
 uint64_t getPatchedPageCount() {
     return gPatchedPages;
+}
+
+uint32_t getSharedCacheSlide() {
+    return gSharedCacheSlide;
+}
+
+bool isVmBackendReady() {
+    return gVmBackendReady;
 }
 
 } // namespace GapuCsPatch

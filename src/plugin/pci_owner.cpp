@@ -535,9 +535,13 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
     // Attach ACPI VFCT VBIOS if no explicit OpenCore override exists.
     GapuVbiosVfct::attachToDevice(rec);
 
-    // Mode 1 (headless): quiesce dangling UEFI GOP OTG if active and set native "headless" property.
+    // Mode 1 (headless): quiesce dangling UEFI GOP OTG unless NullMoth NMGopFB owns the panel.
     if (mode == GAPU_MODE_HEADLESS) {
-        GapuModePolicy::quiesceUefiGopIfNeeded(rec);
+        if (GapuModePolicy::shouldQuiesceGop(rec, mode)) {
+            GapuModePolicy::quiesceUefiGopIfNeeded(rec);
+        } else {
+            SYSLOG("gapu", "[pci] preserving UEFI GOP scanout (NullMoth NMGopFB active)");
+        }
         rec.pci->setProperty("headless", kOSBooleanTrue);
     }
 
@@ -584,6 +588,11 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
 
     rec.propertiesPublished = true;
     syncGvaProperties(rec);
+    // Re-trigger asynchronous IOKit matching so BootKC AMDGarnetAPUBootDisplayController
+    // (or legacy /L/E AMDGarnetAPUDisplayController) matches IOPropertyMatch(GarnetAPUOwner=true).
+    if (mode == GAPU_MODE_VFB || mode == GAPU_MODE_DISPLAY) {
+        rec.pci->registerService();
+    }
     SYSLOG("gapu", "[pci] finalized %s mode=%s gva=%s mem=%uMB",
            rec.profile ? rec.profile->name : "610M",
            modeToString(mode),

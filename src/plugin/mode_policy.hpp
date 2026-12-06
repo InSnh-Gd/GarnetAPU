@@ -19,9 +19,15 @@ struct GapuBootConfig {
     bool            noVtrim;
     uint32_t        vtrimThresholdMB;
     bool            noUmd;
-    bool            garnetOff;
-    bool            garnetGvaOff;
-    bool            nvOff;
+    int             umdBackend;      // 0=auto, 1=cs, 2=vm
+    bool            noBootKcFb;      // -gapunobootkcfb
+    bool            noWatchdog;      // -gapunowatchdog
+    bool            watchdogEager;   // gapuwatchdog-eager=1
+    bool            watchdogParked;  // GarnetAPUBootWatchdog >= 2
+    bool            garnetOff;       // -garnetoff, garnet=0, or GarnetBootWatchdog >= 2
+    bool            garnetGvaOff;    // garnet-gva=0 / garnet-vcn=0 / garnet-vt=0
+    bool            nvOff;           // -nvoff, nv_disable=1, -wegnoegpu, nvfb=0, nullmoth-remove
+    bool            nmHybridActive;  // nmhybrid>=1 without -nmgopfboff (NMGopFB owns panel)
     bool            recoveryOrInstaller;
 };
 
@@ -30,9 +36,14 @@ namespace GapuModePolicy {
 bool init();
 const GapuBootConfig &config();
 
-// Compute effective mode and GVA state via pure C11 gapu_mode rules.
+// Zero-wear Full-SIP NVRAM watchdog check (uses IODTNVRAM property + IONVRAM-SYNCNOW-PROPERTY).
+// Returns true if GarnetAPU is parked and must stay inert fail-closed.
+bool checkAndAdvanceWatchdogOnStart();
+
+// Compute effective mode, GVA state, and GOP quiesce decision via pure C11 gapu_mode rules.
 gapu_mode_t      resolveForDevice(const GapuDeviceRecord &rec);
 gapu_gva_state_t resolveGvaForDevice(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode);
+bool             shouldQuiesceGop(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode);
 
 // Mode 1: cleanly quiesce dangling UEFI GOP OTG master enable when present.
 void quiesceUefiGopIfNeeded(GapuDeviceRecord &rec);

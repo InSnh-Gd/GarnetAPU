@@ -8,6 +8,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <string.h>
 
@@ -17,10 +19,12 @@ constexpr uint32_t kRegDcnOtg0Control = 0x1B41u;
 constexpr uint32_t kRegDcnOtg1Control = 0x1BC1u;
 
 GapuBootConfig gCfg {};
-IOLock        *gBarrierLock   = nullptr;
-bool           gHWLibsDone    = false;
-bool           gHWLibsSuccess = false;
-int            gBarrierEvent  = 0;
+IOLock        *gBarrierLock      = nullptr;
+bool           gHWLibsDone       = false;
+bool           gHWLibsSuccess    = false;
+int            gBarrierEvent     = 0;
+bool           gWatchdogChecked  = false;
+bool           gCoexNvramChecked = false;
 
 bool parseStringArg(const char *key, char *buf, size_t cap) {
     if (!key || !buf || cap < 2) {
@@ -30,8 +34,96 @@ bool parseStringArg(const char *key, char *buf, size_t cap) {
     return PE_parse_boot_argn(key, buf, static_cast<int>(cap)) != 0;
 }
 
+bool parseZeroOrOffArg(const char *key) {
+    char val[16] {};
+    if (!parseStringArg(key, val, sizeof(val))) {
+        return false;
+    }
+    return strcmp(val, "0") == 0 || strcmp(val, "off") == 0;
+}
+
+// Always access IODTNVRAM via IOService properties — never direct virtual IODTNVRAM::sync(),
+// whose vtable slot shifted on macOS 26 Tahoe.
+IOService *openNvramService() {
+    OSDictionary *match = IOService::serviceMatching("IODTNVRAM");
+    if (!match) {
+        return nullptr;
+    }
+    IOService *nvram = IOService::waitForMatchingService(match, 0);
+    match->release();
+    return nvram;
+}
+
+bool readNvramCount(IOService *nvram, const char *key, uint32_t *outCount) {
+    if (!nvram || !key || !outCount) {
+        return false;
+    }
+    *outCount = 0u;
+    OSObject *prop = nvram->copyProperty(key);
+    if (!prop) {
+        return false;
+    }
+    bool found = false;
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        *outCount = gapu_watchdog_parse_count(
+            static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength());
+        found = true;
+    } else if (OSString *str = OSDynamicCast(OSString, prop)) {
+        *outCount = gapu_watchdog_parse_count(
+            reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength());
+        found = true;
+    }
+    prop->release();
+    return found;
+}
+
+bool writeWatchdogCount(IOService *nvram, uint32_t count) {
+    if (!nvram) {
+        return false;
+    }
+    char buf[8] {};
+    const size_t len = gapu_watchdog_format_count(count, buf, sizeof(buf));
+    if (len == 0u) {
+        return false;
+    }
+    OSData *data = OSData::withBytes(buf, static_cast<unsigned int>(len));
+    if (!data) {
+        return false;
+    }
+    bool ok = nvram->setProperty(GAPU_WATCHDOG_NVRAM_KEY, data);
+    data->release();
+    if (ok) {
+        ok = nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GAPU_WATCHDOG_NVRAM_KEY);
+    }
+    return ok;
+}
+
+void refreshCoexistenceNvramSignals(IOService *nvram) {
+    if (!nvram || gCoexNvramChecked) {
+        return;
+    }
+    gCoexNvramChecked = true;
+
+    // Read-only Garnet watchdog check (never mutates Garnet's NVRAM variable).
+    uint32_t garnetWd = 0u;
+    if (readNvramCount(nvram, GAPU_GARNET_WATCHDOG_KEY, &garnetWd) &&
+        garnetWd >= GAPU_WATCHDOG_PARK_THRESHOLD) {
+        gCfg.garnetOff = true;
+        SYSLOG("gapu", "[mode] detected Garnet watchdog parked (%u) — treating Garnet as inactive",
+               garnetWd);
+    }
+
+    // Read-only NullMothSafe.efi check (never mutates NullMoth's NVRAM variable).
+    uint32_t nmRemove = 0u;
+    if (readNvramCount(nvram, GAPU_NM_REMOVE_NVRAM_KEY, &nmRemove) && nmRemove != 0u) {
+        gCfg.nvOff = true;
+        SYSLOG("gapu", "[mode] detected NullMoth %s=%u — treating NullMoth as inactive",
+               GAPU_NM_REMOVE_NVRAM_KEY, nmRemove);
+    }
+}
+
 bool isAuxKcFramebufferAvailable() {
-    // Check whether AMDGarnetAPUFramebuffer.kext is registered in the kernel catalog.
+    // Check whether legacy /L/E AMDGarnetAPUFramebuffer.kext is registered in the kernel catalog.
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("AMDGarnetAPUDisplayController");
     if (!sym) {
         return false;
@@ -39,6 +131,29 @@ bool isAuxKcFramebufferAvailable() {
     bool found = OSMetaClass::getMetaClassWithName(sym) != nullptr;
     sym->release();
     return found;
+}
+
+gapu_boot_env_t buildBootEnv(const GapuDeviceRecord &rec) {
+    gapu_boot_env_t env {};
+    env.recovery_or_installer    = gCfg.recoveryOrInstaller;
+    env.boot_arg_off             = gCfg.bootArgOff;
+    env.watchdog_disarmed        = gCfg.watchdogParked;
+    env.requested_mode           = gCfg.reqMode;
+    env.requested_gva            = gCfg.reqGva;
+    env.bootkc_fb_present        = !gCfg.noBootKcFb;
+    env.auxkc_fb_present         = isAuxKcFramebufferAvailable();
+    env.phase1b_display_enabled  = false; // Phase 1A: Mode 3 DCN deferred to Phase 1B
+    env.physical_sink_present    = false;
+    env.garnet_pci_present       = GapuPciOwner::hasGarnetRdna4();
+    env.boot_arg_garnet_off      = gCfg.garnetOff;
+    env.boot_arg_garnet_gva_off  = gCfg.garnetGvaOff;
+    env.nvidia_pci_present       = GapuPciOwner::hasNvidiaGpu();
+    env.boot_arg_nv_off          = gCfg.nvOff;
+    env.nmhybrid_gopfb_active    = gCfg.nmHybridActive;
+    env.other_display_gpu_active = GapuPciOwner::hasOtherDisplayGpu();
+    env.vcn_healthy              = rec.vcnHealthy;
+    env.boot_arg_novcn           = gCfg.noVcn;
+    return env;
 }
 
 } // namespace
@@ -51,6 +166,7 @@ bool init() {
     gCfg.reqGva           = GAPU_REQ_GVA_AUTO;
     gCfg.vcnEncodeEnabled = true;
     gCfg.vtrimThresholdMB = 3072u;
+    gCfg.umdBackend       = 0;
 
     gCfg.bootArgOff          = checkKernelArgument(GAPU_ARG_OFF);
     gCfg.probeMode           = checkKernelArgument(GAPU_ARG_PROBE);
@@ -59,8 +175,13 @@ bool init() {
     gCfg.noGtt               = checkKernelArgument(GAPU_ARG_NOGTT);
     gCfg.noVtrim             = checkKernelArgument(GAPU_ARG_NOVTRIM);
     gCfg.noUmd               = checkKernelArgument(GAPU_ARG_NOUMD);
-    gCfg.garnetOff           = checkKernelArgument(GAPU_ARG_GARNET_OFF);
-    gCfg.nvOff               = checkKernelArgument(GAPU_ARG_NV_OFF);
+    gCfg.noBootKcFb          = checkKernelArgument(GAPU_ARG_NO_BOOTKC_FB);
+    gCfg.noWatchdog          = checkKernelArgument(GAPU_ARG_NO_WATCHDOG);
+    gCfg.garnetOff           = checkKernelArgument(GAPU_ARG_GARNET_OFF) ||
+                               parseZeroOrOffArg(GAPU_ARG_GARNET_EQ);
+    gCfg.nvOff               = checkKernelArgument(GAPU_ARG_NV_OFF) ||
+                               checkKernelArgument(GAPU_ARG_WEG_NOEGPU) ||
+                               parseZeroOrOffArg(GAPU_ARG_NV_FB);
     gCfg.recoveryOrInstaller = checkKernelArgument("-x") ||
                                checkKernelArgument("root-dmg");
 
@@ -83,6 +204,14 @@ bool init() {
         }
     }
 
+    if (parseStringArg(GAPU_ARG_UMD_BACKEND, val, sizeof(val))) {
+        if (strcmp(val, "cs") == 0) {
+            gCfg.umdBackend = 1;
+        } else if (strcmp(val, "vm") == 0) {
+            gCfg.umdBackend = 2;
+        }
+    }
+
     uint32_t u32 = 0;
     if (PE_parse_boot_argn(GAPU_ARG_VCN_ENC, &u32, sizeof(u32))) {
         gCfg.vcnEncodeEnabled = (u32 != 0u);
@@ -90,10 +219,21 @@ bool init() {
     if (PE_parse_boot_argn(GAPU_ARG_VTRIM_MB, &u32, sizeof(u32)) && u32 >= 256u) {
         gCfg.vtrimThresholdMB = u32;
     }
-    if (parseStringArg(GAPU_ARG_GARNET_GVA, val, sizeof(val))) {
-        if (strcmp(val, "0") == 0 || strcmp(val, "off") == 0) {
-            gCfg.garnetGvaOff = true;
-        }
+    if (PE_parse_boot_argn(GAPU_ARG_WATCHDOG_EAGER, &u32, sizeof(u32))) {
+        gCfg.watchdogEager = (u32 != 0u);
+    }
+    if (PE_parse_boot_argn(GAPU_ARG_NV_DISABLE, &u32, sizeof(u32)) && u32 != 0u) {
+        gCfg.nvOff = true;
+    }
+    if (PE_parse_boot_argn(GAPU_ARG_NM_HYBRID, &u32, sizeof(u32)) && u32 != 0u &&
+        !checkKernelArgument(GAPU_ARG_NM_GOPFB_OFF)) {
+        gCfg.nmHybridActive = true;
+    }
+
+    if (parseZeroOrOffArg(GAPU_ARG_GARNET_GVA) ||
+        parseZeroOrOffArg(GAPU_ARG_GARNET_VCN) ||
+        parseZeroOrOffArg(GAPU_ARG_GARNET_VT)) {
+        gCfg.garnetGvaOff = true;
     }
 
     gBarrierLock = IOLockAlloc();
@@ -104,42 +244,54 @@ const GapuBootConfig &config() {
     return gCfg;
 }
 
+bool checkAndAdvanceWatchdogOnStart() {
+    if (gWatchdogChecked) {
+        return gCfg.watchdogParked;
+    }
+    IOService *nvram = openNvramService();
+    if (!nvram) {
+        return false; // IODTNVRAM not yet published; will retry cleanly on device match.
+    }
+
+    refreshCoexistenceNvramSignals(nvram);
+
+    uint32_t stored = 0u;
+    (void)readNvramCount(nvram, GAPU_WATCHDOG_NVRAM_KEY, &stored);
+    gWatchdogChecked = true;
+
+    if (gapu_watchdog_is_parked(stored, gCfg.noWatchdog)) {
+        gCfg.watchdogParked = true;
+        nvram->release();
+        SYSLOG("gapu", "[watchdog] %s=%u >= %u — parked fail-closed (override with %s)",
+               GAPU_WATCHDOG_NVRAM_KEY, stored, GAPU_WATCHDOG_PARK_THRESHOLD, GAPU_ARG_NO_WATCHDOG);
+        return true;
+    }
+
+    if (gapu_watchdog_should_write_on_start(stored, gCfg.watchdogEager, gCfg.noWatchdog)) {
+        const uint32_t next = gapu_watchdog_next_count(stored);
+        const bool synced = writeWatchdogCount(nvram, next);
+        SYSLOG("gapu", "[watchdog] armed boot counter %u -> %u (sync=%d)",
+               stored, next, synced ? 1 : 0);
+    }
+
+    nvram->release();
+    return false;
+}
+
 gapu_mode_t resolveForDevice(const GapuDeviceRecord &rec) {
-    gapu_boot_env_t env {};
-    env.recovery_or_installer    = gCfg.recoveryOrInstaller;
-    env.boot_arg_off             = gCfg.bootArgOff;
-    env.watchdog_disarmed        = false;
-    env.requested_mode           = gCfg.reqMode;
-    env.requested_gva            = gCfg.reqGva;
-    env.auxkc_fb_present         = isAuxKcFramebufferAvailable();
-    env.phase1b_display_enabled  = false; // Phase 1A: Mode 3 DCN deferred to Phase 1B
-    env.physical_sink_present    = false;
-    env.garnet_pci_present       = GapuPciOwner::hasGarnetRdna4();
-    env.boot_arg_garnet_off      = gCfg.garnetOff;
-    env.boot_arg_garnet_gva_off  = gCfg.garnetGvaOff;
-    env.nvidia_pci_present       = GapuPciOwner::hasNvidiaGpu();
-    env.boot_arg_nv_off          = gCfg.nvOff;
-    env.other_display_gpu_active = GapuPciOwner::hasOtherDisplayGpu();
-    env.vcn_healthy              = rec.vcnHealthy;
-    env.boot_arg_novcn           = gCfg.noVcn;
+    (void)checkAndAdvanceWatchdogOnStart();
+    gapu_boot_env_t env = buildBootEnv(rec);
     return gapu_resolve_mode(&env);
 }
 
 gapu_gva_state_t resolveGvaForDevice(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode) {
-    gapu_boot_env_t env {};
-    env.recovery_or_installer    = gCfg.recoveryOrInstaller;
-    env.boot_arg_off             = gCfg.bootArgOff;
-    env.requested_mode           = gCfg.reqMode;
-    env.requested_gva            = gCfg.reqGva;
-    env.garnet_pci_present       = GapuPciOwner::hasGarnetRdna4();
-    env.boot_arg_garnet_off      = gCfg.garnetOff;
-    env.boot_arg_garnet_gva_off  = gCfg.garnetGvaOff;
-    env.nvidia_pci_present       = GapuPciOwner::hasNvidiaGpu();
-    env.boot_arg_nv_off          = gCfg.nvOff;
-    env.other_display_gpu_active = GapuPciOwner::hasOtherDisplayGpu();
-    env.vcn_healthy              = rec.vcnHealthy;
-    env.boot_arg_novcn           = gCfg.noVcn;
+    gapu_boot_env_t env = buildBootEnv(rec);
     return gapu_resolve_gva(&env, resolvedMode);
+}
+
+bool shouldQuiesceGop(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode) {
+    gapu_boot_env_t env = buildBootEnv(rec);
+    return gapu_should_quiesce_gop(&env, resolvedMode);
 }
 
 void quiesceUefiGopIfNeeded(GapuDeviceRecord &rec) {

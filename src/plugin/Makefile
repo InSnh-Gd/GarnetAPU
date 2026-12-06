@@ -38,6 +38,7 @@ PLIST_OUT := $(CONTENTS)/Info.plist
 OBJ_DIR   := $(BUILD)/obj
 
 COMMON_DIR := ../common
+FBKEXT_DIR := ../fbkext
 LILU_INC   := $(LILU_DIR)/Lilu
 LILU_START := $(LILU_DIR)/Lilu/Library/plugin_start.cpp
 
@@ -55,6 +56,7 @@ INCLUDES := \
 	-isystem $(MKSDK)/Headers \
 	-isystem $(LILU_INC) \
 	-I$(COMMON_DIR) \
+	-I$(FBKEXT_DIR) \
 	-I.
 
 BASE_FLAGS := \
@@ -95,6 +97,8 @@ PLUGIN_CPP_SRCS := \
 	mem/shared_ram.cpp \
 	mem/vtrim.cpp \
 	vcn/vcn3.cpp \
+	display/fb_latebind.cpp \
+	display/display_controller.cpp \
 	umd/cs_patch.cpp \
 	umd/igpu_identity.cpp \
 	probe/probe.cpp
@@ -102,10 +106,11 @@ PLUGIN_CPP_SRCS := \
 KMOD_C_SRC := $(OBJ_DIR)/kmod_info.c
 KMOD_OBJ   := $(OBJ_DIR)/kmod_info.o
 LILU_OBJ   := $(OBJ_DIR)/lilu_plugin_start.o
+AGDC_OBJ   := $(OBJ_DIR)/fbkext/agdc.o
 
 COMMON_OBJS := $(patsubst $(COMMON_DIR)/%.c,$(OBJ_DIR)/common/%.o,$(COMMON_C_SRCS))
 PLUGIN_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/plugin/%.o,$(PLUGIN_CPP_SRCS))
-OBJS        := $(KMOD_OBJ) $(LILU_OBJ) $(COMMON_OBJS) $(PLUGIN_OBJS)
+OBJS        := $(KMOD_OBJ) $(LILU_OBJ) $(COMMON_OBJS) $(AGDC_OBJ) $(PLUGIN_OBJS)
 
 ifeq ($(EMBED_FW),1)
 FW_GEN_DIR := $(BUILD)/../fw/gen
@@ -163,6 +168,10 @@ $(OBJ_DIR)/plugin/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(AGDC_OBJ): $(FBKEXT_DIR)/agdc.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 ifeq ($(EMBED_FW),1)
 $(FW_OBJ): $(FW_GEN_S) | $(OBJ_DIR)
 	$(CC) -target x86_64-apple-macos11.0 -c $< -o $@
@@ -173,6 +182,11 @@ $(EXEC): $(OBJS) | $(MACOS_DIR)
 		-o $@ $(OBJS) $(LIBKMOD) $(LIBKMOD_CPP)
 	@echo "=== Undefined external symbols ($(KEXT_NAME)) ==="
 	@$(KEXT_NM) -u $@
+	@if $(KEXT_NM) -u $@ | grep -E 'IOFramebuffer|IOGraphics|IONDRV' >/dev/null 2>&1; then \
+		echo "FAIL: BootKC Full-SIP violation — forbidden IOGraphicsFamily/IONDRVSupport import in $(KEXT_NAME)" >&2; \
+		$(KEXT_NM) -u $@ | grep -E 'IOFramebuffer|IOGraphics|IONDRV' >&2; \
+		exit 1; \
+	fi
 
 $(PLIST_OUT): Info.plist | $(MACOS_DIR)
 	cp $< $@

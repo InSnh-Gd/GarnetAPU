@@ -22,6 +22,24 @@
 	<string>0.1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
+		<key>AMDGarnetAPUBootDisplayController</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.garnetapu.GarnetAPU</string>
+			<key>IOClass</key>
+			<string>AMDGarnetAPUBootDisplayController</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
+			<key>IOProbeScore</key>
+			<integer>31000</integer>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>GarnetAPUOwner</key>
+				<true/>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
 		<key>GarnetAPU</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -36,6 +54,8 @@
 			<string>IOKit</string>
 		</dict>
 	</dict>
+	<key>GarnetAPUBootKCLateBind</key>
+	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright (c) 2026 GarnetAPU Contributors. MIT License.</string>
 	<key>OSBundleCompatibleVersion</key>
