@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "display/fb_latebind.hpp"
+#include "display/dcn31.hpp"
 #include "display/display_controller.hpp"
 
 #include "gapu_contract.h"
+#include "gapu_dcn.h"
 #include "gapu_edid.h"
 #include "mode_policy.hpp"
 
@@ -14,6 +16,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
@@ -31,8 +34,9 @@ constexpr uint32_t kMinFbVtableSlots = 120u;
 constexpr uint32_t kVtableHdrPtrs    = 2u; // [offset_to_top, rtti]
 constexpr uint32_t kGapuRowAlign     = 256u;
 
-constexpr IOSelect kGapuAttrWSAA = 'wsaa';
-constexpr IOSelect kGapuAttrAMTR = 'amtr';
+constexpr IOSelect kGapuAttrWSAA       = 'wsaa';
+constexpr IOSelect kGapuAttrAMTR       = 'amtr';
+constexpr IOSelect kGapuAttrBrightness = 'bklt';
 
 struct GapuIrqSlot {
     IOSelect          type;
@@ -48,9 +52,10 @@ struct GapuLateFbExtra {
     GapuDisplayHead                   *head;
     uint32_t                           headIndex;
     IOBufferMemoryDescriptor          *fallbackBuf;
-    IOLock                            *vblLock;
+    IOSimpleLock                      *vblSpinLock;
     thread_call_t                      vblTimer;
     bool                               stopping;
+    bool                               hwVblActive;
     uint64_t                           lastVblAbs;
     uint64_t                           vblDeltaAbs;
     uintptr_t                          wsaaState;
@@ -137,17 +142,23 @@ GapuLateFbExtra *extraOf(void *self) {
     return reinterpret_cast<GapuLateFbExtra *>(static_cast<uint8_t *>(self) + gExtraOffset);
 }
 
+bool isPhysicalHead(const GapuLateFbExtra *ex) {
+    return ex && ex->head && !ex->head->virtualHead &&
+           ex->controller && ex->controller->isPhysicalDisplayMode() &&
+           ex->controller->getDeviceRecord() != nullptr;
+}
+
 uint32_t alignRowBytes(uint32_t width) {
     uint32_t raw = width * 4u;
     return (raw + (kGapuRowAlign - 1u)) & ~(kGapuRowAlign - 1u);
 }
 
 uint64_t framePeriodNs(uint32_t refreshHz) {
-    uint32_t hz = (refreshHz >= 24u && refreshHz <= 240u) ? refreshHz : 60u;
+    uint32_t hz = (refreshHz >= 24u && refreshHz <= 360u) ? refreshHz : 60u;
     return 1000000000ULL / static_cast<uint64_t>(hz);
 }
 
-const gapu_vfb_mode_t *findModeById(IODisplayModeID modeId) {
+const gapu_vfb_mode_t *findVfbModeById(IODisplayModeID modeId) {
     size_t count = 0;
     const gapu_vfb_mode_t *modes = gapu_vfb_get_modes(&count);
     for (size_t i = 0; i < count; ++i) {
@@ -158,17 +169,29 @@ const gapu_vfb_mode_t *findModeById(IODisplayModeID modeId) {
     return nullptr;
 }
 
-void scheduleNextVblLocked(GapuLateFbExtra *ex) {
-    if (!ex || !ex->vblTimer || ex->stopping) {
+void scheduleNextVblTimer(GapuLateFbExtra *ex) {
+    if (!ex || !ex->vblTimer || !ex->vblSpinLock) {
         return;
     }
     uint64_t nowAbs = 0;
     clock_get_uptime(&nowAbs);
-    if (ex->vblDeltaAbs == 0) {
-        nanoseconds_to_absolutetime(framePeriodNs(ex->head ? ex->head->refreshHz : 60u),
-                                    &ex->vblDeltaAbs);
+    uint64_t deltaAbs = 0;
+    bool shouldArm = false;
+
+    IOSimpleLockLock(ex->vblSpinLock);
+    if (!ex->stopping && !ex->hwVblActive && ex->vblSlot.registered && ex->vblSlot.enabled) {
+        if (ex->vblDeltaAbs == 0) {
+            nanoseconds_to_absolutetime(framePeriodNs(ex->head ? ex->head->refreshHz : 60u),
+                                        &ex->vblDeltaAbs);
+        }
+        deltaAbs  = ex->vblDeltaAbs;
+        shouldArm = true;
     }
-    thread_call_enter_delayed(ex->vblTimer, nowAbs + ex->vblDeltaAbs);
+    IOSimpleLockUnlock(ex->vblSpinLock);
+
+    if (shouldArm) {
+        thread_call_enter_delayed(ex->vblTimer, nowAbs + deltaAbs);
+    }
 }
 
 void vblTimerCallback(thread_call_param_t param0, thread_call_param_t /*param1*/) {
@@ -177,7 +200,7 @@ void vblTimerCallback(thread_call_param_t param0, thread_call_param_t /*param1*/
         return;
     }
     GapuLateFbExtra *ex = extraOf(self);
-    if (!ex || !ex->vblLock) {
+    if (!ex || !ex->vblSpinLock) {
         return;
     }
 
@@ -189,25 +212,23 @@ void vblTimerCallback(thread_call_param_t param0, thread_call_param_t /*param1*/
     uint64_t nowAbs = 0;
     clock_get_uptime(&nowAbs);
 
-    IOLockLock(ex->vblLock);
-    ex->lastVblAbs = nowAbs;
-    if (!ex->stopping && ex->vblSlot.registered && ex->vblSlot.enabled && ex->vblSlot.proc) {
-        proc   = ex->vblSlot.proc;
-        target = ex->vblSlot.target;
-        ref    = ex->vblSlot.ref;
-        rearm  = true;
+    IOSimpleLockLock(ex->vblSpinLock);
+    if (!ex->stopping && !ex->hwVblActive) {
+        ex->lastVblAbs = nowAbs;
+        if (ex->vblSlot.registered && ex->vblSlot.enabled && ex->vblSlot.proc) {
+            proc   = ex->vblSlot.proc;
+            target = ex->vblSlot.target;
+            ref    = ex->vblSlot.ref;
+            rearm  = true;
+        }
     }
-    IOLockUnlock(ex->vblLock);
+    IOSimpleLockUnlock(ex->vblSpinLock);
 
     if (proc) {
         proc(target, ref);
     }
     if (rearm) {
-        IOLockLock(ex->vblLock);
-        if (!ex->stopping && ex->vblSlot.registered && ex->vblSlot.enabled) {
-            scheduleNextVblLocked(ex);
-        }
-        IOLockUnlock(ex->vblLock);
+        scheduleNextVblTimer(ex);
     }
 }
 
@@ -242,11 +263,35 @@ void publishHandshakeProperties(void *self) {
     }
 
     svc->setProperty("VRAM,totalMB", ex->controller->getVramTotalMB(), 32);
-    svc->setProperty(kIOFBGammaCountKey, 256u, 32);
+    svc->setProperty(kIOFBGammaCountKey, GAPU_DCN_GAMMA_ENTRIES, 32);
     svc->setProperty(kIOFBGammaWidthKey, 10u, 32);
     svc->setProperty("IOFBGammaHeaderSize", static_cast<uint64_t>(0), 32);
     svc->setProperty("GarnetAPUHeadIndex", ex->headIndex, 32);
     svc->setProperty(GAPU_PROP_MODE, ex->controller->getModeString());
+
+    // Expose standard macOS display brightness parameter range for Mode 3 eDP panels.
+    if (ex->head->isEdp) {
+        if (OSDictionary *params = OSDictionary::withCapacity(1)) {
+            if (OSDictionary *bright = OSDictionary::withCapacity(3)) {
+                if (OSNumber *nMin = OSNumber::withNumber(static_cast<uint64_t>(0u), 32)) {
+                    bright->setObject("min", nMin);
+                    nMin->release();
+                }
+                if (OSNumber *nMax = OSNumber::withNumber(static_cast<uint64_t>(GAPU_DCN_PWM_LEVEL_MAX), 32)) {
+                    bright->setObject("max", nMax);
+                    nMax->release();
+                }
+                if (OSNumber *nVal = OSNumber::withNumber(static_cast<uint64_t>(ex->head->backlightLevel), 32)) {
+                    bright->setObject("value", nVal);
+                    nVal->release();
+                }
+                params->setObject(kIODisplayBrightnessKey, bright);
+                bright->release();
+            }
+            svc->setProperty(kIODisplayParametersKey, params);
+            params->release();
+        }
+    }
 }
 
 // ---- Late-bound IOFramebuffer virtual method overrides ----
@@ -272,17 +317,29 @@ bool lateFbStart(void *self, IOService *provider) {
         return false;
     }
     publishHandshakeProperties(self);
+    if (isPhysicalHead(ex)) {
+        GapuDcn31::setFbVblSink(ex->headIndex, &GapuFbLateBind::deliverHwVbl, self);
+    }
     auto parentStart = reinterpret_cast<ParentStartFn>(gFbParentVt[kVtableHdrPtrs + gSlotStart]);
-    return parentStart ? parentStart(self, provider) : false;
+    bool ok = parentStart ? parentStart(self, provider) : false;
+    if (!ok && isPhysicalHead(ex)) {
+        GapuDcn31::setFbVblSink(ex->headIndex, nullptr, nullptr);
+    }
+    return ok;
 }
 
 void lateFbStop(void *self, IOService *provider) {
     GapuLateFbExtra *ex = extraOf(self);
-    if (ex && ex->vblLock) {
-        IOLockLock(ex->vblLock);
+    if (ex && isPhysicalHead(ex)) {
+        GapuDcn31::enableHwVbl(*ex->controller->getDeviceRecord(), ex->headIndex, false);
+        GapuDcn31::setFbVblSink(ex->headIndex, nullptr, nullptr);
+    }
+    if (ex && ex->vblSpinLock) {
+        IOSimpleLockLock(ex->vblSpinLock);
         ex->stopping        = true;
+        ex->hwVblActive     = false;
         ex->vblSlot.enabled = false;
-        IOLockUnlock(ex->vblLock);
+        IOSimpleLockUnlock(ex->vblSpinLock);
     }
     if (ex && ex->vblTimer) {
         thread_call_cancel_wait(ex->vblTimer);
@@ -296,14 +353,17 @@ void lateFbStop(void *self, IOService *provider) {
 void lateFbFree(void *self) {
     GapuLateFbExtra *ex = extraOf(self);
     if (ex) {
+        if (ex->head && !ex->head->virtualHead) {
+            GapuDcn31::setFbVblSink(ex->headIndex, nullptr, nullptr);
+        }
         if (ex->vblTimer) {
             thread_call_cancel_wait(ex->vblTimer);
             thread_call_free(ex->vblTimer);
             ex->vblTimer = nullptr;
         }
-        if (ex->vblLock) {
-            IOLockFree(ex->vblLock);
-            ex->vblLock = nullptr;
+        if (ex->vblSpinLock) {
+            IOSimpleLockFree(ex->vblSpinLock);
+            ex->vblSpinLock = nullptr;
         }
         if (ex->fallbackBuf) {
             ex->fallbackBuf->release();
@@ -325,11 +385,11 @@ IOReturn lateFbEnableController(void *self) {
     nanoseconds_to_absolutetime(framePeriodNs(ex->head->refreshHz), &deltaAbs);
     uint64_t nowAbs = 0;
     clock_get_uptime(&nowAbs);
-    if (ex->vblLock) {
-        IOLockLock(ex->vblLock);
+    if (ex->vblSpinLock) {
+        IOSimpleLockLock(ex->vblSpinLock);
         ex->lastVblAbs  = nowAbs;
         ex->vblDeltaAbs = deltaAbs;
-        IOLockUnlock(ex->vblLock);
+        IOSimpleLockUnlock(ex->vblSpinLock);
     }
     publishHandshakeProperties(self);
     return kIOReturnSuccess;
@@ -378,15 +438,30 @@ const char *lateFbGetPixelFormats(void *) {
     return kFormats;
 }
 
-IOItemCount lateFbGetDisplayModeCount(void *) {
+IOItemCount lateFbGetDisplayModeCount(void *self) {
+    GapuLateFbExtra *ex = extraOf(self);
+    if (isPhysicalHead(ex)) {
+        if (const gapu_dcn_edid_info_t *edid = GapuDcn31::getHeadEdidInfo(ex->headIndex)) {
+            return static_cast<IOItemCount>(edid->mode_count);
+        }
+    }
     size_t count = 0;
     (void)gapu_vfb_get_modes(&count);
     return static_cast<IOItemCount>(count);
 }
 
-IOReturn lateFbGetDisplayModes(void *, IODisplayModeID *allDisplayModes) {
+IOReturn lateFbGetDisplayModes(void *self, IODisplayModeID *allDisplayModes) {
     if (!allDisplayModes) {
         return kIOReturnBadArgument;
+    }
+    GapuLateFbExtra *ex = extraOf(self);
+    if (isPhysicalHead(ex)) {
+        if (const gapu_dcn_edid_info_t *edid = GapuDcn31::getHeadEdidInfo(ex->headIndex)) {
+            for (uint32_t i = 0u; i < edid->mode_count; ++i) {
+                allDisplayModes[i] = static_cast<IODisplayModeID>(edid->modes[i].mode_id);
+            }
+            return kIOReturnSuccess;
+        }
     }
     size_t count = 0;
     const gapu_vfb_mode_t *modes = gapu_vfb_get_modes(&count);
@@ -396,11 +471,35 @@ IOReturn lateFbGetDisplayModes(void *, IODisplayModeID *allDisplayModes) {
     return kIOReturnSuccess;
 }
 
-IOReturn lateFbGetInfoForMode(void *, IODisplayModeID mode, IODisplayModeInformation *info) {
+IOReturn lateFbGetInfoForMode(void *self, IODisplayModeID mode, IODisplayModeInformation *info) {
     if (!info) {
         return kIOReturnBadArgument;
     }
-    const gapu_vfb_mode_t *m = findModeById(mode);
+    GapuLateFbExtra *ex = extraOf(self);
+    if (isPhysicalHead(ex)) {
+        const gapu_dcn_mode_entry_t *m = GapuDcn31::findModeById(ex->headIndex, static_cast<uint32_t>(mode));
+        if (!m) {
+            return kIOReturnUnsupportedMode;
+        }
+        memset(info, 0, sizeof(*info));
+        info->nominalWidth  = m->nominal_width;
+        info->nominalHeight = m->nominal_height;
+        info->refreshRate   = static_cast<IOFixed1616>(m->timing.refresh_hz << 16);
+        info->maxDepthIndex = 0;
+        info->flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
+                              kDisplayModeAlwaysShowFlag | kDisplayModeAcceleratorBackedFlag;
+        if (m->is_native) {
+            info->flags |= kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
+        }
+        if (m->hidpi) {
+            info->flags |= kDisplayModeValidForHiResFlag;
+        }
+        info->imageWidth  = ex->head->imageWidthMm ? ex->head->imageWidthMm : 600u;
+        info->imageHeight = ex->head->imageHeightMm ? ex->head->imageHeightMm : 340u;
+        return kIOReturnSuccess;
+    }
+
+    const gapu_vfb_mode_t *m = findVfbModeById(mode);
     if (!m) {
         return kIOReturnUnsupportedMode;
     }
@@ -426,19 +525,33 @@ UInt64 lateFbGetPixelFmtsForMode(void *, IODisplayModeID, IOIndex) {
     return 0;
 }
 
-IOReturn lateFbGetPixelInfo(void *, IODisplayModeID mode, IOIndex depth,
+IOReturn lateFbGetPixelInfo(void *self, IODisplayModeID mode, IOIndex depth,
                             IOPixelAperture aperture, IOPixelInformation *pi) {
     if (!pi || aperture != kIOFBSystemAperture || depth != 0) {
         return kIOReturnBadArgument;
     }
-    const gapu_vfb_mode_t *m = findModeById(mode);
-    if (!m) {
-        return kIOReturnUnsupportedMode;
+    uint32_t w = 0u, h = 0u;
+    GapuLateFbExtra *ex = extraOf(self);
+    if (isPhysicalHead(ex)) {
+        const gapu_dcn_mode_entry_t *m = GapuDcn31::findModeById(ex->headIndex, static_cast<uint32_t>(mode));
+        if (!m) {
+            return kIOReturnUnsupportedMode;
+        }
+        w = m->timing.h_active;
+        h = m->timing.v_active;
+    } else {
+        const gapu_vfb_mode_t *m = findVfbModeById(mode);
+        if (!m) {
+            return kIOReturnUnsupportedMode;
+        }
+        w = m->width;
+        h = m->height;
     }
+
     memset(pi, 0, sizeof(*pi));
-    pi->activeWidth       = m->width;
-    pi->activeHeight      = m->height;
-    pi->bytesPerRow       = alignRowBytes(m->width);
+    pi->activeWidth       = w;
+    pi->activeHeight      = h;
+    pi->bytesPerRow       = alignRowBytes(w);
     pi->bitsPerPixel      = 32;
     pi->pixelType         = kIORGBDirectPixels;
     pi->componentCount    = 3;
@@ -462,40 +575,95 @@ IOReturn lateFbGetCurrentMode(void *self, IODisplayModeID *mode, IOIndex *depth)
 
 IOReturn lateFbSetDisplayMode(void *self, IODisplayModeID mode, IOIndex depth) {
     GapuLateFbExtra *ex = extraOf(self);
-    if (depth != 0 || !ex || !ex->head || !ex->vblLock) {
+    if (depth != 0 || !ex || !ex->head || !ex->vblSpinLock) {
         return kIOReturnBadArgument;
     }
-    const gapu_vfb_mode_t *m = findModeById(mode);
+
+    if (isPhysicalHead(ex)) {
+        const gapu_dcn_mode_entry_t *m = GapuDcn31::findModeById(ex->headIndex, static_cast<uint32_t>(mode));
+        if (!m) {
+            return kIOReturnUnsupportedMode;
+        }
+        IOReturn rc = GapuDcn31::setDisplayMode(*ex->controller->getDeviceRecord(),
+                                                ex->headIndex, *ex->head, *m);
+        if (rc != kIOReturnSuccess) {
+            return rc;
+        }
+        uint64_t deltaAbs = 0;
+        nanoseconds_to_absolutetime(framePeriodNs(m->timing.refresh_hz), &deltaAbs);
+        IOSimpleLockLock(ex->vblSpinLock);
+        ex->head->currentDepth = depth;
+        ex->vblDeltaAbs        = deltaAbs;
+        IOSimpleLockUnlock(ex->vblSpinLock);
+        return kIOReturnSuccess;
+    }
+
+    const gapu_vfb_mode_t *m = findVfbModeById(mode);
     if (!m) {
         return kIOReturnUnsupportedMode;
     }
     uint64_t deltaAbs = 0;
     nanoseconds_to_absolutetime(framePeriodNs(m->refresh_hz), &deltaAbs);
 
-    IOLockLock(ex->vblLock);
+    IOSimpleLockLock(ex->vblSpinLock);
     ex->head->currentModeId = m->id;
     ex->head->currentDepth  = depth;
     ex->head->width         = m->width;
     ex->head->height        = m->height;
     ex->head->refreshHz     = m->refresh_hz;
     ex->vblDeltaAbs         = deltaAbs;
-    IOLockUnlock(ex->vblLock);
+    IOSimpleLockUnlock(ex->vblSpinLock);
     return kIOReturnSuccess;
 }
 
-IOReturn lateFbGetTimingInfo(void *, IODisplayModeID mode, IOTimingInformation *info) {
+IOReturn lateFbGetTimingInfo(void *self, IODisplayModeID mode, IOTimingInformation *info) {
     if (!info) {
         return kIOReturnBadArgument;
-    }
-    const gapu_vfb_mode_t *m = findModeById(mode);
-    if (!m) {
-        return kIOReturnUnsupportedMode;
     }
     memset(info, 0, sizeof(*info));
     info->appleTimingID = kIOTimingIDInvalid;
     info->flags         = kIODetailedTimingValid;
-
     IODetailedTimingInformationV2 &t = info->detailedInfo.v2;
+
+    GapuLateFbExtra *ex = extraOf(self);
+    if (isPhysicalHead(ex)) {
+        const gapu_dcn_mode_entry_t *m = GapuDcn31::findModeById(ex->headIndex, static_cast<uint32_t>(mode));
+        if (!m) {
+            return kIOReturnUnsupportedMode;
+        }
+        const uint64_t pclk = static_cast<uint64_t>(m->timing.pixel_clock_khz) * 1000ULL;
+        t.signalConfig             = kIODigitalSignal;
+        t.pixelClock               = pclk;
+        t.minPixelClock            = pclk;
+        t.maxPixelClock            = pclk;
+        t.horizontalActive         = m->timing.h_active;
+        t.horizontalBlanking       = m->timing.h_front_porch + m->timing.h_sync_width + m->timing.h_back_porch;
+        t.horizontalSyncOffset     = m->timing.h_front_porch;
+        t.horizontalSyncPulseWidth = m->timing.h_sync_width;
+        t.verticalActive           = m->timing.v_active;
+        t.verticalBlanking         = m->timing.v_front_porch + m->timing.v_sync_width + m->timing.v_back_porch;
+        t.verticalSyncOffset       = m->timing.v_front_porch;
+        t.verticalSyncPulseWidth   = m->timing.v_sync_width;
+        t.horizontalSyncConfig     = m->timing.h_sync_positive ? kIOSyncPositivePolarity : 0u;
+        t.verticalSyncConfig       = m->timing.v_sync_positive ? kIOSyncPositivePolarity : 0u;
+        t.numLinks                 = 1u;
+        t.pixelEncoding            = kIOPixelEncodingRGB444;
+        t.bitsPerColorComponent    = (ex->head->bpc == 10u) ? kIOBitsPerColorComponent10
+                                                            : kIOBitsPerColorComponent8;
+        t.colorimetry              = kIOColorimetrysRGB;
+        t.dynamicRange             = kIODynamicRangeSDR;
+        if (m->hidpi) {
+            info->flags       |= kIOScalingInfoValid;
+            t.horizontalScaled = m->nominal_width;
+            t.verticalScaled   = m->nominal_height;
+        }
+        return kIOReturnSuccess;
+    }
+
+    const gapu_vfb_mode_t *m = findVfbModeById(mode);
+    if (!m) {
+        return kIOReturnUnsupportedMode;
+    }
     const uint32_t hBlank = 160u;
     const uint32_t vBlank = 45u;
     const uint64_t pclk   = static_cast<uint64_t>(m->width + hBlank) *
@@ -545,6 +713,15 @@ IOReturn lateFbGetAttribute(void *self, IOSelect attribute, uintptr_t *value) {
     case kGapuAttrAMTR:
         *value = 1u;
         return kIOReturnSuccess;
+    case kGapuAttrBrightness:
+        if (isPhysicalHead(ex) && ex->head->isEdp) {
+            uint32_t lvl = ex->head->backlightLevel;
+            (void)GapuDcn31::getBacklightLevel(*ex->controller->getDeviceRecord(), ex->headIndex, &lvl);
+            ex->head->backlightLevel = lvl;
+            *value = lvl;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
     case kIOHardwareCursorAttribute:
         *value = 0u;
         return kIOReturnSuccess;
@@ -571,7 +748,33 @@ IOReturn lateFbSetAttribute(void *self, IOSelect attribute, uintptr_t value) {
         if (ex) ex->wsaaState = value;
         return kIOReturnSuccess;
     case kGapuAttrAMTR:
+        if (isPhysicalHead(ex)) {
+            uint64_t targetMc = (value > 1u) ? static_cast<uint64_t>(value)
+                                             : ex->head->fbOffset;
+            IOReturn rc = GapuDcn31::commitSurfaceFlip(
+                *ex->controller->getDeviceRecord(),
+                ex->headIndex,
+                targetMc,
+                ex->head->width,
+                ex->head->height,
+                alignRowBytes(ex->head->width));
+            if (rc == kIOReturnSuccess) {
+                ex->head->activeScanoutMcAddr = targetMc;
+            }
+            return rc;
+        }
         return kIOReturnSuccess;
+    case kGapuAttrBrightness:
+        if (isPhysicalHead(ex) && ex->head->isEdp) {
+            uint32_t lvl = static_cast<uint32_t>(value > GAPU_DCN_PWM_LEVEL_MAX ? GAPU_DCN_PWM_LEVEL_MAX : value);
+            IOReturn rc = GapuDcn31::setBacklightLevel(*ex->controller->getDeviceRecord(),
+                                                       ex->headIndex, lvl);
+            if (rc == kIOReturnSuccess) {
+                ex->head->backlightLevel = lvl;
+            }
+            return rc;
+        }
+        return kIOReturnUnsupported;
     case kIOPowerAttribute:
     case kIODriverPowerAttribute:
         if (ex) {
@@ -609,6 +812,8 @@ IOReturn lateFbGetAttrConn(void *self, IOIndex idx, IOSelect attr, uintptr_t *va
         if (value) *value = 1u;
         return kIOReturnSuccess;
     case kConnectionFlags:
+        if (value) *value = ex->head->isEdp ? kIOConnectionBuiltIn : 0u;
+        return kIOReturnSuccess;
     case kConnectionSyncEnable:
         if (value) *value = 0u;
         return kIOReturnSuccess;
@@ -618,6 +823,19 @@ IOReturn lateFbGetAttrConn(void *self, IOIndex idx, IOSelect attr, uintptr_t *va
     case kConnectionColorDepthsSupported:
         if (value) *value = kIODisplayRGBColorComponentBits8 | kIODisplayRGBColorComponentBits10;
         return kIOReturnSuccess;
+    case kConnectionEnableAudio:
+    case kConnectionAudioStreaming:
+        if (value) *value = ex->head->audioCapable ? 1u : 0u;
+        return kIOReturnSuccess;
+    case kGapuAttrBrightness:
+        if (isPhysicalHead(ex) && ex->head->isEdp) {
+            uint32_t lvl = ex->head->backlightLevel;
+            (void)GapuDcn31::getBacklightLevel(*ex->controller->getDeviceRecord(), ex->headIndex, &lvl);
+            ex->head->backlightLevel = lvl;
+            if (value) *value = lvl;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
     default: {
         auto fn = reinterpret_cast<ParentGetAttrCnFn>(gFbParentVt[kVtableHdrPtrs + gSlotGetAttrConn]);
         return fn ? fn(self, idx, attr, value) : kIOReturnUnsupported;
@@ -636,7 +854,19 @@ IOReturn lateFbSetAttrConn(void *self, IOIndex idx, IOSelect attr, uintptr_t val
         return kIOReturnSuccess;
     case kConnectionSyncEnable:
     case kConnectionPower:
+    case kConnectionEnableAudio:
         return kIOReturnSuccess;
+    case kGapuAttrBrightness:
+        if (isPhysicalHead(ex) && ex->head->isEdp) {
+            uint32_t lvl = static_cast<uint32_t>(value > GAPU_DCN_PWM_LEVEL_MAX ? GAPU_DCN_PWM_LEVEL_MAX : value);
+            IOReturn rc = GapuDcn31::setBacklightLevel(*ex->controller->getDeviceRecord(),
+                                                       ex->headIndex, lvl);
+            if (rc == kIOReturnSuccess) {
+                ex->head->backlightLevel = lvl;
+            }
+            return rc;
+        }
+        return kIOReturnUnsupported;
     default: {
         auto fn = reinterpret_cast<ParentSetAttrCnFn>(gFbParentVt[kVtableHdrPtrs + gSlotSetAttrConn]);
         return fn ? fn(self, idx, attr, value) : kIOReturnUnsupported;
@@ -655,29 +885,41 @@ IOReturn lateFbGetDDCBlock(void *self, IOIndex idx, UInt32 blockNumber, IOSelect
     if (idx != 0 || !ex || !ex->head || !data || !length) {
         return kIOReturnBadArgument;
     }
-    if (blockType != kIODDCBlockTypeEDID || blockNumber != 1u) {
+    if (blockType != kIODDCBlockTypeEDID) {
+        return kIOReturnUnsupported;
+    }
+    const uint32_t maxBlocks = ex->head->edidBlockCount > 0u ? ex->head->edidBlockCount : 1u;
+    if (blockNumber < 1u || blockNumber > maxBlocks || blockNumber > 2u) {
         return kIOReturnUnsupported;
     }
     if (*length < GAPU_EDID_BLOCK_SIZE) {
         return kIOReturnNoSpace;
     }
-    memcpy(data, ex->head->edid, GAPU_EDID_BLOCK_SIZE);
+    const uint8_t *src = (blockNumber == 1u) ? ex->head->edid : ex->head->edidExt;
+    memcpy(data, src, GAPU_EDID_BLOCK_SIZE);
     *length = GAPU_EDID_BLOCK_SIZE;
     return kIOReturnSuccess;
 }
 
-IOReturn lateFbSetGamma4(void *, UInt32, UInt32, UInt32, void *) {
+IOReturn lateFbSetGamma4(void *self, UInt32 channelCount, UInt32 dataCount,
+                         UInt32 dataWidth, void *data) {
+    GapuLateFbExtra *ex = extraOf(self);
+    if (isPhysicalHead(ex)) {
+        return GapuDcn31::setGammaTable(*ex->controller->getDeviceRecord(),
+                                        ex->headIndex, channelCount, dataCount, dataWidth, data);
+    }
     return kIOReturnSuccess;
 }
 
-IOReturn lateFbSetGamma5(void *, UInt32, UInt32, UInt32, void *, bool) {
-    return kIOReturnSuccess;
+IOReturn lateFbSetGamma5(void *self, UInt32 channelCount, UInt32 dataCount,
+                         UInt32 dataWidth, void *data, bool /*syncToVBL*/) {
+    return lateFbSetGamma4(self, channelCount, dataCount, dataWidth, data);
 }
 
 IOReturn lateFbRegisterIrq(void *self, IOSelect type, IOFBInterruptProc proc,
                            OSObject *target, void *ref, void **interruptRef) {
     GapuLateFbExtra *ex = extraOf(self);
-    if (!proc || !interruptRef || !ex || !ex->vblLock) {
+    if (!proc || !interruptRef || !ex || !ex->vblSpinLock) {
         return kIOReturnBadArgument;
     }
     GapuIrqSlot *slot = nullptr;
@@ -685,36 +927,53 @@ IOReturn lateFbRegisterIrq(void *self, IOSelect type, IOFBInterruptProc proc,
     else if (type == kIOFBConnectInterruptType) slot = &ex->connectSlot;
     else return kIOReturnUnsupported;
 
-    IOLockLock(ex->vblLock);
+    bool useHwVbl = false;
+    if (slot == &ex->vblSlot && isPhysicalHead(ex)) {
+        useHwVbl = GapuDcn31::enableHwVbl(*ex->controller->getDeviceRecord(), ex->headIndex, true);
+    }
+
+    IOSimpleLockLock(ex->vblSpinLock);
     slot->proc       = proc;
     slot->target     = target;
     slot->ref        = ref;
     slot->registered = true;
     slot->enabled    = true;
-    *interruptRef    = slot;
-    if (slot == &ex->vblSlot && !ex->stopping) {
-        scheduleNextVblLocked(ex);
+    if (slot == &ex->vblSlot) {
+        ex->hwVblActive = useHwVbl;
     }
-    IOLockUnlock(ex->vblLock);
+    *interruptRef = slot;
+    IOSimpleLockUnlock(ex->vblSpinLock);
+
+    if (slot == &ex->vblSlot && !useHwVbl) {
+        scheduleNextVblTimer(ex);
+    }
     return kIOReturnSuccess;
 }
 
 IOReturn lateFbUnregisterIrq(void *self, void *interruptRef) {
     GapuLateFbExtra *ex = extraOf(self);
-    if (!interruptRef || !ex || !ex->vblLock) {
+    if (!interruptRef || !ex || !ex->vblSpinLock) {
         return kIOReturnBadArgument;
     }
     auto *slot = static_cast<GapuIrqSlot *>(interruptRef);
     if (slot != &ex->vblSlot && slot != &ex->connectSlot) {
         return kIOReturnBadArgument;
     }
-    IOLockLock(ex->vblLock);
+    if (slot == &ex->vblSlot && isPhysicalHead(ex)) {
+        GapuDcn31::enableHwVbl(*ex->controller->getDeviceRecord(), ex->headIndex, false);
+    }
+
+    IOSimpleLockLock(ex->vblSpinLock);
     slot->enabled    = false;
     slot->registered = false;
     slot->proc       = nullptr;
     slot->target     = nullptr;
     slot->ref        = nullptr;
-    IOLockUnlock(ex->vblLock);
+    if (slot == &ex->vblSlot) {
+        ex->hwVblActive = false;
+    }
+    IOSimpleLockUnlock(ex->vblSpinLock);
+
     if (slot == &ex->vblSlot && ex->vblTimer) {
         thread_call_cancel(ex->vblTimer);
     }
@@ -723,7 +982,7 @@ IOReturn lateFbUnregisterIrq(void *self, void *interruptRef) {
 
 IOReturn lateFbSetIrqState(void *self, void *interruptRef, UInt32 state) {
     GapuLateFbExtra *ex = extraOf(self);
-    if (!interruptRef || !ex || !ex->vblLock) {
+    if (!interruptRef || !ex || !ex->vblSpinLock) {
         return kIOReturnBadArgument;
     }
     auto *slot = static_cast<GapuIrqSlot *>(interruptRef);
@@ -731,27 +990,37 @@ IOReturn lateFbSetIrqState(void *self, void *interruptRef, UInt32 state) {
         return kIOReturnBadArgument;
     }
     const bool enable = (state != kDisabledInterruptState);
-    IOLockLock(ex->vblLock);
-    slot->enabled = enable && slot->registered && !ex->stopping;
-    if (slot == &ex->vblSlot && slot->enabled) {
-        scheduleNextVblLocked(ex);
+    bool useHwVbl = false;
+    if (slot == &ex->vblSlot && isPhysicalHead(ex)) {
+        useHwVbl = GapuDcn31::enableHwVbl(*ex->controller->getDeviceRecord(), ex->headIndex, enable);
     }
-    IOLockUnlock(ex->vblLock);
-    if (slot == &ex->vblSlot && !enable && ex->vblTimer) {
-        thread_call_cancel(ex->vblTimer);
+
+    IOSimpleLockLock(ex->vblSpinLock);
+    slot->enabled = enable && slot->registered && !ex->stopping;
+    if (slot == &ex->vblSlot) {
+        ex->hwVblActive = enable && useHwVbl;
+    }
+    IOSimpleLockUnlock(ex->vblSpinLock);
+
+    if (slot == &ex->vblSlot) {
+        if (enable && !useHwVbl) {
+            scheduleNextVblTimer(ex);
+        } else if (ex->vblTimer) {
+            thread_call_cancel(ex->vblTimer);
+        }
     }
     return kIOReturnSuccess;
 }
 
 void lateFbGetVBLTime(void *self, AbsoluteTime *time, AbsoluteTime *delta) {
     GapuLateFbExtra *ex = extraOf(self);
-    if (!ex || !ex->vblLock) {
+    if (!ex || !ex->vblSpinLock) {
         return;
     }
-    IOLockLock(ex->vblLock);
+    IOSimpleLockLock(ex->vblSpinLock);
     uint64_t last = ex->lastVblAbs;
     uint64_t step = ex->vblDeltaAbs;
-    IOLockUnlock(ex->vblLock);
+    IOSimpleLockUnlock(ex->vblSpinLock);
     if (time)  *time  = *reinterpret_cast<AbsoluteTime *>(&last);
     if (delta) *delta = *reinterpret_cast<AbsoluteTime *>(&step);
 }
@@ -1007,39 +1276,39 @@ bool onIOGraphicsLoaded(KernelPatcher &patcher, size_t ioGfxIndex) {
     auto patchSlot = [&](uint32_t slot, auto fnPtr) {
         gFbLeafVt[kVtableHdrPtrs + slot] = reinterpret_cast<uintptr_t>(fnPtr);
     };
-    patchSlot(0u,             &lateFbD1);
-    patchSlot(1u,             &lateFbD0);
-    patchSlot(sGetMeta,       &lateFbGetMetaClass);
-    patchSlot(gSlotStart,     &lateFbStart);
-    patchSlot(gSlotStop,      &lateFbStop);
-    patchSlot(gSlotFree,      &lateFbFree);
-    patchSlot(sEnable,        &lateFbEnableController);
-    patchSlot(sGetAperture,   &lateFbGetApertureRange);
-    patchSlot(sGetVram,       &lateFbGetVRAMRange);
-    patchSlot(sGetPixFmts,    &lateFbGetPixelFormats);
-    patchSlot(sGetModeCnt,    &lateFbGetDisplayModeCount);
-    patchSlot(sGetModes,      &lateFbGetDisplayModes);
-    patchSlot(sGetModeInfo,   &lateFbGetInfoForMode);
-    patchSlot(sGetPixForMode, &lateFbGetPixelFmtsForMode);
-    patchSlot(sGetPixInfo,    &lateFbGetPixelInfo);
-    patchSlot(sGetCurMode,    &lateFbGetCurrentMode);
-    patchSlot(sSetMode,       &lateFbSetDisplayMode);
-    patchSlot(sGetStartMode,  &lateFbGetCurrentMode);
-    patchSlot(sSetStartMode,  &lateFbSetDisplayMode);
-    patchSlot(sGetTiming,     &lateFbGetTimingInfo);
-    patchSlot(sGetConnCnt,    &lateFbGetConnectionCount);
-    patchSlot(gSlotGetAttr,   &lateFbGetAttribute);
-    patchSlot(gSlotSetAttr,   &lateFbSetAttribute);
+    patchSlot(0u,               &lateFbD1);
+    patchSlot(1u,               &lateFbD0);
+    patchSlot(sGetMeta,         &lateFbGetMetaClass);
+    patchSlot(gSlotStart,       &lateFbStart);
+    patchSlot(gSlotStop,        &lateFbStop);
+    patchSlot(gSlotFree,        &lateFbFree);
+    patchSlot(sEnable,          &lateFbEnableController);
+    patchSlot(sGetAperture,     &lateFbGetApertureRange);
+    patchSlot(sGetVram,         &lateFbGetVRAMRange);
+    patchSlot(sGetPixFmts,      &lateFbGetPixelFormats);
+    patchSlot(sGetModeCnt,      &lateFbGetDisplayModeCount);
+    patchSlot(sGetModes,        &lateFbGetDisplayModes);
+    patchSlot(sGetModeInfo,     &lateFbGetInfoForMode);
+    patchSlot(sGetPixForMode,   &lateFbGetPixelFmtsForMode);
+    patchSlot(sGetPixInfo,      &lateFbGetPixelInfo);
+    patchSlot(sGetCurMode,      &lateFbGetCurrentMode);
+    patchSlot(sSetMode,         &lateFbSetDisplayMode);
+    patchSlot(sGetStartMode,    &lateFbGetCurrentMode);
+    patchSlot(sSetStartMode,    &lateFbSetDisplayMode);
+    patchSlot(sGetTiming,       &lateFbGetTimingInfo);
+    patchSlot(sGetConnCnt,      &lateFbGetConnectionCount);
+    patchSlot(gSlotGetAttr,     &lateFbGetAttribute);
+    patchSlot(gSlotSetAttr,     &lateFbSetAttribute);
     patchSlot(gSlotGetAttrConn, &lateFbGetAttrConn);
     patchSlot(gSlotSetAttrConn, &lateFbSetAttrConn);
-    patchSlot(sHasDdc,        &lateFbHasDDCConnect);
-    patchSlot(sGetDdc,        &lateFbGetDDCBlock);
-    patchSlot(sGamma4,        &lateFbSetGamma4);
-    patchSlot(sGamma5,        &lateFbSetGamma5);
-    patchSlot(sRegIrq,        &lateFbRegisterIrq);
-    patchSlot(sUnregIrq,      &lateFbUnregisterIrq);
-    patchSlot(sSetIrqSt,      &lateFbSetIrqState);
-    patchSlot(sGetVbl,        &lateFbGetVBLTime);
+    patchSlot(sHasDdc,          &lateFbHasDDCConnect);
+    patchSlot(sGetDdc,          &lateFbGetDDCBlock);
+    patchSlot(sGamma4,          &lateFbSetGamma4);
+    patchSlot(sGamma5,          &lateFbSetGamma5);
+    patchSlot(sRegIrq,          &lateFbRegisterIrq);
+    patchSlot(sUnregIrq,        &lateFbUnregisterIrq);
+    patchSlot(sSetIrqSt,        &lateFbSetIrqState);
+    patchSlot(sGetVbl,          &lateFbGetVBLTime);
 
     gFbParentVt      = liveVt;
     gFbParentC2      = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(c2Addr));
@@ -1084,6 +1353,36 @@ bool isArmed() {
     return __atomic_load_n(&gArmed, __ATOMIC_ACQUIRE);
 }
 
+void deliverHwVbl(uint32_t /*headIndex*/, void *fbSelf) {
+    if (!fbSelf) {
+        return;
+    }
+    GapuLateFbExtra *ex = extraOf(fbSelf);
+    if (!ex || !ex->vblSpinLock) {
+        return;
+    }
+
+    IOFBInterruptProc proc   = nullptr;
+    OSObject         *target = nullptr;
+    void             *ref    = nullptr;
+
+    uint64_t nowAbs = 0;
+    clock_get_uptime(&nowAbs);
+
+    IOSimpleLockLock(ex->vblSpinLock);
+    ex->lastVblAbs = nowAbs;
+    if (!ex->stopping && ex->vblSlot.registered && ex->vblSlot.enabled && ex->vblSlot.proc) {
+        proc   = ex->vblSlot.proc;
+        target = ex->vblSlot.target;
+        ref    = ex->vblSlot.ref;
+    }
+    IOSimpleLockUnlock(ex->vblSpinLock);
+
+    if (proc) {
+        proc(target, ref);
+    }
+}
+
 IOService *createFramebufferForHead(AMDGarnetAPUBootDisplayController *controller,
                                     uint32_t                           headIndex) {
     if (!controller || !isArmed() || !gFbLeafMeta) {
@@ -1112,15 +1411,15 @@ IOService *createFramebufferForHead(AMDGarnetAPUBootDisplayController *controlle
     ex->connectSlot.type = kIOFBConnectInterruptType;
     ex->wsaaState        = kIOWSAA_Unaccelerated;
     ex->powerState       = 1;
-    ex->vblLock          = IOLockAlloc();
-    if (!ex->vblLock) {
+    ex->vblSpinLock      = IOSimpleLockAlloc();
+    if (!ex->vblSpinLock) {
         svc->release();
         return nullptr;
     }
     ex->vblTimer = thread_call_allocate(&vblTimerCallback, svc);
     if (!ex->vblTimer) {
-        IOLockFree(ex->vblLock);
-        ex->vblLock = nullptr;
+        IOSimpleLockFree(ex->vblSpinLock);
+        ex->vblSpinLock = nullptr;
         svc->release();
         return nullptr;
     }

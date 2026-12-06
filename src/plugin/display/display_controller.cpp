@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include "display/display_controller.hpp"
+#include "display/dcn31.hpp"
+#include "display/dcn31_adv.hpp"
 #include "display/fb_latebind.hpp"
 
 #include "gapu_contract.h"
 #include "gapu_mem_policy.h"
 #include "mode_policy.hpp"
+#include "pci_owner.hpp"
 
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -20,6 +25,20 @@ OSDefineMetaClassAndStructors(AMDGarnetAPUBootDisplayController, IOService);
 namespace {
 
 constexpr uint32_t kLateBindWaitMs = 15000u;
+
+enum GapuDisplayPowerOrdinal : unsigned long {
+    kGapuDisplayPowerOff = 0ul,
+    kGapuDisplayPowerOn  = 1ul,
+    kGapuDisplayPowerCnt = 2ul,
+};
+
+IOPMPowerState gDisplayPowerStates[kGapuDisplayPowerCnt] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn,
+      0, 0, 0, 0, 0, 0, 0, 0 },
+};
+
+AMDGarnetAPUBootDisplayController::UserClientFactoryFn gUserClientFactory = nullptr;
 
 bool readModeString(IOService *provider, char *outBuf, size_t outCap) {
     if (!provider || !outBuf || outCap < 2) {
@@ -40,6 +59,10 @@ bool readModeString(IOService *provider, char *outBuf, size_t outCap) {
 }
 
 } // namespace
+
+void AMDGarnetAPUBootDisplayController::registerUserClientFactory(UserClientFactoryFn fn) {
+    __atomic_store_n(&gUserClientFactory, fn, __ATOMIC_RELEASE);
+}
 
 IOService *AMDGarnetAPUBootDisplayController::probe(IOService *provider, SInt32 *score) {
     if (GapuModePolicy::config().noBootKcFb || GapuModePolicy::config().bootArgOff ||
@@ -77,11 +100,59 @@ IOService *AMDGarnetAPUBootDisplayController::probe(IOService *provider, SInt32 
     return this;
 }
 
+void AMDGarnetAPUBootDisplayController::initPowerManagement(IOService *provider) {
+    if (pmRegistered_ || checkKernelArgument("-gapunopm") || !provider) {
+        return;
+    }
+    PMinit();
+    provider->joinPMtree(this);
+    if (registerPowerDriver(this, gDisplayPowerStates, kGapuDisplayPowerCnt) == kIOReturnSuccess) {
+        pmRegistered_  = true;
+        curPowerState_ = kGapuDisplayPowerOn;
+    } else {
+        PMstop();
+    }
+}
+
+void AMDGarnetAPUBootDisplayController::initVirtualHeadFallback(uint64_t fbOffset, uint32_t fbSize) {
+    memset(heads_, 0, sizeof(heads_));
+    physicalMode_ = false;
+    headCount_    = 1u;
+
+    size_t modeCount = 0;
+    const gapu_vfb_mode_t *modes = gapu_vfb_get_modes(&modeCount);
+    const gapu_vfb_mode_t *defMode = (modes && modeCount > 0) ? &modes[0] : nullptr;
+
+    GapuDisplayHead &h = heads_[0];
+    h.headIndex      = 0u;
+    h.active         = true;
+    h.online         = true;
+    h.virtualHead    = true;
+    h.currentModeId  = defMode ? defMode->id : 1u;
+    h.currentDepth   = 0;
+    h.width          = defMode ? defMode->width : 1920u;
+    h.height         = defMode ? defMode->height : 1080u;
+    h.refreshHz      = defMode ? defMode->refresh_hz : 60u;
+    h.fbOffset       = fbOffset;
+    h.fbSize         = fbSize;
+    h.edidBlockCount = 1u;
+    h.portType       = kGapuPortVirtual;
+    h.linkRateCode   = 0x14u;
+    h.laneCount      = 4u;
+    h.bpc            = 8u;
+    h.imageWidthMm   = 600u;
+    h.imageHeightMm  = 340u;
+    gapu_edid_build_vfb(h.edid, 0u);
+}
+
 bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
     memset(modelName_, 0, sizeof(modelName_));
     memset(modeStr_, 0, sizeof(modeStr_));
     memset(heads_, 0, sizeof(heads_));
     memset(framebuffers_, 0, sizeof(framebuffers_));
+    physicalMode_  = false;
+    pmRegistered_  = false;
+    curPowerState_ = kGapuDisplayPowerOn;
 
     if (!super::start(provider)) {
         return false;
@@ -91,6 +162,7 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
     if (!pciDevice_) {
         return false;
     }
+    devRec_ = GapuPciOwner::findByPci(pciDevice_);
 
     if (!readModeString(pciDevice_, modeStr_, sizeof(modeStr_))) {
         snprintf(modeStr_, sizeof(modeStr_), "%s", GAPU_MODE_STR_VFB);
@@ -111,6 +183,7 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
         setProperty(GAPU_PROP_MODE, modeStr_);
         setProperty("GarnetAPUHeads", headCount_, 32);
         setProperty("GarnetAPUBootKCLateBind", kOSBooleanTrue);
+        initPowerManagement(provider);
         registerService();
         IOLog("GarnetAPU: BootDisplayController started mode=headless heads=0\n");
         SYSLOG("gapu", "[bootkc-fb] started Full-SIP headless peer (0 display heads)");
@@ -147,7 +220,7 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
 
     uint64_t bar0Len = bar0Mem_ ? static_cast<uint64_t>(bar0Mem_->getLength()) : (512ULL * 1024ULL * 1024ULL);
     vramTotalMB_ = static_cast<uint32_t>(bar0Len >> 20);
-    if (vramTotalMB_ == 0) {
+    if (vramTotalMB_ == 0u) {
         vramTotalMB_ = 512u;
     }
 
@@ -157,7 +230,7 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
     uint32_t fbSize   = memPlan.fb_size_bytes ? memPlan.fb_size_bytes : (4u * 1024u * 1024u);
     if (bar0Len <= fbOffset + fbSize) {
         if (bar0Len > fbOffset) {
-            uint64_t avail = (bar0Len - fbOffset) & ~(uint64_t)(GAPU_FB_OFFSET_ALIGN_BYTES - 1u);
+            uint64_t avail = (bar0Len - fbOffset) & ~static_cast<uint64_t>(GAPU_FB_OFFSET_ALIGN_BYTES - 1u);
             fbSize = avail > 0 ? static_cast<uint32_t>(avail) : (4u * 1024u * 1024u);
         } else {
             fbOffset = 0u;
@@ -165,34 +238,46 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
         }
     }
 
-    headCount_ = 1u;
-    size_t modeCount = 0;
-    const gapu_vfb_mode_t *modes = gapu_vfb_get_modes(&modeCount);
-    const gapu_vfb_mode_t *defMode = (modes && modeCount > 0) ? &modes[0] : nullptr;
-
-    for (uint32_t i = 0; i < headCount_; ++i) {
-        GapuDisplayHead &h = heads_[i];
-        h.headIndex     = i;
-        h.active        = true;
-        h.online        = true;
-        h.virtualHead   = (strcmp(modeStr_, GAPU_MODE_STR_VFB) == 0);
-        h.currentModeId = defMode ? defMode->id : 1u;
-        h.currentDepth  = 0;
-        h.width         = defMode ? defMode->width : 1920u;
-        h.height        = defMode ? defMode->height : 1080u;
-        h.refreshHz     = defMode ? defMode->refresh_hz : 60u;
-        h.fbOffset      = fbOffset + static_cast<uint64_t>(i) * fbSize;
-        h.fbSize        = fbSize;
-        gapu_edid_build_vfb(h.edid, static_cast<uint8_t>(i));
+    const bool reqDisplay = (strcmp(modeStr_, GAPU_MODE_STR_DISPLAY) == 0);
+    if (reqDisplay && devRec_ != nullptr) {
+        uint32_t physCount = 0u;
+        if (GapuDcn31::probeHeads(*devRec_, heads_, &physCount) && physCount > 0u) {
+            physicalMode_ = true;
+            headCount_    = physCount > GAPU_DCN_MAX_HEADS ? GAPU_DCN_MAX_HEADS : physCount;
+            // Carve per-head lower-UMA scanout aperture ranges inside BAR0.
+            const uint32_t perHeadSz = (headCount_ > 1u && bar0Len <= fbOffset + static_cast<uint64_t>(fbSize) * headCount_)
+                ? ((fbSize / headCount_) & ~(GAPU_FB_OFFSET_ALIGN_BYTES - 1u))
+                : fbSize;
+            const uint32_t effectiveSz = perHeadSz ? perHeadSz : fbSize;
+            for (uint32_t i = 0u; i < headCount_; ++i) {
+                heads_[i].fbOffset = fbOffset + static_cast<uint64_t>(i) * effectiveSz;
+                heads_[i].fbSize   = effectiveSz;
+            }
+        } else {
+            // S4 fail-closed: 0 active physical DCN sinks -> drop cleanly to Mode 2 vfb.
+            SYSLOG("gapu", "[bootkc-fb] Mode 3 display found 0 active physical heads — failing closed to Mode 2 vfb");
+            snprintf(modeStr_, sizeof(modeStr_), "%s", GAPU_MODE_STR_VFB);
+            initVirtualHeadFallback(fbOffset, fbSize);
+        }
+    } else {
+        if (reqDisplay) {
+            SYSLOG("gapu", "[bootkc-fb] Mode 3 display missing owned GapuDeviceRecord — failing closed to Mode 2 vfb");
+            snprintf(modeStr_, sizeof(modeStr_), "%s", GAPU_MODE_STR_VFB);
+        }
+        initVirtualHeadFallback(fbOffset, fbSize);
     }
 
     agdc_.init(heads_, headCount_, realDeviceId_);
     setProperty(GAPU_PROP_MODE, modeStr_);
     setProperty("GarnetAPUHeads", headCount_, 32);
     setProperty("GarnetAPUBootKCLateBind", kOSBooleanTrue);
+    setProperty("GarnetAPUPhysicalDisplay", physicalMode_ ? kOSBooleanTrue : kOSBooleanFalse);
+    if (physicalMode_) {
+        setProperty("GarnetAPUDcnAdv", GapuDcn31Adv::isEnabled() ? kOSBooleanTrue : kOSBooleanFalse);
+    }
 
-    uint32_t startedHeads = 0;
-    for (uint32_t i = 0; i < headCount_; ++i) {
+    uint32_t startedHeads = 0u;
+    for (uint32_t i = 0u; i < headCount_; ++i) {
         IOService *fb = GapuFbLateBind::createFramebufferForHead(this, i);
         if (!fb) {
             continue;
@@ -211,21 +296,35 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
         startedHeads++;
     }
 
-    if (startedHeads == 0) {
-        SYSLOG("gapu", "[bootkc-fb] failed to start any late-bound framebuffer head");
-        stop(provider);
-        return false;
+    if (startedHeads == 0u) {
+        if (physicalMode_ && devRec_) {
+            GapuDcn31::shutdownForDevice(*devRec_);
+            physicalMode_ = false;
+        }
+        // Fail closed to headless peer if framebuffer head bring-up failed so AMDRadeonX6000 is unblocked.
+        SYSLOG("gapu", "[bootkc-fb] 0 framebuffer heads started — failing closed to headless peer");
+        headCount_ = 0u;
+        snprintf(modeStr_, sizeof(modeStr_), "%s", GAPU_MODE_STR_HEADLESS);
+        agdc_.init(heads_, 0u, realDeviceId_);
+        setProperty(GAPU_PROP_MODE, modeStr_);
+        setProperty("GarnetAPUHeads", headCount_, 32);
+        setProperty("GarnetAPUPhysicalDisplay", kOSBooleanFalse);
     }
 
+    initPowerManagement(provider);
     registerService();
-    SYSLOG("gapu", "[bootkc-fb] started Full-SIP mode=%s heads=%u bar0=%uMB fbOffset=0x%llx fbSize=0x%x",
-           modeStr_, startedHeads, vramTotalMB_,
-           static_cast<unsigned long long>(fbOffset), fbSize);
+    SYSLOG("gapu", "[bootkc-fb] started Full-SIP mode=%s phys=%d heads=%u bar0=%uMB fbOffset=0x%llx fbSize=0x%x pm=%d",
+           modeStr_, physicalMode_ ? 1 : 0, startedHeads, vramTotalMB_,
+           static_cast<unsigned long long>(fbOffset), fbSize, pmRegistered_ ? 1 : 0);
     return true;
 }
 
 void AMDGarnetAPUBootDisplayController::stop(IOService *provider) {
-    for (uint32_t i = 0; i < kGapuMaxDisplayHeads; ++i) {
+    if (pmRegistered_) {
+        PMstop();
+        pmRegistered_ = false;
+    }
+    for (uint32_t i = 0u; i < kGapuMaxDisplayHeads; ++i) {
         if (framebuffers_[i]) {
             framebuffers_[i]->terminate(kIOServiceRequired);
             framebuffers_[i]->detach(this);
@@ -233,10 +332,15 @@ void AMDGarnetAPUBootDisplayController::stop(IOService *provider) {
             framebuffers_[i] = nullptr;
         }
     }
+    if (physicalMode_ && devRec_) {
+        GapuDcn31::shutdownForDevice(*devRec_);
+        physicalMode_ = false;
+    }
     if (bar0Mem_) {
         bar0Mem_->release();
         bar0Mem_ = nullptr;
     }
+    devRec_    = nullptr;
     pciDevice_ = nullptr;
     super::stop(provider);
 }
@@ -247,6 +351,45 @@ void AMDGarnetAPUBootDisplayController::free() {
         bar0Mem_ = nullptr;
     }
     super::free();
+}
+
+IOReturn AMDGarnetAPUBootDisplayController::setPowerState(unsigned long powerStateOrdinal,
+                                                          IOService * /*whatDevice*/) {
+    if (powerStateOrdinal >= kGapuDisplayPowerCnt) {
+        return kIOPMNoSuchState;
+    }
+    if (powerStateOrdinal == curPowerState_) {
+        return kIOPMAckImplied;
+    }
+
+    // S12: strictly scoped to Mode 3 display OTG/HUBP/PWM save/restore; NEVER touches IH 5.2!
+    if (physicalMode_ && devRec_) {
+        if (powerStateOrdinal == kGapuDisplayPowerOff) {
+            GapuDcn31::saveDisplayState(*devRec_);
+            SYSLOG("gapu", "[bootkc-pm] saved Mode 3 DCN OTG/HUBP state for display sleep");
+        } else {
+            GapuDcn31::restoreDisplayState(*devRec_);
+            SYSLOG("gapu", "[bootkc-pm] restored Mode 3 DCN OTG/HUBP state on display wake");
+        }
+    }
+
+    curPowerState_ = powerStateOrdinal;
+    return kIOPMAckImplied;
+}
+
+IOReturn AMDGarnetAPUBootDisplayController::newUserClient(task_t        owningTask,
+                                                          void         *securityID,
+                                                          UInt32        type,
+                                                          OSDictionary *properties,
+                                                          IOUserClient **handler) {
+    auto factory = __atomic_load_n(&gUserClientFactory, __ATOMIC_ACQUIRE);
+    if (factory != nullptr) {
+        IOReturn rc = factory(this, owningTask, securityID, type, properties, handler);
+        if (rc != kIOReturnUnsupported) {
+            return rc;
+        }
+    }
+    return super::newUserClient(owningTask, securityID, type, properties, handler);
 }
 
 GapuDisplayHead *AMDGarnetAPUBootDisplayController::getHead(uint32_t headIndex) {

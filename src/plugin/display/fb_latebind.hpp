@@ -28,6 +28,9 @@ bool isArmed();
 IOService *createFramebufferForHead(AMDGarnetAPUBootDisplayController *controller,
                                     uint32_t                           headIndex);
 
+// Forward a Mode 3 hardware VBL interrupt to the registered framebuffer head.
+void deliverHwVbl(uint32_t headIndex, void *fbSelf);
+
 } // namespace GapuFbLateBind
 
 #endif // GARNETAPU_DISPLAY_FB_LATEBIND_HPP
