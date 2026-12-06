@@ -95,6 +95,7 @@ bool               gSettled          = false;
 bool               gArmed            = false;
 thread_call_t      gRegCall          = nullptr;
 uint32_t           gPendingSlots     = 0u;
+uint32_t           gRegRetries       = 0u;
 
 const OSMetaClass *gFbParentMeta     = nullptr;
 const uintptr_t   *gFbParentVt       = nullptr;
@@ -817,15 +818,40 @@ bool verifySlotAnchor(KernelPatcher &patcher, size_t ioGfxIdx, const char *sym,
 }
 
 void lateBindRegisterCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
+    if (gSettled || gFbLeafMeta) {
+        return;
+    }
     if (lookupMetaClass("AMDGarnetAPUFramebuffer") != nullptr) {
         SYSLOG("gapu", "[fb-latebind] AMDGarnetAPUFramebuffer already registered — standing down");
         notifySettled(false);
         return;
     }
-    if (!gFbParentMeta || gInstanceBytes == 0u) {
+
+    const OSMetaClass *liveFbMeta = lookupMetaClass("IOFramebuffer");
+    if (!liveFbMeta) {
+        if (gRegRetries < 40u && gRegCall) {
+            gRegRetries++;
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(gRegCall, deadline);
+            return;
+        }
+        SYSLOG("gapu", "[fb-latebind] IOFramebuffer OSMetaClass not registered after retries");
         notifySettled(false);
         return;
     }
+
+    const uint32_t parentSz = liveFbMeta->getClassSize();
+    if (parentSz < 0x100u || parentSz > 0x1000u) {
+        SYSLOG("gapu", "[fb-latebind] unexpected IOFramebuffer class size 0x%x", parentSz);
+        notifySettled(false);
+        return;
+    }
+
+    gFbParentMeta    = liveFbMeta;
+    gFbParentClassSz = parentSz;
+    gExtraOffset     = (parentSz + 15u) & ~15u;
+    gInstanceBytes   = gExtraOffset + static_cast<uint32_t>(sizeof(GapuLateFbExtra));
 
     // Invoked asynchronously from thread_call outside XNU's sKextLock (never inside onKextLoad).
     void *modHandle = OSMetaClass::preModLoad(GAPU_PLUGIN_BUNDLE_ID);
@@ -844,6 +870,8 @@ void lateBindRegisterCallback(thread_call_param_t /*p0*/, thread_call_param_t /*
         return;
     }
 
+    IOLog("GarnetAPU: fb-latebind armed parent=0x%x total=0x%x slots=%u\n",
+          gFbParentClassSz, gInstanceBytes, gPendingSlots);
     SYSLOG("gapu", "[fb-latebind] armed Full-SIP runtime AMDGarnetAPUFramebuffer (parent=0x%x total=0x%x slots=%u)",
            gFbParentClassSz, gInstanceBytes, gPendingSlots);
     notifySettled(true);
@@ -866,27 +894,6 @@ void signalUnavailable() {
 bool onIOGraphicsLoaded(KernelPatcher &patcher, size_t ioGfxIndex) {
     if (GapuModePolicy::config().noBootKcFb) {
         SYSLOG("gapu", "[fb-latebind] disabled by %s", GAPU_ARG_NO_BOOTKC_FB);
-        notifySettled(false);
-        return false;
-    }
-
-    // Do not collide if legacy /L/E AMDGarnetAPUFramebuffer.kext already registered the class.
-    if (lookupMetaClass("AMDGarnetAPUFramebuffer") != nullptr) {
-        SYSLOG("gapu", "[fb-latebind] legacy AMDGarnetAPUFramebuffer already present — standing down");
-        notifySettled(false);
-        return false;
-    }
-
-    const OSMetaClass *liveFbMeta = lookupMetaClass("IOFramebuffer");
-    if (!liveFbMeta) {
-        SYSLOG("gapu", "[fb-latebind] IOFramebuffer OSMetaClass not registered");
-        notifySettled(false);
-        return false;
-    }
-
-    const uint32_t parentSz = liveFbMeta->getClassSize();
-    if (parentSz < 0x100u || parentSz > 0x1000u) {
-        SYSLOG("gapu", "[fb-latebind] unexpected IOFramebuffer class size 0x%x", parentSz);
         notifySettled(false);
         return false;
     }
@@ -1034,15 +1041,12 @@ bool onIOGraphicsLoaded(KernelPatcher &patcher, size_t ioGfxIndex) {
     patchSlot(sSetIrqSt,      &lateFbSetIrqState);
     patchSlot(sGetVbl,        &lateFbGetVBLTime);
 
-    gFbParentMeta    = liveFbMeta;
     gFbParentVt      = liveVt;
     gFbParentC2      = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(c2Addr));
     gFbParentD2      = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(d2Addr));
     gFbHandleEvent   = reinterpret_cast<HandleEventFn>(static_cast<uintptr_t>(heAddr));
-    gFbParentClassSz = parentSz;
-    gExtraOffset     = (parentSz + 15u) & ~15u;
-    gInstanceBytes   = gExtraOffset + static_cast<uint32_t>(sizeof(GapuLateFbExtra));
     gPendingSlots    = nslots;
+    gRegRetries      = 0u;
 
     // Defer OSMetaClass::preModLoad/postModLoad off onKextLoad so we never re-enter
     // XNU's kext/metaclass locks while OSKext::load holds sKextLock.

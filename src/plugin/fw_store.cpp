@@ -127,7 +127,8 @@ bool findByTtlName(const char *profile, const char *ttlName, BlobView *outView) 
     }
     // Apple AMDRadeonX6000HWLibs uses both uppercase tokens (VCN/SDMA/TOC/DMCUB) and
     // ttl_fw_id__uvd / ttl_fw_id__sdma0 / ttl_fw_id__cp_* identifiers.
-    if (containsSubstrCI(ttlName, "vcn") || containsSubstrCI(ttlName, "uvd")) {
+    if (containsSubstrCI(ttlName, "vcn") || containsSubstrCI(ttlName, "uvd") ||
+        containsSubstrCI(ttlName, "ativvaxy")) {
         return findPayload(profile, "vcn", outView);
     }
     if (containsSubstrCI(ttlName, "sdma")) {
