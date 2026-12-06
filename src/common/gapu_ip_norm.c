@@ -4,9 +4,26 @@
 
 #include <string.h>
 
-/* Additional AMD IP Discovery HWIDs used by AMDRadeonX6000HWLibs. */
-#define GAPU_HWID_SMUIO 20u
-#define GAPU_HWID_ATHUB 30u
+/* Inverse of Tahoe 25G332 AMDRadeonX6000HWLibs _get_hw_block_type(amd_hwid). */
+uint16_t gapu_apple_hwblock_to_hwid(uint32_t apple_hw_block_type) {
+    switch (apple_hw_block_type) {
+    case 4u:  return GAPU_HWID_MP1;
+    case 6u:  return GAPU_HWID_THM;
+    case 7u:  return GAPU_HWID_SMUIO;
+    case 11u: return GAPU_HWID_GC;
+    case 12u: return GAPU_HWID_VCN;
+    case 16u: return GAPU_HWID_DMU;
+    case 27u: return GAPU_HWID_MMHUB;
+    case 28u: return GAPU_HWID_ATHUB;
+    case 33u: return GAPU_HWID_OSSSYS;
+    case 34u: return GAPU_HWID_HDP;
+    case 35u: return GAPU_HWID_SDMA0;
+    case 66u: return GAPU_HWID_NBIF;
+    case 70u: return GAPU_HWID_UMC;
+    case 75u: return GAPU_HWID_MP0;
+    default:  return 0u;
+    }
+}
 
 bool gapu_normalize_ip_version(uint16_t hw_id,
                                uint8_t *major,

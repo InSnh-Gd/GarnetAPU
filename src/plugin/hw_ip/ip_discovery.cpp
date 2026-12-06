@@ -28,14 +28,14 @@ IOLock          *gScopeLock = nullptr;
 ThreadScopeSlot  gScopes[kMaxScopeSlots];
 
 using GcGetHwVersionFn    = uint32_t (*)(const uint32_t *ver3);
-using IpiGetDiscInfoFn    = void *(*)(void *ipiCtx, uint32_t hwId);
+using CreateDiscTblFn     = uint32_t (*)(void *ipConfig);
 using CreateTtlIfaceFn    = void *(*)(void *self, IOPCIDevice *pci);
 using GetMatchPropertyFn  = const char *(*)(void *self);
 using WranglerProbeFn     = IOService *(*)(IOService *self, IOService *provider, SInt32 *score);
 using AppleFbStartFn      = bool (*)(IOService *self, IOService *provider);
 
 mach_vm_address_t gOrgGcGetHwVersion   = 0;
-mach_vm_address_t gOrgIpiGetDiscInfo   = 0;
+mach_vm_address_t gOrgCreateDiscTbl    = 0;
 mach_vm_address_t gOrgCreateTtlIface   = 0;
 mach_vm_address_t gOrgGetMatchProperty = 0;
 mach_vm_address_t gOrgWranglerProbe    = 0;
@@ -79,30 +79,56 @@ uint32_t hookGcGetHwVersion(const uint32_t *ver3) {
     return raw;
 }
 
-void *hookIpiGetDiscoveryInfo(void *ipiCtx, uint32_t hwId) {
-    auto orig = reinterpret_cast<IpiGetDiscInfoFn>(gOrgIpiGetDiscInfo);
-    void *entry = orig(ipiCtx, hwId);
-    if (!entry) {
-        return nullptr;
+uint32_t hookCreateDiscoveryTbl(void *ipConfig) {
+    auto orig = reinterpret_cast<CreateDiscTblFn>(gOrgCreateDiscTbl);
+    uint32_t rc = orig(ipConfig);
+    if (rc != 0u || !ipConfig) {
+        return rc;
     }
 
     GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
     if (!rec) {
-        return entry;
+        return rc;
     }
 
-    // Normalize GC/SDMA/MMHUB/VCN version fields in-place when Apple reads HWLibs IP entry.
-    // Layout starts with (hw_id, instance, ..., major, minor, rev) — rewrite only known 610M tuples.
-    auto *u32 = static_cast<uint32_t *>(entry);
-    uint8_t maj = static_cast<uint8_t>(u32[0] & 0xFFu);
-    uint8_t min = static_cast<uint8_t>(u32[1] & 0xFFu);
-    uint8_t rev = static_cast<uint8_t>(u32[2] & 0xFFu);
-    if (gapu_normalize_ip_version(static_cast<uint16_t>(hwId), &maj, &min, &rev)) {
-        u32[0] = maj;
-        u32[1] = min;
-        u32[2] = rev;
+    // Verified Tahoe 25G332 _create_discovery_tbl / _ipconfig_get_ip_discovery_info layout:
+    // +0x1c: uint32_t numSlots (19 for v2/v3), +0x20 + s*0x260: { hwBlockType, numInstances, inst[10] },
+    // each inst is 0x3c bytes with uint32_t major (+0x00), minor (+0x04), revision (+0x08).
+    auto *base = static_cast<uint8_t *>(ipConfig);
+    uint32_t numSlots = *reinterpret_cast<const uint32_t *>(base + 0x1c);
+    if (numSlots > 24u) {
+        numSlots = 24u;
     }
-    return entry;
+
+    uint32_t rewritten = 0u;
+    for (uint32_t s = 0u; s < numSlots; ++s) {
+        uint8_t *slot = base + 0x20 + static_cast<size_t>(s) * 0x260u;
+        uint32_t appleBlock = *reinterpret_cast<const uint32_t *>(slot + 0x00);
+        uint16_t amdHwid = gapu_apple_hwblock_to_hwid(appleBlock);
+        if (amdHwid == 0u) {
+            continue;
+        }
+        uint32_t numInst = *reinterpret_cast<const uint32_t *>(slot + 0x04);
+        if (numInst > 10u) {
+            numInst = 10u;
+        }
+        for (uint32_t i = 0u; i < numInst; ++i) {
+            auto *ver = reinterpret_cast<uint32_t *>(slot + 0x08 + static_cast<size_t>(i) * 0x3cu);
+            uint8_t maj = static_cast<uint8_t>(ver[0] & 0xFFu);
+            uint8_t min = static_cast<uint8_t>(ver[1] & 0xFFu);
+            uint8_t rev = static_cast<uint8_t>(ver[2] & 0xFFu);
+            if (gapu_normalize_ip_version(amdHwid, &maj, &min, &rev)) {
+                ver[0] = maj;
+                ver[1] = min;
+                ver[2] = rev;
+                rewritten++;
+            }
+        }
+    }
+
+    SYSLOG("gapu", "[ipdisc] normalized %u APU IP Discovery entries across %u slots",
+           rewritten, numSlots);
+    return rc;
 }
 
 void *hookCreateTtlInterface(void *self, IOPCIDevice *pci) {
@@ -230,9 +256,9 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
             &gOrgGcGetHwVersion, nullptr, nullptr, 0, GapuHookTier::Core, "ipdisc"
         },
         {
-            "_IpiGetDiscoveryInfo",
-            reinterpret_cast<mach_vm_address_t>(hookIpiGetDiscoveryInfo),
-            &gOrgIpiGetDiscInfo, nullptr, nullptr, 0, GapuHookTier::Core, "ipdisc"
+            "_create_discovery_tbl",
+            reinterpret_cast<mach_vm_address_t>(hookCreateDiscoveryTbl),
+            &gOrgCreateDiscTbl, nullptr, nullptr, 0, GapuHookTier::Core, "ipdisc"
         },
     };
     GapuResolveSummary summary {};

@@ -12,10 +12,12 @@ extern "C" {
 
 /* AMD IP Discovery hardware IP IDs (from MIT Linux discovery.h / soc15_hw_ip.h). */
 #define GAPU_HWID_MP1    1u
+#define GAPU_HWID_THM    3u
+#define GAPU_HWID_SMUIO  4u
 #define GAPU_HWID_GC     11u
 #define GAPU_HWID_VCN    12u
-#define GAPU_HWID_THM    15u
 #define GAPU_HWID_MMHUB  34u
+#define GAPU_HWID_ATHUB  35u
 #define GAPU_HWID_OSSSYS 40u
 #define GAPU_HWID_HDP    41u
 #define GAPU_HWID_SDMA0  42u

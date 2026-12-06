@@ -117,9 +117,9 @@ bool findByTtlName(const char *profile, const char *ttlName, BlobView *outView) 
     if (!profile || !ttlName || !outView) {
         return false;
     }
-    // VCN firmware requested as raw AMD image (with common header) by AMDRadeonX6000HWLibs.
+    // Apple AMDRadeonX6000HWLibs expects VCN firmware payload without the 256-byte amdgpu header.
     if (containsSubstr(ttlName, "vcn")) {
-        return findRaw(profile, "vcn", outView);
+        return findPayload(profile, "vcn", outView);
     }
     if (containsSubstr(ttlName, "sdma")) {
         return findPayload(profile, "sdma", outView);

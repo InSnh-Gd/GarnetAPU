@@ -17,6 +17,7 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex);
 // Serialized SMU 13.0.5 (gc_10_3_6) / SMU 13.0.8 (gc_10_3_7) mailbox transactions.
 bool sendMessage(GapuDeviceRecord &rec, uint32_t msgId, uint32_t param, uint32_t *outArg);
 bool getSmuVersion(GapuDeviceRecord &rec, uint32_t *outVer);
+void disallowGfxOffAndZstates(GapuDeviceRecord &rec);
 bool powerGateVcn(GapuDeviceRecord &rec, bool gate);
 bool setVcnMinClockMHz(GapuDeviceRecord &rec, uint32_t mhz);
 

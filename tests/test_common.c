@@ -558,6 +558,20 @@ static void test_atom_augmenter(void) {
 }
 
 static void test_ip_norm_and_mmhub23(void) {
+    /* Verify canonical AMD IP Discovery HWIDs (soc15_hw_ip.h) and Tahoe hw_block_type mapping. */
+    assert(GAPU_HWID_THM == 3u && GAPU_HWID_SMUIO == 4u && GAPU_HWID_ATHUB == 35u);
+    assert(gapu_apple_hwblock_to_hwid(7u) == GAPU_HWID_SMUIO);
+    assert(gapu_apple_hwblock_to_hwid(11u) == GAPU_HWID_GC);
+    assert(gapu_apple_hwblock_to_hwid(12u) == GAPU_HWID_VCN);
+    assert(gapu_apple_hwblock_to_hwid(16u) == GAPU_HWID_DMU);
+    assert(gapu_apple_hwblock_to_hwid(27u) == GAPU_HWID_MMHUB);
+    assert(gapu_apple_hwblock_to_hwid(28u) == GAPU_HWID_ATHUB);
+    assert(gapu_apple_hwblock_to_hwid(35u) == GAPU_HWID_SDMA0);
+    assert(gapu_apple_hwblock_to_hwid(66u) == GAPU_HWID_NBIF);
+    assert(gapu_apple_hwblock_to_hwid(70u) == GAPU_HWID_UMC);
+    assert(gapu_apple_hwblock_to_hwid(75u) == GAPU_HWID_MP0);
+    assert(gapu_apple_hwblock_to_hwid(999u) == 0u);
+
     uint8_t maj = 10, min = 3, rev = 6;
     assert(gapu_normalize_ip_version(GAPU_HWID_GC, &maj, &min, &rev));
     assert(maj == 10 && min == 3 && rev == 3);
@@ -580,6 +594,14 @@ static void test_ip_norm_and_mmhub23(void) {
     maj = 3; min = 1; rev = 2;
     assert(gapu_normalize_ip_version(GAPU_HWID_VCN, &maj, &min, &rev));
     assert(maj == 3 && min == 1 && rev == 1);
+
+    maj = 13; min = 0; rev = 10;
+    assert(gapu_normalize_ip_version(GAPU_HWID_SMUIO, &maj, &min, &rev));
+    assert(maj == 13 && min == 0 && rev == 1);
+
+    maj = 2; min = 4; rev = 1;
+    assert(gapu_normalize_ip_version(GAPU_HWID_ATHUB, &maj, &min, &rev));
+    assert(maj == 2 && min == 4 && rev == 0);
 
     /* Verify exact 214-dword Tahoe 25G332 struct size (0x358 bytes) & MMHUB 2.3/2.4 offsets. */
     assert(sizeof(gapu_gfx10_vm_hub_regs_t) == 0x358u);

@@ -19,13 +19,18 @@ struct GapuTtlFwInfo {
 
 using PspAsicTypeInitFn    = uint32_t (*)(void *pspCtx, const void *asicInfo);
 using PspCmdKmSubmitFn     = uint32_t (*)(void *pspCtx, void *cmdBuf, void *respOut, uint32_t *asyncSlot);
-using GcCosAllocMemHandleFn = void *(*)(void *gcCtx, uint32_t fwSlot, const void *data, uint32_t size);
+using GcCosAllocMemHandleFn = void *(*)(void *gcCtx, uint32_t fwSlot, const void *data, uint64_t size);
 using TtlGetFirmwareFn     = bool (*)(void *ttlServices, const char *fwName, GapuTtlFwInfo *outInfo);
+using GcAutoloadDoneFn     = bool (*)(void *gcCtx);
+using SdmaAutoloadDoneFn   = uint32_t (*)(void *sdmaCtx);
 
-mach_vm_address_t gOrgPspAsicTypeInit     = 0;
-mach_vm_address_t gOrgPspCmdKmSubmit      = 0;
-mach_vm_address_t gOrgGcCosAllocMemHandle = 0;
-mach_vm_address_t gOrgTtlGetFirmware      = 0;
+mach_vm_address_t gOrgPspAsicTypeInit      = 0;
+mach_vm_address_t gOrgPspCmdKmSubmit       = 0;
+mach_vm_address_t gOrgGcCosAllocMemHandle  = 0;
+mach_vm_address_t gOrgTtlGetFirmware       = 0;
+mach_vm_address_t gOrgGcAutoloadDone       = 0;
+mach_vm_address_t gOrgSdma521AutoloadDone  = 0;
+mach_vm_address_t gOrgSdma52AutoloadDone   = 0;
 
 uint32_t hookPspAsicTypeInit(void *pspCtx, const void *asicInfo) {
     auto orig = reinterpret_cast<PspAsicTypeInitFn>(gOrgPspAsicTypeInit);
@@ -56,18 +61,41 @@ uint32_t hookPspCmdKmSubmit(void *pspCtx, void *cmdBuf, void *respOut, uint32_t 
     return rc;
 }
 
-void *hookGcCosAllocMemHandle(void *gcCtx, uint32_t fwSlot, const void *data, uint32_t size) {
+void *hookGcCosAllocMemHandle(void *gcCtx, uint32_t fwSlot, const void *data, uint64_t size) {
     auto orig = reinterpret_cast<GcCosAllocMemHandleFn>(gOrgGcCosAllocMemHandle);
     GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
     if (rec && rec->profile && GapuFwStore::isEmbeddedBuild()) {
         GapuFwStore::BlobView sub {};
         if (GapuFwStore::findGcSlotPayload(rec->profile->fw_profile, fwSlot, &sub)) {
-            DBGLOG("gapu", "[psp13] substituted GC slot %u (%s: %zuB <- %uB)",
-                   fwSlot, rec->profile->fw_profile, sub.size, size);
-            return orig(gcCtx, fwSlot, sub.data, static_cast<uint32_t>(sub.size));
+            DBGLOG("gapu", "[psp13] substituted GC slot %u (%s: %zuB <- %lluB)",
+                   fwSlot, rec->profile->fw_profile, sub.size,
+                   static_cast<unsigned long long>(size));
+            return orig(gcCtx, fwSlot, sub.data, static_cast<uint64_t>(sub.size));
         }
     }
     return orig(gcCtx, fwSlot, data, size);
+}
+
+bool hookGcAutoloadDone(void *gcCtx) {
+    // APU firmware is loaded by PSP without discrete Navi 23 backdoor RLC_RLCS_BOOTLOAD_STATUS bit 31.
+    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+        return true;
+    }
+    return reinterpret_cast<GcAutoloadDoneFn>(gOrgGcAutoloadDone)(gcCtx);
+}
+
+uint32_t hookSdma521AutoloadDone(void *sdmaCtx) {
+    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+        return 1u;
+    }
+    return reinterpret_cast<SdmaAutoloadDoneFn>(gOrgSdma521AutoloadDone)(sdmaCtx);
+}
+
+uint32_t hookSdma52AutoloadDone(void *sdmaCtx) {
+    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+        return 1u;
+    }
+    return reinterpret_cast<SdmaAutoloadDoneFn>(gOrgSdma52AutoloadDone)(sdmaCtx);
 }
 
 bool hookTtlGetFirmware(void *ttlServices, const char *fwName, GapuTtlFwInfo *outInfo) {
@@ -116,6 +144,21 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
             "__ZN14AmdTtlServices11getFirmwareEPKcP10_TtlFwInfo",
             reinterpret_cast<mach_vm_address_t>(hookTtlGetFirmware),
             &gOrgTtlGetFirmware, nullptr, nullptr, 0, GapuHookTier::Core, "psp13"
+        },
+        {
+            "_gc_fw_autoload_is_completed",
+            reinterpret_cast<mach_vm_address_t>(hookGcAutoloadDone),
+            &gOrgGcAutoloadDone, nullptr, nullptr, 0, GapuHookTier::Core, "psp13-autoload"
+        },
+        {
+            "_sdma_5_2_1_fw_autoload_is_completed",
+            reinterpret_cast<mach_vm_address_t>(hookSdma521AutoloadDone),
+            &gOrgSdma521AutoloadDone, nullptr, nullptr, 0, GapuHookTier::Core, "psp13-autoload"
+        },
+        {
+            "_sdma_5_2_fw_autoload_is_completed",
+            reinterpret_cast<mach_vm_address_t>(hookSdma52AutoloadDone),
+            &gOrgSdma52AutoloadDone, nullptr, nullptr, 0, GapuHookTier::Core, "psp13-autoload"
         },
     };
     GapuResolveSummary summary {};

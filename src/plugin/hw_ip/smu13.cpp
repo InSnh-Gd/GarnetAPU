@@ -11,22 +11,44 @@
 
 namespace {
 
-// SMU 13.0.5 (Raphael / Granite Ridge, gc_10_3_6) MP1 SMN mailbox registers
-constexpr uint32_t kSmu1305MsgReg  = 0x03B10508u; // MP1_SMN_C2PMSG_2
-constexpr uint32_t kSmu1305RespReg = 0x03B10584u; // MP1_SMN_C2PMSG_33
-constexpr uint32_t kSmu1305ArgReg  = 0x03B10588u; // MP1_SMN_C2PMSG_34
+// SMU 13.0.5 (Raphael / Granite Ridge, gc_10_3_6) MP1 SMN mailbox registers (MIT mp_13_0_5_offset.h)
+constexpr uint32_t kSmu1305MsgReg  = 0x03B10508u; // MP1_SMN_C2PMSG_2  (0xbee142)
+constexpr uint32_t kSmu1305RespReg = 0x03B10984u; // MP1_SMN_C2PMSG_33 (0xbee261)
+constexpr uint32_t kSmu1305ArgReg  = 0x03B10988u; // MP1_SMN_C2PMSG_34 (0xbee262)
 
-// SMU 13.0.8 (Mendocino, gc_10_3_7, Yellow Carp layout) MP1 SMN mailbox registers
+// SMU 13.0.8 (Mendocino, gc_10_3_7, Yellow Carp layout) MP1 SMN mailbox registers (MIT mp_13_0_8_offset.h)
 constexpr uint32_t kSmu1308MsgReg  = 0x03B10A08u; // MP1_SMN_C2PMSG_66
 constexpr uint32_t kSmu1308RespReg = 0x03B10A68u; // MP1_SMN_C2PMSG_90
 constexpr uint32_t kSmu1308ArgReg  = 0x03B10A48u; // MP1_SMN_C2PMSG_82
 
-constexpr uint32_t kSmuRespOk         = 0x01u;
-constexpr uint32_t kSmuMsgTest        = 0x01u;
-constexpr uint32_t kSmuMsgGetVersion  = 0x02u;
-constexpr uint32_t kSmuMsgPowerDnVcn  = 0x04u;
-constexpr uint32_t kSmuMsgPowerUpVcn  = 0x05u;
-constexpr uint32_t kSmuMsgSetHardVcn  = 0x06u;
+constexpr uint32_t kSmuRespOk = 0x01u;
+
+struct SmuMsgTable {
+    uint32_t test;
+    uint32_t getVersion;
+    uint32_t powerDownVcn;
+    uint32_t powerUpVcn;
+    uint32_t setHardMinVcn;
+    uint32_t powerDownJpeg;
+    uint32_t powerUpJpeg;
+    uint32_t disallowGfxOff;
+    uint32_t disallowZstates; // 0 if unsupported on family
+};
+
+// Verified against MIT Linux smu_v13_0_5_ppsmc.h and smu_v13_0_1_ppsmc.h.
+constexpr SmuMsgTable kSmu1305Msgs = {
+    0x01u, 0x02u, 0x05u, 0x06u, 0x07u, 0x12u, 0x13u, 0x17u, 0x00u
+};
+constexpr SmuMsgTable kSmu1308Msgs = {
+    0x01u, 0x02u, 0x06u, 0x07u, 0x08u, 0x21u, 0x22u, 0x1Au, 0x26u
+};
+
+const SmuMsgTable &selectMsgTable(const GapuDeviceRecord &rec) {
+    if (rec.profile && rec.profile->family == GAPU_FAMILY_MENDOCINO) {
+        return kSmu1308Msgs;
+    }
+    return kSmu1305Msgs;
+}
 
 constexpr uint32_t kSmuPollStepUs     = 50u;
 constexpr uint32_t kSmuPollMaxIter    = 1000u; // 50 ms bounded timeout
@@ -87,6 +109,7 @@ uint32_t hookSmuSwInit(const void *initIn, void *initOut) {
     uint32_t smuVer = 0;
     if (GapuSmu13::getSmuVersion(*rec, &smuVer)) {
         SYSLOG("gapu", "[smu13] APU SMU ready: version=0x%08x", smuVer);
+        GapuSmu13::disallowGfxOffAndZstates(*rec);
     } else {
         SYSLOG("gapu", "[smu13] APU SMU mailbox ping returned no version (continuing with safe stubs)");
     }
@@ -220,19 +243,40 @@ bool sendMessage(GapuDeviceRecord &rec, uint32_t msgId, uint32_t param, uint32_t
 }
 
 bool getSmuVersion(GapuDeviceRecord &rec, uint32_t *outVer) {
+    const SmuMsgTable &m = selectMsgTable(rec);
     uint32_t echo = 0;
-    if (!sendMessage(rec, kSmuMsgTest, 0x55AAu, &echo)) {
+    if (!sendMessage(rec, m.test, 0x55AAu, &echo)) {
         return false;
     }
-    return sendMessage(rec, kSmuMsgGetVersion, 0u, outVer);
+    return sendMessage(rec, m.getVersion, 0u, outVer);
+}
+
+void disallowGfxOffAndZstates(GapuDeviceRecord &rec) {
+    const SmuMsgTable &m = selectMsgTable(rec);
+    (void)sendMessage(rec, m.disallowGfxOff, 0u, nullptr);
+    if (m.disallowZstates != 0u) {
+        (void)sendMessage(rec, m.disallowZstates, 0u, nullptr);
+    }
 }
 
 bool powerGateVcn(GapuDeviceRecord &rec, bool gate) {
-    return sendMessage(rec, gate ? kSmuMsgPowerDnVcn : kSmuMsgPowerUpVcn, 0u, nullptr);
+    const SmuMsgTable &m = selectMsgTable(rec);
+    if (gate) {
+        (void)sendMessage(rec, m.powerDownJpeg, 0u, nullptr);
+        return sendMessage(rec, m.powerDownVcn, 0u, nullptr);
+    }
+    if (!sendMessage(rec, m.powerUpVcn, 0u, nullptr)) {
+        return false;
+    }
+    (void)sendMessage(rec, m.powerUpJpeg, 0u, nullptr);
+    return true;
 }
 
 bool setVcnMinClockMHz(GapuDeviceRecord &rec, uint32_t mhz) {
-    return sendMessage(rec, kSmuMsgSetHardVcn, mhz, nullptr);
+    const SmuMsgTable &m = selectMsgTable(rec);
+    // MIT smu_v13_0_5_ppt.c / yellow_carp_ppt.c: VCLK in [31:16], DCLK in [15:0].
+    const uint32_t packed = (mhz == 0u) ? 0u : ((mhz << 16) | (mhz & 0xFFFFu));
+    return sendMessage(rec, m.setHardMinVcn, packed, nullptr);
 }
 
 } // namespace GapuSmu13

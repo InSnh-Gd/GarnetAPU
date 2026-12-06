@@ -44,6 +44,9 @@ typedef struct {
     gapu_vm_inv_eng_regs_t inv_eng[18];     /* +0x1f0..+0x354 */
 } gapu_gfx10_vm_hub_regs_t;
 
+/* Map Apple AMDRadeonX6000HWLibs internal hw_block_type -> AMD IP Discovery HWID (0 if unknown). */
+uint16_t gapu_apple_hwblock_to_hwid(uint32_t apple_hw_block_type);
+
 /*
  * Normalize an APU IP Discovery version tuple (hw_id, major, minor, rev) to the
  * Rembrandt/Navi 23 tuple recognized by Apple's AMDRadeonX6000HWLibs, while
