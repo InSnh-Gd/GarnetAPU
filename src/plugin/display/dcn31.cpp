@@ -90,8 +90,7 @@ void ensureLocks() {
     }
 }
 
-bool validateLowerUma(GapuDeviceRecord &rec, uint64_t mcAddr, uint64_t sizeBytes) {
-    // 1. Always enforce local lower-UMA hardware range (from GCMC_VM_FB_LOCATION_BASE + configMemsizeMB/bar0).
+uint64_t readUmaBase(GapuDeviceRecord &rec) {
     uint64_t umaBase = 0ULL;
     if (rec.ipDiscReady && rec.gcSeg0Base != 0u) {
         uint32_t fbLocBase = 0u;
@@ -101,6 +100,12 @@ bool validateLowerUma(GapuDeviceRecord &rec, uint64_t mcAddr, uint64_t sizeBytes
             umaBase = static_cast<uint64_t>(fbLocBase & 0xFFFFFFu) << 24;
         }
     }
+    return umaBase;
+}
+
+bool validateLowerUma(GapuDeviceRecord &rec, uint64_t mcAddr, uint64_t sizeBytes) {
+    // 1. Always enforce local lower-UMA hardware range (from GCMC_VM_FB_LOCATION_BASE + configMemsizeMB/bar0).
+    const uint64_t umaBase = readUmaBase(rec);
     uint64_t realUmaBytes = rec.configMemsizeMB
         ? (static_cast<uint64_t>(rec.configMemsizeMB) << 20)
         : rec.bar0Size;
@@ -712,6 +717,26 @@ const gapu_dcn_mode_entry_t *findModeById(uint32_t headIdx, uint32_t modeId) {
     return nullptr;
 }
 
+uint64_t resolvePrimaryScanoutMcAddr(GapuDeviceRecord      &rec,
+                                     const GapuDisplayHead &head) {
+    const uint32_t alignedRow = ((head.width * 4u) + (GAPU_DCN_SURFACE_ALIGN_BYTES - 1u)) &
+                                ~(GAPU_DCN_SURFACE_ALIGN_BYTES - 1u);
+    const uint64_t surfBytes = (alignedRow > 0u && head.height > 0u)
+        ? (static_cast<uint64_t>(alignedRow) * static_cast<uint64_t>(head.height))
+        : static_cast<uint64_t>(GAPU_DCN_SURFACE_ALIGN_BYTES);
+
+    if (head.activeScanoutMcAddr != 0ULL &&
+        validateLowerUma(rec, head.activeScanoutMcAddr, surfBytes)) {
+        return head.activeScanoutMcAddr;
+    }
+
+    const uint64_t umaBase = readUmaBase(rec);
+    if (umaBase <= UINT64_MAX - head.fbOffset) {
+        return umaBase + head.fbOffset;
+    }
+    return head.fbOffset;
+}
+
 IOReturn commitSurfaceFlip(GapuDeviceRecord &rec,
                            uint32_t          headIdx,
                            uint64_t          mcAddr,
@@ -1068,9 +1093,21 @@ void onHwVblInterrupt(uint32_t headOrOtg) {
         if (readReg(*rec, rIntCtrl, &cur)) {
             (void)writeReg(*rec, rIntCtrl, cur | GAPU_DCN_OTG_V_INT0_CLEAR_MASK);
         }
-        // Drain deferred HUBP surface flip on VBL boundary.
+        // Drain deferred HUBP surface flip on VBL boundary without blocking IH 5.2 workloop.
         if (hasPending) {
-            (void)programHubpSurfaceLocked(*rec, hubpIdx, deferred);
+            if (gDcnLock && IOLockTryLock(gDcnLock)) {
+                (void)programHubpSurfaceLocked(*rec, hubpIdx, deferred);
+                IOLockUnlock(gDcnLock);
+            } else {
+                // Re-arm deferred flip for next VBL if no newer flip superseded it.
+                IOSimpleLockLock(gVblSpinLock);
+                if (matchedHead < GAPU_DCN_MAX_HEADS &&
+                    gHeads[matchedHead].active && !gHeads[matchedHead].hasPendingFlip) {
+                    gHeads[matchedHead].pendingFlip    = deferred;
+                    gHeads[matchedHead].hasPendingFlip = true;
+                }
+                IOSimpleLockUnlock(gVblSpinLock);
+            }
         }
     }
 

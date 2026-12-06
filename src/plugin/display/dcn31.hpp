@@ -40,6 +40,11 @@ bool probeHeads(GapuDeviceRecord &rec,
 const gapu_dcn_edid_info_t  *getHeadEdidInfo(uint32_t headIdx);
 const gapu_dcn_mode_entry_t *findModeById(uint32_t headIdx, uint32_t modeId);
 
+// Resolve the lower-UMA MC address for a head's primary scanout aperture
+// (uses activeScanoutMcAddr if already in lower UMA, else GCMC_VM_FB_LOCATION_BASE + head.fbOffset).
+uint64_t resolvePrimaryScanoutMcAddr(GapuDeviceRecord      &rec,
+                                     const GapuDisplayHead &head);
+
 // Real 'amtr' HUBP primary surface flip with strict lower-UMA validation & pending-flip deferral.
 IOReturn commitSurfaceFlip(GapuDeviceRecord &rec,
                            uint32_t          headIdx,

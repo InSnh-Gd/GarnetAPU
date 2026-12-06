@@ -749,10 +749,12 @@ IOReturn lateFbSetAttribute(void *self, IOSelect attribute, uintptr_t value) {
         return kIOReturnSuccess;
     case kGapuAttrAMTR:
         if (isPhysicalHead(ex)) {
-            uint64_t targetMc = (value > 1u) ? static_cast<uint64_t>(value)
-                                             : ex->head->fbOffset;
+            GapuDeviceRecord *rec = ex->controller->getDeviceRecord();
+            uint64_t targetMc = (value > 1u)
+                ? static_cast<uint64_t>(value)
+                : GapuDcn31::resolvePrimaryScanoutMcAddr(*rec, *ex->head);
             IOReturn rc = GapuDcn31::commitSurfaceFlip(
-                *ex->controller->getDeviceRecord(),
+                *rec,
                 ex->headIndex,
                 targetMc,
                 ex->head->width,
