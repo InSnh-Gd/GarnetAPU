@@ -115,6 +115,7 @@ bool hookTtlGetFirmware(void *ttlServices, const char *fwName, GapuTtlFwInfo *ou
                    fwName, outInfo->dstCap, sub.size);
             return false;
         }
+        SYSLOG("gapu", "[psp13] TTL firmware '%s' passed through to Apple default", fwName);
     }
     return orig(ttlServices, fwName, outInfo);
 }

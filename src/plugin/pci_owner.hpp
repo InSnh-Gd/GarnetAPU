@@ -62,6 +62,9 @@ bool init();
 // Install early IOPCIFamily extendedConfigRead{8,16,32} hooks (Core tier).
 bool installPciHooks(KernelPatcher &patcher, size_t pciKextIndex);
 
+// Register IOPCIDevice publish observer after BootKC kext hooks/symbols are ready.
+void startDeviceObserver();
+
 // Mark global fail-closed state (stops PCI spoofing and Apple takeover).
 void setGlobalCoreFailed();
 bool isGlobalCoreFailed();

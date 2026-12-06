@@ -24,6 +24,7 @@ constexpr size_t   kIpDiscTmrSize       = 10u * 1024u;
 
 IOLock          *gLock = nullptr;
 IOLock          *gSmnLock = nullptr;
+IONotifier      *gPciNotifier = nullptr;
 GapuDeviceRecord gDevices[kGapuMaxDevices];
 size_t           gDeviceCount = 0;
 
@@ -32,6 +33,7 @@ bool             gHasGarnetRdna4    = false;
 bool             gHasNvidiaGpu      = false;
 bool             gHasAppleNavi2x    = false;
 bool             gHasOtherDisplay   = false;
+bool             gCompanionsScanned = false;
 
 using ExtRead8Fn  = uint8_t  (*)(IOPCIDevice *, IOByteCount);
 using ExtRead16Fn = uint16_t (*)(IOPCIDevice *, IOByteCount);
@@ -256,6 +258,45 @@ const char *modeToString(gapu_mode_t m) {
     }
 }
 
+void scanCompanionPciDevicesOnce() {
+    if (gCompanionsScanned || !gOrgExtRead32) {
+        return;
+    }
+    gCompanionsScanned = true;
+    OSDictionary *match = IOService::serviceMatching("IOPCIDevice");
+    if (!match) {
+        return;
+    }
+    OSIterator *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) {
+        return;
+    }
+    while (OSObject *obj = it->getNextObject()) {
+        if (auto *pci = OSDynamicCast(IOPCIDevice, obj)) {
+            (void)inspectOrRegisterPci(pci);
+        }
+    }
+    it->release();
+}
+
+bool onPciDevicePublished(void * /*target*/, void * /*refCon*/,
+                          IOService *newService, IONotifier * /*notifier*/) {
+    if (gGlobalCoreFailed) {
+        return true;
+    }
+    auto *pci = OSDynamicCast(IOPCIDevice, newService);
+    if (!pci) {
+        return true;
+    }
+    GapuDeviceRecord *rec = inspectOrRegisterPci(pci);
+    if (rec && !rec->propertiesPublished && !rec->coreFailed) {
+        scanCompanionPciDevicesOnce();
+        GapuPciOwner::finalizeMatchedDevice(*rec);
+    }
+    return true;
+}
+
 } // namespace
 
 namespace GapuPciOwner {
@@ -292,6 +333,20 @@ bool installPciHooks(KernelPatcher &patcher, size_t pciKextIndex) {
         return false;
     }
     return true;
+}
+
+void startDeviceObserver() {
+    if (gGlobalCoreFailed || gPciNotifier || !gOrgExtRead32) {
+        return;
+    }
+    // Observe published IOPCIDevice instances so late BootKC startup discovers 610M,
+    // classifies companion GPUs (Garnet RDNA 4 / NullMoth RTX), updates IORegistry device-id,
+    // attaches VFCT VBIOS, and sets LoadAccelerator/LoadHWServices for AMDRadeonX6000* matching.
+    if (OSDictionary *match = IOService::serviceMatching("IOPCIDevice")) {
+        gPciNotifier = IOService::addMatchingNotification(
+            gIOPublishNotification, match, onPciDevicePublished, nullptr, nullptr, 0);
+        match->release();
+    }
 }
 
 void setGlobalCoreFailed() {
@@ -512,10 +567,18 @@ bool writeSmn32(GapuDeviceRecord &rec, uint32_t smnAddr, uint32_t val) {
 }
 
 void finalizeMatchedDevice(GapuDeviceRecord &rec) {
-    if (rec.propertiesPublished || !rec.pci || gGlobalCoreFailed) {
+    if (!rec.pci || gGlobalCoreFailed || !gLock) {
         return;
     }
+    IOLockLock(gLock);
+    if (rec.propertiesPublished) {
+        IOLockUnlock(gLock);
+        return;
+    }
+    rec.propertiesPublished = true;
+    IOLockUnlock(gLock);
 
+    scanCompanionPciDevicesOnce();
     ensureMmioMapped(rec);
     readIpDiscoveryFromBar0(rec);
 
@@ -528,8 +591,23 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
         rec.coreFailed = true;
         rec.pci->setProperty(GAPU_PROP_MODE, GAPU_MODE_STR_OFF);
         rec.pci->setProperty(GAPU_PROP_STATUS, "disabled-by-policy");
-        rec.propertiesPublished = true;
         return;
+    }
+
+    // Ensure IORegistry device-id/revision-id reflect the Navi 23 spoof so IOPCIFamily
+    // IOPCIMatch=0x73E31002 matches AMDRadeonX6000 & HWServices even when IOPCIConfigurator
+    // enumerated VGA@0 before BootKC Lilu plugins ran.
+    if (rec.profile) {
+        const uint32_t spoofDev = static_cast<uint32_t>(rec.profile->spoof_device_id);
+        const uint32_t spoofRev = static_cast<uint32_t>(rec.profile->spoof_rev_id);
+        if (auto *d = OSData::withBytes(&spoofDev, sizeof(spoofDev))) {
+            rec.pci->setProperty("device-id", d);
+            d->release();
+        }
+        if (auto *d = OSData::withBytes(&spoofRev, sizeof(spoofRev))) {
+            rec.pci->setProperty("revision-id", d);
+            d->release();
+        }
     }
 
     // Attach ACPI VFCT VBIOS if no explicit OpenCore override exists.
@@ -586,18 +664,17 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
         }
     }
 
-    rec.propertiesPublished = true;
     syncGvaProperties(rec);
-    // Re-trigger asynchronous IOKit matching so BootKC AMDGarnetAPUBootDisplayController
-    // (or legacy /L/E AMDGarnetAPUDisplayController) matches IOPropertyMatch(GarnetAPUOwner=true).
-    if (mode == GAPU_MODE_VFB || mode == GAPU_MODE_DISPLAY) {
-        rec.pci->registerService();
-    }
-    SYSLOG("gapu", "[pci] finalized %s mode=%s gva=%s mem=%uMB",
+    // Re-trigger asynchronous IOKit matching so AMDRadeonX6000HWServices (LoadHWServices=true),
+    // AMDRadeonX6000 (LoadAccelerator=true), and Mode 2/3 BootKC display controller match now.
+    rec.pci->registerService();
+    SYSLOG("gapu", "[pci] finalized %s mode=%s gva=%s mem=%uMB (garnet=%d nv=%d)",
            rec.profile ? rec.profile->name : "610M",
            modeToString(mode),
            gva == GAPU_GVA_ACTIVE ? "active" : "off",
-           rec.configMemsizeMB);
+           rec.configMemsizeMB,
+           gHasGarnetRdna4 ? 1 : 0,
+           gHasNvidiaGpu ? 1 : 0);
 }
 
 } // namespace GapuPciOwner

@@ -53,8 +53,8 @@ static const char *kPathIOAccel2[] = {
 };
 
 enum TargetKextIdx : size_t {
-    kIdxPci        = 0,
-    kIdxAcpi       = 1,
+    kIdxAcpi       = 0,
+    kIdxPci        = 1,
     kIdxIOGraphics = 2,
     kIdxHWLibs     = 3,
     kIdxHWServices = 4,
@@ -65,8 +65,8 @@ enum TargetKextIdx : size_t {
 };
 
 KernelPatcher::KextInfo gKexts[kIdxCount] = {
-    { "com.apple.iokit.IOPCIFamily",               kPathIOPCIFamily,  1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
     { "com.apple.driver.AppleACPIPlatform",        kPathAcpiPlatform, 1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+    { "com.apple.iokit.IOPCIFamily",               kPathIOPCIFamily,  1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
     { "com.apple.iokit.IOGraphicsFamily",          kPathIOGraphics,   1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
     { "com.apple.kext.AMDRadeonX6000HWLibs",       kPathHWLibs,       1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
     { "com.apple.kext.AMDRadeonX6000HWServices",   kPathHWServices,   1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
@@ -76,6 +76,7 @@ KernelPatcher::KextInfo gKexts[kIdxCount] = {
 };
 
 bool gPatched[kIdxCount] = {};
+bool gProbeStarted       = false;
 
 void onProbeKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
                      mach_vm_address_t /*address*/, size_t /*size*/) {
@@ -83,6 +84,10 @@ void onProbeKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         gPatched[kIdxAcpi] = true;
         // Strictly read-only symbol lookup (zero hooks, zero code patches).
         (void)GapuVbiosVfct::resolveAcpiSymbols(patcher, index);
+        if (!gProbeStarted) {
+            gProbeStarted = true;
+            GapuProbe::start();
+        }
     }
 }
 
@@ -97,7 +102,14 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
 
     if (index == gKexts[kIdxAcpi].loadIndex && !gPatched[kIdxAcpi]) {
         gPatched[kIdxAcpi] = true;
-        (void)GapuVbiosVfct::resolveAcpiSymbols(patcher, index);
+        if (GapuVbiosVfct::resolveAcpiSymbols(patcher, index)) {
+            // If IOPCIFamily matched before AppleACPIPlatform, retry VFCT attachment now.
+            if (GapuDeviceRecord *rec = GapuPciOwner::getPrimaryDevice()) {
+                if (rec->propertiesPublished && !rec->coreFailed) {
+                    (void)GapuVbiosVfct::attachToDevice(*rec);
+                }
+            }
+        }
         return;
     }
 
@@ -106,6 +118,9 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         if (!GapuPciOwner::installPciHooks(patcher, index)) {
             GapuFbLateBind::signalUnavailable();
             SYSLOG("gapu", "CORE IOPCIFamily hook failed — GarnetAPU disarmed fail-closed");
+        } else {
+            // Start IOPCIDevice observer now that extendedConfigRead{8,16,32} trampolines are live.
+            GapuPciOwner::startDeviceObserver();
         }
         return;
     }
@@ -188,7 +203,6 @@ static void gapuPluginStart() {
     if (checkKernelArgument(GAPU_ARG_PROBE)) {
         SYSLOG("gapu", "starting in Phase 0 strictly read-only probe mode (%s)", GAPU_ARG_PROBE);
         lilu.onKextLoadForce(&gKexts[kIdxAcpi], 1, onProbeKextLoad);
-        GapuProbe::start();
         return;
     }
 

@@ -155,6 +155,17 @@ const char *hookGetMatchProperty(void *self) {
 }
 
 IOService *hookWranglerProbe(IOService *self, IOService *provider, SInt32 *score) {
+    if (auto *pci = OSDynamicCast(IOPCIDevice, provider)) {
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByPci(pci)) {
+            // Ensure LoadAccelerator / LoadHWServices / AAPL,iokit-ignore-ndrv are published
+            // before declining Apple's AmdGpuWrangler, preventing matching deadlock.
+            if (!rec->propertiesPublished) {
+                GapuPciOwner::finalizeMatchedDevice(*rec);
+            }
+            SYSLOG("gapu", "[fb-decline] declining Apple AmdGpuWrangler on owned 610M device");
+            return nullptr;
+        }
+    }
     if (isProviderOwnedByGarnetApu(provider)) {
         SYSLOG("gapu", "[fb-decline] declining Apple AmdGpuWrangler on owned 610M device");
         return nullptr;

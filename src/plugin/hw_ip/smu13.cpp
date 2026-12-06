@@ -102,9 +102,10 @@ uint32_t hookSmuSwInit(const void *initIn, void *initOut) {
         memset(rec->smuCtx, 0, 0x7b0);
     }
 
+    // Verified Tahoe 25G332 _smu_sw_init expects 0x50-byte initOut (size at +0x00, ctx at +0x08).
     auto *outBytes = static_cast<uint8_t *>(initOut);
     *reinterpret_cast<void **>(outBytes + 0x08) = rec->smuCtx;
-    outBytes[0x10] = 0;
+    memset(outBytes + 0x10, 0, 0x40);
 
     uint32_t smuVer = 0;
     if (GapuSmu13::getSmuVersion(*rec, &smuVer)) {

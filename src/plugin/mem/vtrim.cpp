@@ -47,9 +47,12 @@ void vtrimCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
         size_t pruned = 0;
         for (size_t i = 0; i < n; ++i) {
             auto *obj = static_cast<OSObject *>(candidates[i]);
-            if (obj && gTestAllEvent(obj)) {
-                gPruneMappings(obj);
-                pruned++;
+            if (obj) {
+                if (gTestAllEvent(obj)) {
+                    gPruneMappings(obj);
+                    pruned++;
+                }
+                obj->release();
             }
         }
         if (pruned > 0) {

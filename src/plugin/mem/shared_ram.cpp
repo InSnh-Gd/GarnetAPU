@@ -40,7 +40,7 @@ SysmemBackingNode *gBuckets[kHashBuckets];
 uint64_t           gWiredBytes = 0;
 size_t             gWiredCount = 0;
 
-using InitVramInfoFn       = void (*)(void *hwMem);
+using InitVramInfoFn       = bool (*)(void *hwMem);
 using AllocPhysicalFn      = bool (*)(void *vidMem);
 using DeallocPhysicalFn    = void (*)(void *vidMem);
 using GetPhysSegFn         = uint64_t (*)(void *vidMem, uint64_t offset, uint64_t *outLen);
@@ -142,13 +142,16 @@ void releaseBackingNode(SysmemBackingNode *node) {
     IOFree(node, sizeof(SysmemBackingNode));
 }
 
-void hookInitVramInfo(void *hwMem) {
+bool hookInitVramInfo(void *hwMem) {
     auto orig = reinterpret_cast<InitVramInfoFn>(gOrgInitVramInfo);
-    orig(hwMem);
+    const bool ok = orig(hwMem);
+    if (!ok) {
+        return false;
+    }
 
     GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
     if (!rec || !hwMem || !gMemLock) {
-        return;
+        return ok;
     }
     GapuPciOwner::bindHwMem(rec, hwMem);
 
@@ -190,6 +193,7 @@ void hookInitVramInfo(void *hwMem) {
            plan.real_uma_bytes >> 20,
            plan.virtual_vram_bytes >> 20,
            mcBase);
+    return ok;
 }
 
 bool hookAllocPhysical(void *vidMem) {
@@ -232,9 +236,10 @@ bool hookAllocPhysical(void *vidMem) {
         return true;
     }
 
-    // Lazily wire 44-bit DMA DDR5 pages via IOBufferMemoryDescriptor + IODMACommand.
-    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIODirectionInOut, size, GAPU_DMA_ADDR_MASK_44BIT);
+    // Lazily wire non-contiguous scatter-gather DDR5 pages (avoids contiguous-RAM OOM on
+    // fragmented hosts); IODMACommand with 44-bit addressBits enforces the APU DMA limit.
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut, size, PAGE_SIZE);
     if (!buf) {
         SYSLOG("gapu", "[mem] OOM wiring %lluB DDR5 backing for upper VRAM", size);
         reinterpret_cast<DeallocPhysicalFn>(gOrgDeallocPhys)(vidMem);
@@ -362,7 +367,8 @@ uint64_t hookGetPteValue(void *vmm, int level, uint64_t phys, uint32_t flags, ui
 }
 
 bool hookShouldAllocScanoutDcc(const void *resAddr, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    if (GapuPciOwner::getOwnedDeviceCount() > 0 && !GapuModePolicy::config().noGtt) {
+    if (GapuPciOwner::getOwnedDeviceCount() > 0 && !GapuPciOwner::hasAppleNavi2xDgpu() &&
+        !GapuModePolicy::config().noGtt) {
         return false;
     }
     return reinterpret_cast<ShouldAllocDccFn>(gOrgShouldAllocDcc)(resAddr, a, b, c, d);
@@ -452,7 +458,11 @@ size_t snapshotBackedVidMemories(void **outPtrs, size_t maxOut) {
     IOLockLock(gMemLock);
     for (size_t b = 0; b < kHashBuckets && copied < maxOut; ++b) {
         for (SysmemBackingNode *n = gBuckets[b]; n && copied < maxOut; n = n->next) {
-            outPtrs[copied++] = n->vidMemObj;
+            if (auto *obj = static_cast<OSObject *>(n->vidMemObj)) {
+                // Retain under gMemLock so concurrent deallocPhysical() cannot cause UAF in vtrim.
+                obj->retain();
+                outPtrs[copied++] = obj;
+            }
         }
     }
     IOLockUnlock(gMemLock);

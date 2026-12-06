@@ -11,13 +11,21 @@
 
 namespace {
 
-bool containsSubstr(const char *haystack, const char *needle) {
+inline char toLowerAscii(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool containsSubstrCI(const char *haystack, const char *needle) {
     if (!haystack || !needle || !needle[0]) {
         return false;
     }
     const size_t nlen = strlen(needle);
     for (const char *p = haystack; *p != '\0'; ++p) {
-        if (strncmp(p, needle, nlen) == 0) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0' && toLowerAscii(p[i]) == toLowerAscii(needle[i])) {
+            ++i;
+        }
+        if (i == nlen) {
             return true;
         }
     }
@@ -117,21 +125,38 @@ bool findByTtlName(const char *profile, const char *ttlName, BlobView *outView) 
     if (!profile || !ttlName || !outView) {
         return false;
     }
-    // Apple AMDRadeonX6000HWLibs expects VCN firmware payload without the 256-byte amdgpu header.
-    if (containsSubstr(ttlName, "vcn")) {
+    // Apple AMDRadeonX6000HWLibs uses both uppercase tokens (VCN/SDMA/TOC/DMCUB) and
+    // ttl_fw_id__uvd / ttl_fw_id__sdma0 / ttl_fw_id__cp_* identifiers.
+    if (containsSubstrCI(ttlName, "vcn") || containsSubstrCI(ttlName, "uvd")) {
         return findPayload(profile, "vcn", outView);
     }
-    if (containsSubstr(ttlName, "sdma")) {
+    if (containsSubstrCI(ttlName, "sdma")) {
         return findPayload(profile, "sdma", outView);
     }
-    if (containsSubstr(ttlName, "toc")) {
+    if (containsSubstrCI(ttlName, "toc")) {
         return findRaw(profile, "psp_toc", outView);
     }
-    if (containsSubstr(ttlName, "ta")) {
+    if (containsSubstrCI(ttlName, "_ta") || containsSubstrCI(ttlName, "ta_") ||
+        containsSubstrCI(ttlName, "hdcp") || containsSubstrCI(ttlName, "dtm")) {
         return findRaw(profile, "psp_ta", outView);
     }
-    if (containsSubstr(ttlName, "dmcub")) {
+    if (containsSubstrCI(ttlName, "dmcub")) {
         return findRaw(profile, "dmcub", outView);
+    }
+    if (containsSubstrCI(ttlName, "cp_pfp")) {
+        return findPayload(profile, "gc_pfp", outView);
+    }
+    if (containsSubstrCI(ttlName, "cp_ce")) {
+        return findPayload(profile, "gc_ce", outView);
+    }
+    if (containsSubstrCI(ttlName, "cp_mec2")) {
+        return findPayload(profile, "gc_mec2", outView);
+    }
+    if (containsSubstrCI(ttlName, "cp_mec")) {
+        return findPayload(profile, "gc_mec", outView);
+    }
+    if (containsSubstrCI(ttlName, "cp_me")) {
+        return findPayload(profile, "gc_me", outView);
     }
     return false;
 }
