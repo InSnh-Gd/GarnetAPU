@@ -20,21 +20,24 @@ constexpr uint32_t kVcnBoostMinMHz    = 800u;
 constexpr uint32_t kVcnDefaultMinMHz  = 0u;
 constexpr uint32_t kVcnIdleDecayMs    = 3000u;
 
-IOLock       *gVcnLock        = nullptr;
-thread_call_t gVcnDecayTimer  = nullptr;
-int           gVcnBoostMode   = 1; // 0=off, 1=auto (boost on ungate + 3s idle decay), 2=always
-bool          gVcnBoostActive = false;
-bool          gVcnUngated     = false;
+IOLock       *gVcnLock            = nullptr;
+thread_call_t gVcnDecayTimer      = nullptr;
+int           gVcnBoostMode       = 1; // 0=off, 1=auto (boost on ungate + 3s idle decay), 2=always
+bool          gVcnBoostActive     = false;
+bool          gVcnUngated         = false;
+bool          gAppleGvaUngated    = false;
+uint32_t      gMediaExtActiveRefs = 0u;
 
 void vcnIdleDecayCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
     if (!gVcnLock) {
         return;
     }
     IOLockLock(gVcnLock);
-    if (gVcnBoostMode == 1 && gVcnBoostActive && !gVcnUngated) {
+    if (gVcnBoostMode == 1 && gVcnBoostActive && !gVcnUngated && gMediaExtActiveRefs == 0u) {
         GapuDeviceRecord *rec = GapuPciOwner::getPrimaryDevice();
         if (rec && rec->vcnHealthy) {
             (void)GapuSmu13::setVcnMinClockMHz(*rec, kVcnDefaultMinMHz);
+            rec->vcnBoost = false;
         }
         gVcnBoostActive = false;
     }
@@ -81,21 +84,37 @@ uint32_t hookPowerGateVcn(void *hwmgr, uint32_t bgate, uint32_t instance) {
 
     IOLockLock(gVcnLock);
     const bool gate = (bgate != 0u);
-    bool ok = GapuSmu13::powerGateVcn(*rec, gate);
-    if (ok) {
-        gVcnUngated = !gate;
-        if (!gate && gVcnBoostMode >= 1) {
+    gAppleGvaUngated = !gate;
+    bool ok = true;
+    if (!gate) {
+        if (!gVcnUngated) {
+            ok = GapuSmu13::powerGateVcn(*rec, false);
+            if (ok) {
+                gVcnUngated = true;
+            }
+        }
+        if (ok && gVcnBoostMode >= 1) {
             if (gVcnDecayTimer) {
                 (void)thread_call_cancel(gVcnDecayTimer);
             }
             if (!gVcnBoostActive) {
                 (void)GapuSmu13::setVcnMinClockMHz(*rec, kVcnBoostMinMHz);
                 gVcnBoostActive = true;
+                rec->vcnBoost   = true;
             }
-        } else if (gate && gVcnBoostMode == 1 && gVcnBoostActive) {
+        }
+    } else if (gMediaExtActiveRefs == 0u) {
+        if (gVcnUngated) {
+            ok = GapuSmu13::powerGateVcn(*rec, true);
+            if (ok) {
+                gVcnUngated = false;
+            }
+        }
+        if (ok && gVcnBoostMode == 1 && gVcnBoostActive) {
             armIdleDecayLocked();
         }
-    } else {
+    }
+    if (!ok) {
         rec->vcnHealthy = false;
         SYSLOG("gapu", "[vcn3] SMU PowerGateVcn(gate=%u) failed — marking VCN unhealthy (fail-closed)",
                bgate);
@@ -154,11 +173,13 @@ int hookWaitForStamp(void *eventMachine, int ring, uint32_t stamp, uint32_t *out
 namespace GapuVcn3 {
 
 bool init() {
-    gVcnLock        = IOLockAlloc();
-    gVcnDecayTimer  = thread_call_allocate(vcnIdleDecayCallback, nullptr);
-    gVcnBoostMode   = 1;
-    gVcnBoostActive = false;
-    gVcnUngated     = false;
+    gVcnLock            = IOLockAlloc();
+    gVcnDecayTimer      = thread_call_allocate(vcnIdleDecayCallback, nullptr);
+    gVcnBoostMode       = 1;
+    gVcnBoostActive     = false;
+    gVcnUngated         = false;
+    gAppleGvaUngated    = false;
+    gMediaExtActiveRefs = 0u;
     return gVcnLock != nullptr && gVcnDecayTimer != nullptr;
 }
 
@@ -227,6 +248,71 @@ bool setVcnBoostMode(int mode) {
 
 int getVcnBoostMode() {
     return gVcnBoostMode;
+}
+
+void lockVcn() {
+    if (gVcnLock) {
+        IOLockLock(gVcnLock);
+    }
+}
+
+void unlockVcn() {
+    if (gVcnLock) {
+        IOLockUnlock(gVcnLock);
+    }
+}
+
+bool prepareHardwareForDecode(GapuDeviceRecord &rec) {
+    // Caller must hold lockVcn().
+    if (!gVcnLock || GapuModePolicy::config().noVcn || !rec.vcnHealthy) {
+        return false;
+    }
+
+    if (gVcnDecayTimer) {
+        (void)thread_call_cancel(gVcnDecayTimer);
+    }
+
+    if (!gVcnUngated) {
+        if (!GapuSmu13::powerGateVcn(rec, false)) {
+            rec.vcnHealthy = false;
+            SYSLOG("gapu", "[vcn3] MediaExt SMU PowerGateVcn(ungate) failed — marking VCN unhealthy");
+            return false;
+        }
+        gVcnUngated = true;
+    }
+
+    if (gVcnBoostMode >= 1 && !gVcnBoostActive) {
+        if (GapuSmu13::setVcnMinClockMHz(rec, kVcnBoostMinMHz)) {
+            gVcnBoostActive = true;
+            rec.vcnBoost    = true;
+        }
+    }
+
+    gMediaExtActiveRefs++;
+    return true;
+}
+
+void releaseHardwareAfterDecode(GapuDeviceRecord &rec) {
+    // Caller must hold lockVcn().
+    if (!gVcnLock) {
+        return;
+    }
+    if (gMediaExtActiveRefs > 0u) {
+        gMediaExtActiveRefs--;
+    }
+    if (gMediaExtActiveRefs == 0u && !gAppleGvaUngated) {
+        if (gVcnUngated && rec.vcnHealthy && !GapuModePolicy::config().noVcn) {
+            if (GapuSmu13::powerGateVcn(rec, true)) {
+                gVcnUngated = false;
+            } else {
+                rec.vcnHealthy = false;
+                SYSLOG("gapu", "[vcn3] MediaExt SMU PowerGateVcn(gate) failed — marking VCN unhealthy");
+            }
+        }
+        if (gVcnBoostMode == 1 && gVcnBoostActive) {
+            armIdleDecayLocked();
+        }
+    }
 }
 
 } // namespace GapuVcn3

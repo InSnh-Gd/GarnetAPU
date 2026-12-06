@@ -1,0 +1,530 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef GARNETAPU_VCN_RDECODE_H
+#define GARNETAPU_VCN_RDECODE_H
+
+/*
+ * Standard MIT AMD VCN 3.x (vcn_v3_0 / amdgpu_vcn.h) RDECODE hardware message
+ * structures, DPB reference-frame slot manager, and deterministic IB/RB packet
+ * builders for AV1 and VP9 hardware decode on VCN 3.1.2 / 3.1.1 (Radeon 610M).
+ */
+
+#include "gapu_codec_parse.h"
+#include "gapu_vcn_uapi.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ===================== VCN 3.x RDECODE Constants ===================== */
+
+/* VCN 3.x RDECODE message types (rvcn_dec_message_header_t.msg_type) */
+#define RDECODE_MSG_CREATE                     0x00000000u
+#define RDECODE_MSG_DECODE                     0x00000001u
+#define RDECODE_MSG_DESTROY                    0x00000002u
+
+/* VCN 3.x RDECODE sub-message IDs (rvcn_dec_message_index_t.message_id) */
+#define RDECODE_MESSAGE_CREATE                 0x00000001u
+#define RDECODE_MESSAGE_DECODE                 0x00000002u
+#define RDECODE_MESSAGE_VP9                    0x0000000Bu
+#define RDECODE_MESSAGE_DYNAMIC_DPB_T2         0x00000010u
+#define RDECODE_MESSAGE_AV1                    0x00000011u
+
+/* VCN 3.x codec stream types */
+#define RDECODE_CODEC_H264_PERF                0x00000007u
+#define RDECODE_CODEC_H265                     0x00000008u
+#define RDECODE_CODEC_VP9                      0x00000009u
+#define RDECODE_CODEC_AV1                      0x00000010u
+
+/* VCN 3.x RDECODE command buffer target IDs (GPCOM VCPU commands) */
+#define RDECODE_CMD_MSG_BUFFER                 0x00000000u
+#define RDECODE_CMD_DPB_BUFFER                 0x00000001u
+#define RDECODE_CMD_DECODING_TARGET_BUFFER     0x00000002u
+#define RDECODE_CMD_FEEDBACK_BUFFER            0x00000003u
+#define RDECODE_CMD_PROB_TBL_BUFFER            0x00000004u
+#define RDECODE_CMD_SESSION_CONTEXT_BUFFER     0x00000005u
+#define RDECODE_CMD_BITSTREAM_BUFFER           0x00000006u
+#define RDECODE_CMD_IT_SCALING_TABLE_BUFFER    0x00000007u
+#define RDECODE_CMD_CONTEXT_BUFFER             0x00000008u
+
+/* VCN 3.x IB parameter signatures */
+#define RDECODE_IB_PARAM_DECODE_BUFFER         0x00000001u
+#define RDECODE_IB_PARAM_SESSION_CONTEXT       0x00000005u
+#define RDECODE_IB_PARAM_FEEDBACK              0x00000003u
+#define RDECODE_IB_PARAM_END                   0x0000000Fu
+
+/* VCN 3.x GPCOM packet encoding macros (MIT amdgpu_vcn.h) */
+#define RDECODE_PKT_TYPE_S(x)                  (((uint32_t)(x) & 0x7u) << 12)
+#define RDECODE_PKT_TYPE_NORMAL                0u
+#define RDECODE_PKT_TYPE_COND_EXEC             1u
+#define RDECODE_PKT_TYPE_NOP                   2u
+#define RDECODE_PKT_REG_J(reg)                 ((uint32_t)(reg) & 0x0FFFu)
+#define RDECODE_PKT0(reg, mode) \
+    (RDECODE_PKT_TYPE_S(RDECODE_PKT_TYPE_NORMAL) | (((uint32_t)(mode) & 1u) << 15) | RDECODE_PKT_REG_J(reg))
+#define RDECODE_PKT2() \
+    (RDECODE_PKT_TYPE_S(RDECODE_PKT_TYPE_NOP))
+
+/* VCN 3.x decode buffer valid-mask bits */
+#define RDECODE_CMDBUF_FLAGS_MSG_BUFFER        (1u << 0)
+#define RDECODE_CMDBUF_FLAGS_DPB_BUFFER        (1u << 1)
+#define RDECODE_CMDBUF_FLAGS_BITSTREAM_BUFFER  (1u << 2)
+#define RDECODE_CMDBUF_FLAGS_DECODING_TARGET   (1u << 3)
+#define RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER   (1u << 4)
+#define RDECODE_CMDBUF_FLAGS_SESSION_CONTEXT   (1u << 5)
+#define RDECODE_CMDBUF_FLAGS_PROB_TBL_BUFFER   (1u << 6)
+#define RDECODE_CMDBUF_FLAGS_CONTEXT_BUFFER    (1u << 7)
+
+/* VCN 3.x Dynamic DPB flags */
+#define RDECODE_DPB_TYPE_TIER_2                0x00000002u
+#define RDECODE_DYNAMIC_DPB_FLAG_T2            (1u << 0)
+#define RDECODE_SW_MODE_LINEAR                 0u
+#define RDECODE_ARRAY_MODE_LINEAR              0u
+#define RDECODE_OUT_FORMAT_NV12                0u
+#define RDECODE_OUT_FORMAT_P010                1u
+#define RDECODE_FEEDBACK_PROFILING             0x00000001u
+
+/* MIT VCN 3.0/3.1 MMIO dword offsets relative to IP Discovery VCN seg0 base */
+#define GAPU_VCN3_MMUVD_RBC_RB_RPTR            0x0269u
+#define GAPU_VCN3_MMUVD_RBC_RB_WPTR            0x026Au
+#define GAPU_VCN3_MMUVD_RBC_RB_CNTL            0x026Bu
+#define GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR       0x026Cu
+#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO   0x02A4u
+#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI   0x02A5u
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD         0x03C3u
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0       0x03C4u
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1       0x03C5u
+#define GAPU_VCN3_MMUVD_ENGINE_CNTL            0x03C6u
+#define GAPU_VCN3_MMUVD_SCRATCH9               0x03DDu
+#define GAPU_VCN3_MMUVD_NO_OP                  0x03FFu
+#define GAPU_VCN3_MMUVD_STATUS                 0x0589u
+
+/* VCN 3.x ring buffer indirect-buffer & fence opcodes (MIT vcn_v3_0.c) */
+#define GAPU_VCN3_RB_CMD_IB_BASE_LO            0x00000014u
+#define GAPU_VCN3_RB_CMD_IB_BASE_HI            0x00000015u
+#define GAPU_VCN3_RB_CMD_IB_SIZE               0x00000016u
+#define GAPU_VCN3_RB_CMD_FENCE_ADDR_LO         0x00000018u
+#define GAPU_VCN3_RB_CMD_FENCE_ADDR_HI         0x00000019u
+#define GAPU_VCN3_RB_CMD_FENCE_VALUE           0x0000001Au
+#define GAPU_VCN3_RB_CMD_TRAP                  0x0000001Cu
+
+#define RDECODE_MAX_HEADER_INDICES             8u
+#define RDECODE_MSG_HEADER_STATICS             0x00010000u
+
+/* ===================== Standard MIT VCN 3.x Message Structs ===================== */
+
+typedef struct {
+    uint32_t message_id;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t filled;
+} rvcn_dec_message_index_t;
+
+typedef struct {
+    uint32_t                 header_size;
+    uint32_t                 total_size;
+    uint32_t                 num_buffers;
+    uint32_t                 msg_type;
+    uint32_t                 stream_handle;
+    uint32_t                 status_report_feedback_number;
+    rvcn_dec_message_index_t index[RDECODE_MAX_HEADER_INDICES];
+} rvcn_dec_message_header_t;
+
+typedef struct {
+    uint32_t stream_type;
+    uint32_t session_flags;
+    uint32_t width_in_samples;
+    uint32_t height_in_samples;
+} rvcn_dec_message_create_t;
+
+typedef struct {
+    uint32_t stream_type;
+    uint32_t decode_flags;
+    uint32_t width_in_samples;
+    uint32_t height_in_samples;
+
+    uint32_t bsd_size;
+    uint32_t dpb_size;
+    uint32_t dt_size;
+    uint32_t sct_size;
+    uint32_t sc_coeff_size;
+
+    uint32_t hw_ctxt_size;
+    uint32_t sw_ctxt_size;
+    uint32_t pic_param_size;
+    uint32_t mb_cntl_size;
+    uint32_t reserved0[4];
+    uint32_t decode_buffer_flags;
+
+    uint32_t db_pitch;
+    uint32_t db_aligned_height;
+    uint32_t db_tiling_mode;
+    uint32_t db_swizzle_mode;
+    uint32_t db_array_mode;
+    uint32_t db_field_mode;
+    uint32_t db_surf_tile_config;
+
+    uint32_t dt_pitch;
+    uint32_t dt_uv_pitch;
+    uint32_t dt_tiling_mode;
+    uint32_t dt_swizzle_mode;
+    uint32_t dt_array_mode;
+    uint32_t dt_field_mode;
+    uint32_t dt_out_format;
+    uint32_t dt_surf_tile_config;
+    uint32_t dt_uv_surf_tile_config;
+    uint32_t dt_luma_top_offset;
+    uint32_t dt_luma_bottom_offset;
+    uint32_t dt_chroma_top_offset;
+    uint32_t dt_chroma_bottom_offset;
+    uint32_t dt_chromaV_top_offset;
+    uint32_t dt_chromaV_bottom_offset;
+
+    uint32_t mif_wrc_en;
+    uint32_t db_pitch_uv;
+    uint32_t reserved1[2];
+} rvcn_dec_message_decode_t;
+
+typedef struct {
+    uint32_t offset;
+    uint32_t size;
+} rvcn_dec_av1_tile_info_t;
+
+typedef struct {
+    uint32_t wmtype;
+    int32_t  wmmat[6];
+    uint8_t  invalid;
+    uint8_t  reserved[3];
+} rvcn_dec_av1_gm_t;
+
+typedef struct {
+    uint8_t  apply_grain;
+    uint8_t  scaling_points_y[14][2];
+    uint8_t  num_y_points;
+    uint8_t  scaling_points_cb[10][2];
+    uint8_t  num_cb_points;
+    uint8_t  scaling_points_cr[10][2];
+    uint8_t  num_cr_points;
+    uint8_t  scaling_shift;
+    uint8_t  ar_coeff_lag;
+    int8_t   ar_coeffs_y[24];
+    int8_t   ar_coeffs_cb[25];
+    int8_t   ar_coeffs_cr[25];
+    uint8_t  ar_coeff_shift;
+    uint8_t  grain_scale_shift;
+    uint8_t  cb_mult;
+    uint8_t  cb_luma_mult;
+    uint16_t cb_offset;
+    uint8_t  cr_mult;
+    uint8_t  cr_luma_mult;
+    uint16_t cr_offset;
+    uint8_t  overlap_flag;
+    uint8_t  clip_to_restricted_range;
+    uint8_t  chroma_scaling_from_luma;
+    uint8_t  reserved;
+    uint16_t random_seed;
+    uint16_t reserved2;
+} rvcn_dec_av1_fg_t;
+
+typedef struct {
+    uint32_t frame_header_flags;
+    uint32_t current_frame_id;
+    uint32_t frame_offset;
+
+    uint8_t  profile;
+    uint8_t  is_annexb;
+    uint8_t  frame_type;
+    uint8_t  primary_ref_frame;
+
+    uint8_t  curr_pic_idx;
+    uint8_t  sb_size;
+    uint8_t  interp_filter;
+    uint8_t  filter_params[2];
+    uint8_t  filter_params_u;
+    uint8_t  filter_params_v;
+    uint8_t  sharpness_level;
+
+    int8_t   ref_deltas[8];
+    int8_t   mode_deltas[2];
+    uint8_t  base_qindex;
+    int8_t   y_dc_delta_q;
+    int8_t   u_dc_delta_q;
+    int8_t   v_dc_delta_q;
+    int8_t   u_ac_delta_q;
+    int8_t   v_ac_delta_q;
+    uint8_t  qm_y;
+    uint8_t  qm_u;
+    uint8_t  qm_v;
+    uint8_t  delta_q_res;
+    uint8_t  delta_lf_res;
+    uint8_t  tile_cols;
+    uint8_t  tile_rows;
+    uint8_t  tx_mode;
+    uint8_t  reference_mode;
+    uint8_t  chroma_sample_position;
+    uint8_t  reserved0[2];
+
+    uint16_t tile_col_start_sb[65];
+    uint16_t tile_row_start_sb[65];
+    uint16_t context_update_tile_id;
+    uint16_t reserved1;
+
+    uint32_t width;
+    uint32_t height;
+    uint32_t superres_upscaled_width;
+    uint8_t  superres_scale_denominator;
+    uint8_t  order_hint_bits;
+    uint8_t  ref_frame_map[8];
+    uint8_t  frame_refs[7];
+    uint8_t  ref_frame_sign_bias[7];
+
+    uint8_t  bit_depth_luma_minus8;
+    uint8_t  bit_depth_chroma_minus8;
+    uint8_t  feature_mask[8];
+    int16_t  feature_data[8][8];
+
+    uint8_t  cdef_damping;
+    uint8_t  cdef_bits;
+    uint16_t cdef_strengths[16];
+    uint16_t cdef_uv_strengths[16];
+
+    uint8_t  frame_restoration_type[3];
+    uint8_t  log2_restoration_unit_size_minus5[3];
+
+    uint8_t  p010_mode;
+    uint8_t  msb_mode;
+    uint8_t  luma_10to8;
+    uint8_t  chroma_10to8;
+    uint8_t  preskip_segid;
+    uint8_t  last_active_segid;
+    uint8_t  seg_lossless_flag;
+    uint8_t  coded_lossless;
+
+    rvcn_dec_av1_fg_t        film_grain;
+    uint32_t                 uncompressed_header_size;
+    rvcn_dec_av1_gm_t        global_motion[8];
+    uint32_t                 tile_count;
+    rvcn_dec_av1_tile_info_t tile_info[GAPU_AV1_MAX_TILES];
+} rvcn_dec_message_av1_t;
+
+typedef struct {
+    uint32_t frame_header_flags;
+
+    uint8_t  frame_context_idx;
+    uint8_t  reset_frame_context;
+    uint8_t  curr_pic_idx;
+    uint8_t  interp_filter;
+
+    uint8_t  filter_level;
+    uint8_t  sharpness_level;
+    uint8_t  lf_adj_level[8][4][2];
+    uint8_t  base_qindex;
+    int8_t   y_dc_delta_q;
+    int8_t   uv_ac_delta_q;
+    int8_t   uv_dc_delta_q;
+
+    uint8_t  log2_tile_cols;
+    uint8_t  log2_tile_rows;
+    uint8_t  tx_mode;
+    uint8_t  reference_mode;
+    uint8_t  chroma_format;
+    uint8_t  ref_frame_map[8];
+    uint8_t  frame_refs[3];
+    uint8_t  ref_frame_sign_bias[3];
+    uint8_t  frame_to_show;
+
+    uint8_t  bit_depth_luma_minus8;
+    uint8_t  bit_depth_chroma_minus8;
+    uint8_t  p010_mode;
+    uint8_t  msb_mode;
+    uint8_t  luma_10to8;
+    uint8_t  chroma_10to8;
+    uint8_t  reserved0[2];
+
+    uint32_t uncompressed_header_size;
+    uint32_t compressed_header_size;
+    uint8_t  seg_feature_mask[8];
+    int16_t  seg_feature_data[8][4];
+} rvcn_dec_message_vp9_t;
+
+typedef struct {
+    uint32_t dpbConfigFlags;
+    uint32_t dpbLumaPitch;
+    uint32_t dpbLumaAlignedHeight;
+    uint32_t dpbLumaAlignedSize;
+
+    uint32_t dpbChromaPitch;
+    uint32_t dpbChromaAlignedHeight;
+    uint32_t dpbChromaAlignedSize;
+
+    uint8_t  dpbArraySize;
+    uint8_t  dpbCurArraySlice;
+    uint8_t  dpbRefArraySlice[16];
+    uint8_t  dpbReserved0[2];
+
+    uint32_t dpbAddrLo[16];
+    uint32_t dpbAddrHi[16];
+    uint32_t dpbCurrLo;
+    uint32_t dpbCurrHi;
+    uint32_t dpbCurrPicIdx;
+    uint32_t dpbReserved1[3];
+} rvcn_dec_message_dynamic_dpb_t2_t;
+
+typedef struct {
+    uint32_t header_size;
+    uint32_t total_size;
+    uint32_t num_buffers;
+    uint32_t status_report_feedback_number;
+    uint32_t status;
+    uint32_t reserved[3];
+} rvcn_dec_feedback_header_t;
+
+typedef struct {
+    uint32_t size;
+    uint32_t decoding_time;
+    uint32_t decode_plus_overhead;
+    uint32_t master_timer_ticks;
+} rvcn_dec_feedback_profiling_t;
+
+/* VCN 3.x IB buffer address bundle */
+typedef struct {
+    uint32_t valid_mask;           /* RDECODE_CMDBUF_FLAGS_* */
+    uint64_t msg_buffer_addr;
+    uint64_t dpb_buffer_addr;
+    uint64_t bitstream_buffer_addr;
+    uint64_t target_buffer_addr;
+    uint64_t feedback_buffer_addr;
+    uint64_t session_context_addr;
+    uint64_t prob_tbl_addr;
+    uint64_t context_buffer_addr;
+} gapu_vcn_ib_addrs_t;
+
+/* ===================== DPB Reference-Frame Slot Manager ===================== */
+
+#define GAPU_VCN_DPB_MAX_SURFACES  16u
+#define GAPU_VCN_DPB_INVALID_IDX   0xFFu
+
+typedef struct {
+    bool     valid;
+    bool     pinned;
+    uint8_t  ref_count;
+    uint8_t  order_hint;
+    uint32_t buffer_handle;
+    uint64_t dma_addr;
+    uint32_t luma_pitch;
+    uint32_t chroma_offset;
+    uint32_t byte_size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t last_used_frame;
+} gapu_vcn_dpb_surface_t;
+
+typedef struct {
+    gapu_vcn_dpb_surface_t surfaces[GAPU_VCN_DPB_MAX_SURFACES];
+    uint8_t                ref_map[GAPU_VCN_MAX_DPB_SLOTS]; /* ref slot 0..7 -> surface idx or 0xFF */
+    uint32_t               active_surface_count;
+} gapu_vcn_dpb_t;
+
+/* Frame decode submission parameters for packet builders. */
+typedef struct {
+    uint32_t stream_handle;
+    uint32_t feedback_number;
+    uint32_t bitstream_size;
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t output_luma_pitch;
+    uint32_t output_chroma_offset;
+    uint32_t output_total_size;
+    uint64_t output_dma_addr;
+    uint8_t  curr_pic_idx;
+    bool     output_p010;
+} gapu_vcn_decode_params_t;
+
+/* ===================== Public API ===================== */
+
+/* Alignment helpers for VCN 3.x surfaces. */
+uint32_t gapu_vcn_align_pitch(uint32_t width, uint32_t bytes_per_pixel);
+uint32_t gapu_vcn_align_height(uint32_t height);
+
+/* DPB slot lifecycle operations. */
+void gapu_vcn_dpb_init(gapu_vcn_dpb_t *dpb);
+
+bool gapu_vcn_dpb_bind_surface(gapu_vcn_dpb_t *dpb,
+                               uint8_t         surf_idx,
+                               uint32_t        buffer_handle,
+                               uint64_t        dma_addr,
+                               uint32_t        luma_pitch,
+                               uint32_t        chroma_offset,
+                               uint32_t        byte_size);
+
+void gapu_vcn_dpb_unbind_handle(gapu_vcn_dpb_t *dpb, uint32_t buffer_handle);
+
+bool gapu_vcn_dpb_alloc_surface(gapu_vcn_dpb_t *dpb,
+                                uint32_t        frame_num,
+                                uint8_t        *out_surf_idx);
+
+bool gapu_vcn_dpb_evict_lru(gapu_vcn_dpb_t *dpb, uint8_t *out_surf_idx);
+
+void gapu_vcn_dpb_apply_refresh(gapu_vcn_dpb_t *dpb,
+                                uint8_t         surf_idx,
+                                uint8_t         refresh_frame_flags,
+                                uint32_t        width,
+                                uint32_t        height,
+                                uint8_t         order_hint,
+                                uint32_t        frame_num);
+
+bool gapu_vcn_dpb_lookup_ref(const gapu_vcn_dpb_t *dpb,
+                             uint8_t               ref_slot,
+                             uint8_t              *out_surf_idx,
+                             uint64_t             *out_dma_addr);
+
+void gapu_vcn_dpb_export_ref_info(const gapu_vcn_dpb_t  *dpb,
+                                  gapu_ref_frame_info_t  out_refs[GAPU_VCN_MAX_DPB_SLOTS]);
+
+/* Deterministic RDECODE message builders (returns bytes written, or 0 on error/overflow). */
+size_t gapu_vcn_build_create_msg(uint8_t         *out_buf,
+                                 size_t           out_cap,
+                                 uint32_t         stream_handle,
+                                 uint32_t         feedback_num,
+                                 gapu_vcn_codec_t codec,
+                                 uint32_t         width,
+                                 uint32_t         height);
+
+size_t gapu_vcn_build_destroy_msg(uint8_t  *out_buf,
+                                  size_t    out_cap,
+                                  uint32_t  stream_handle,
+                                  uint32_t  feedback_num);
+
+size_t gapu_vcn_build_av1_decode_msg(uint8_t                        *out_buf,
+                                     size_t                          out_cap,
+                                     const gapu_av1_seq_hdr_t       *seq,
+                                     const gapu_av1_frame_hdr_t     *frame,
+                                     const gapu_vcn_dpb_t           *dpb,
+                                     const gapu_vcn_decode_params_t *params);
+
+size_t gapu_vcn_build_vp9_decode_msg(uint8_t                        *out_buf,
+                                     size_t                          out_cap,
+                                     const gapu_vp9_frame_hdr_t     *frame,
+                                     const gapu_vcn_dpb_t           *dpb,
+                                     const gapu_vcn_decode_params_t *params);
+
+/* Deterministic VCN 3.1.x IB command-buffer dword emitter (returns dwords written, or 0 on error). */
+size_t gapu_vcn_build_decode_ib(uint32_t                  *out_dwords,
+                                size_t                     max_dwords,
+                                const gapu_vcn_ib_addrs_t *addrs);
+
+/* Emit VCN 3.1.x RB indirect-buffer exec + fence commands (returns dwords written, or 0 on error). */
+size_t gapu_vcn_build_rb_submit(uint32_t *out_dwords,
+                                size_t    max_dwords,
+                                uint64_t  ib_dma_addr,
+                                uint32_t  ib_size_dwords,
+                                uint64_t  fence_dma_addr,
+                                uint32_t  fence_value);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNETAPU_VCN_RDECODE_H */

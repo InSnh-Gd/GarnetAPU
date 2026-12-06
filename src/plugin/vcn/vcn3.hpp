@@ -2,6 +2,8 @@
 #ifndef GARNETAPU_VCN_VCN3_HPP
 #define GARNETAPU_VCN_VCN3_HPP
 
+#include "pci_owner.hpp"
+
 #include <Headers/kern_patcher.hpp>
 #include <stdint.h>
 
@@ -18,6 +20,15 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index);
 // Runtime VCN clock boost mode (debug.gapu_vcnboost: 0=off, 1=auto 3s idle decay, 2=always).
 bool setVcnBoostMode(int mode);
 int  getVcnBoostMode();
+
+// D17 shared VCN serialization lock (shared between AppleGVA and AMDGarnetAPUVcnUserClient).
+void lockVcn();
+void unlockVcn();
+
+// Shared SMU/VCN power-gate + boost state machine for AV1/VP9 MediaExtension submissions.
+// Caller MUST hold lockVcn() around prepareHardwareForDecode() .. releaseHardwareAfterDecode().
+bool prepareHardwareForDecode(GapuDeviceRecord &rec);
+void releaseHardwareAfterDecode(GapuDeviceRecord &rec);
 
 } // namespace GapuVcn3
 

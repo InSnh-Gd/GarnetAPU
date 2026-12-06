@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>GarnetAPU AV1/VP9 Video Decoder</string>
+    <key>CFBundleExecutable</key>
+    <string>GarnetAPUVideoDecoder</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.garnetapu.GarnetAPUApp.VideoDecoder</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>GarnetAPUVideoDecoder</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>EXAppExtensionAttributes</key>
+    <dict>
+        <key>EXExtensionPointIdentifier</key>
+        <string>com.apple.mediaextension.videodecoder</string>
+        <key>ClassImplementationID</key>
+        <string>org.garnetapu.GarnetAPUApp.VideoDecoder.Extension</string>
+        <key>EXPrincipalClass</key>
+        <string>GapuVideoDecoderExtension</string>
+        <key>CodecInfo</key>
+        <array>
+            <dict>
+                <key>CodecType</key>
+                <string>av01</string>
+                <key>CodecName</key>
+                <string>AMD Radeon 610M AV1 Hardware Decoder (GarnetAPU)</string>
+            </dict>
+            <dict>
+                <key>CodecType</key>
+                <string>vp09</string>
+                <key>CodecName</key>
+                <string>AMD Radeon 610M VP9 Hardware Decoder (GarnetAPU)</string>
+            </dict>
+        </array>
+        <key>ObjectName</key>
+        <string>AMD Radeon 610M VCN 3.1 AV1/VP9 Decoder</string>
+    </dict>
+    <key>NSHumanReadableCopyright</key>
+    <string>MIT License - GarnetAPU Project</string>
+</dict>
+</plist>
