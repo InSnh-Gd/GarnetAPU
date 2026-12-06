@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: MIT
+#include "pci_owner.hpp"
+
+#include "gapu_contract.h"
+#include "gapu_ipdisc.h"
+#include "mode_policy.hpp"
+#include "resolver.hpp"
+#include "vbios_vfct.hpp"
+
+#include <Headers/kern_util.hpp>
+#include <IOKit/IOLib.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
+#include <string.h>
+
+namespace {
+
+constexpr uint32_t kRegRccConfigMemsize = 0x0DE3u;
+constexpr uint32_t kRegPcieIndex2Byte   = 0x0038u;
+constexpr uint32_t kRegPcieData2Byte    = 0x003Cu;
+constexpr size_t   kIpDiscTmrTailOffset = 64u * 1024u;
+constexpr size_t   kIpDiscTmrSize       = 10u * 1024u;
+
+IOLock          *gLock = nullptr;
+IOLock          *gSmnLock = nullptr;
+GapuDeviceRecord gDevices[kGapuMaxDevices];
+size_t           gDeviceCount = 0;
+
+bool             gGlobalCoreFailed  = false;
+bool             gHasGarnetRdna4    = false;
+bool             gHasNvidiaGpu      = false;
+bool             gHasAppleNavi2x    = false;
+bool             gHasOtherDisplay   = false;
+
+using ExtRead8Fn  = uint8_t  (*)(IOPCIDevice *, IOByteCount);
+using ExtRead16Fn = uint16_t (*)(IOPCIDevice *, IOByteCount);
+using ExtRead32Fn = uint32_t (*)(IOPCIDevice *, IOByteCount);
+
+mach_vm_address_t gOrgExtRead8  = 0;
+mach_vm_address_t gOrgExtRead16 = 0;
+mach_vm_address_t gOrgExtRead32 = 0;
+
+void readIpDiscoveryFromBar0(GapuDeviceRecord &rec) {
+    if (rec.ipDiscReady || !rec.pci) {
+        return;
+    }
+
+    IODeviceMemory *bar0 = rec.pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    if (!bar0) {
+        return;
+    }
+    rec.bar0Phys = static_cast<uint64_t>(bar0->getPhysicalAddress());
+    rec.bar0Size = static_cast<uint64_t>(bar0->getLength());
+
+    uint32_t memsizeMB = 0;
+    if (GapuPciOwner::readMmio32(rec, kRegRccConfigMemsize * 4u, &memsizeMB)) {
+        rec.configMemsizeMB = memsizeMB;
+    }
+
+    uint64_t vramBytes = static_cast<uint64_t>(memsizeMB) << 20;
+    if (vramBytes == 0 || vramBytes > rec.bar0Size) {
+        vramBytes = rec.bar0Size;
+    }
+    if (vramBytes < kIpDiscTmrTailOffset) {
+        return;
+    }
+
+    IOMemoryMap *tmrMap = bar0->createMappingInTask(
+        kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache | kIOMapReadOnly,
+        vramBytes - kIpDiscTmrTailOffset, kIpDiscTmrSize);
+    if (!tmrMap) {
+        return;
+    }
+
+    auto *buf = static_cast<uint8_t *>(IOMalloc(kIpDiscTmrSize));
+    if (buf) {
+        const auto *src = reinterpret_cast<const volatile uint8_t *>(tmrMap->getVirtualAddress());
+        for (size_t i = 0; i < kIpDiscTmrSize; ++i) {
+            buf[i] = src[i];
+        }
+
+        gapu_ipdisc_view_t view {};
+        if (gapu_ipdisc_parse(buf, kIpDiscTmrSize, &view) == GAPU_IPDISC_OK) {
+            gapu_ip_entry_t ip {};
+            if (gapu_ipdisc_find_ip(buf, kIpDiscTmrSize, &view, GAPU_HWID_GC, 0, &ip) == GAPU_IPDISC_OK &&
+                ip.num_bases > 0) {
+                rec.gcSeg0Base = ip.bases[0];
+            }
+            if (gapu_ipdisc_find_ip(buf, kIpDiscTmrSize, &view, GAPU_HWID_MMHUB, 0, &ip) == GAPU_IPDISC_OK &&
+                ip.num_bases > 1) {
+                rec.mmhubSeg1Base = ip.bases[1];
+            }
+            if (gapu_ipdisc_find_ip(buf, kIpDiscTmrSize, &view, GAPU_HWID_SDMA0, 0, &ip) == GAPU_IPDISC_OK &&
+                ip.num_bases > 0) {
+                rec.sdma0Seg0Base = ip.bases[0];
+            }
+            if (gapu_ipdisc_find_ip(buf, kIpDiscTmrSize, &view, GAPU_HWID_DMU, 0, &ip) == GAPU_IPDISC_OK &&
+                ip.num_bases > 2) {
+                rec.dmuSeg2Base = ip.bases[2];
+            }
+            rec.ipDiscReady = true;
+            SYSLOG("gapu", "[pci] IP Discovery cached: gc0=0x%x mmhub1=0x%x sdma0=0x%x dmu2=0x%x",
+                   rec.gcSeg0Base, rec.mmhubSeg1Base, rec.sdma0Seg0Base, rec.dmuSeg2Base);
+        }
+        IOFree(buf, kIpDiscTmrSize);
+    }
+    tmrMap->release();
+}
+
+GapuDeviceRecord *inspectOrRegisterPci(IOPCIDevice *pci) {
+    if (!pci || !gOrgExtRead32) {
+        return nullptr;
+    }
+
+    // Fast path: check existing table under lock.
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].pci == pci) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+
+    // Read real hardware IDs through the original unhooked function.
+    auto orig32 = reinterpret_cast<ExtRead32Fn>(gOrgExtRead32);
+    const uint32_t idReg    = orig32(pci, kIOPCIConfigVendorID);
+    const uint16_t vendorId = static_cast<uint16_t>(idReg & 0xFFFFu);
+    const uint16_t deviceId = static_cast<uint16_t>(idReg >> 16);
+    if (vendorId == 0xFFFFu || vendorId == 0u) {
+        return nullptr;
+    }
+
+    const uint32_t classRev  = orig32(pci, kIOPCIConfigRevisionID);
+    const uint8_t  revId     = static_cast<uint8_t>(classRev & 0xFFu);
+    const uint32_t classCode = classRev >> 8;
+
+    // Classify companion GPUs without ever modifying them.
+    if (gapu_is_garnet_rdna4_pci(vendorId, deviceId)) {
+        gHasGarnetRdna4 = true;
+        return nullptr;
+    }
+    if (gapu_is_nullmoth_nvidia_pci(vendorId, classCode)) {
+        gHasNvidiaGpu = true;
+        return nullptr;
+    }
+    if (gapu_is_apple_navi2x_dgpu_pci(vendorId, deviceId)) {
+        gHasAppleNavi2x = true;
+        gHasOtherDisplay = true;
+        return nullptr;
+    }
+
+    const gapu_asic_profile_t *prof = gapu_match_pci_device(vendorId, deviceId, classCode);
+    if (!prof) {
+        if (((classCode >> 16) & 0xFFu) == GAPU_PCI_CLASS_DISPLAY) {
+            gHasOtherDisplay = true;
+        }
+        return nullptr;
+    }
+
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].pci == pci) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    if (gDeviceCount >= kGapuMaxDevices) {
+        IOLockUnlock(gLock);
+        return nullptr;
+    }
+
+    GapuDeviceRecord &rec = gDevices[gDeviceCount++];
+    memset(&rec, 0, sizeof(rec));
+    rec.pci          = pci;
+    rec.profile      = prof;
+    rec.realVendorId = vendorId;
+    rec.realDeviceId = deviceId;
+    rec.realRevId    = revId;
+    rec.classCode    = classCode;
+    rec.bus          = static_cast<uint8_t>(pci->getBusNumber());
+    rec.dev          = static_cast<uint8_t>(pci->getDeviceNumber());
+    rec.func         = static_cast<uint8_t>(pci->getFunctionNumber());
+    rec.vcnHealthy   = !GapuModePolicy::config().noVcn;
+    IOLockUnlock(gLock);
+
+    SYSLOG("gapu", "[pci] claimed %s (%04x:%04x rev=%02x @ %02x:%02x.%u) -> spoof %04x rev %02x",
+           prof->name, vendorId, deviceId, revId, rec.bus, rec.dev, rec.func,
+           prof->spoof_device_id, prof->spoof_rev_id);
+    return &rec;
+}
+
+uint8_t hookExtRead8(IOPCIDevice *self, IOByteCount offset) {
+    auto orig8 = reinterpret_cast<ExtRead8Fn>(gOrgExtRead8);
+    uint8_t val = orig8(self, offset);
+    if (gGlobalCoreFailed) {
+        return val;
+    }
+    if (offset == kIOPCIConfigRevisionID) {
+        if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
+            if (!rec->coreFailed && rec->profile) {
+                return rec->profile->spoof_rev_id;
+            }
+        }
+    }
+    return val;
+}
+
+uint16_t hookExtRead16(IOPCIDevice *self, IOByteCount offset) {
+    auto orig16 = reinterpret_cast<ExtRead16Fn>(gOrgExtRead16);
+    uint16_t val = orig16(self, offset);
+    if (gGlobalCoreFailed) {
+        return val;
+    }
+    if (offset == kIOPCIConfigDeviceID) {
+        if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
+            if (!rec->coreFailed && rec->profile) {
+                return rec->profile->spoof_device_id;
+            }
+        }
+    }
+    return val;
+}
+
+uint32_t hookExtRead32(IOPCIDevice *self, IOByteCount offset) {
+    auto orig32 = reinterpret_cast<ExtRead32Fn>(gOrgExtRead32);
+    uint32_t val = orig32(self, offset);
+    if (gGlobalCoreFailed) {
+        return val;
+    }
+    if (offset == kIOPCIConfigVendorID || offset == kIOPCIConfigRevisionID) {
+        if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
+            if (!rec->coreFailed && rec->profile) {
+                if (offset == kIOPCIConfigVendorID) {
+                    return (static_cast<uint32_t>(rec->profile->spoof_device_id) << 16) |
+                           static_cast<uint32_t>(rec->realVendorId);
+                }
+                if (offset == kIOPCIConfigRevisionID) {
+                    return (val & 0xFFFFFF00u) | static_cast<uint32_t>(rec->profile->spoof_rev_id);
+                }
+            }
+        }
+    }
+    return val;
+}
+
+const char *modeToString(gapu_mode_t m) {
+    switch (m) {
+    case GAPU_MODE_HEADLESS: return GAPU_MODE_STR_HEADLESS;
+    case GAPU_MODE_VFB:      return GAPU_MODE_STR_VFB;
+    case GAPU_MODE_DISPLAY:  return GAPU_MODE_STR_DISPLAY;
+    default:                 return GAPU_MODE_STR_OFF;
+    }
+}
+
+} // namespace
+
+namespace GapuPciOwner {
+
+bool init() {
+    gLock    = IOLockAlloc();
+    gSmnLock = IOLockAlloc();
+    memset(gDevices, 0, sizeof(gDevices));
+    gDeviceCount = 0;
+    return gLock != nullptr && gSmnLock != nullptr;
+}
+
+bool installPciHooks(KernelPatcher &patcher, size_t pciKextIndex) {
+    const GapuHookSpec specs[] = {
+        {
+            "__ZN11IOPCIDevice19extendedConfigRead8Ey",
+            reinterpret_cast<mach_vm_address_t>(hookExtRead8),
+            &gOrgExtRead8, nullptr, nullptr, 0, GapuHookTier::Core, "pci"
+        },
+        {
+            "__ZN11IOPCIDevice20extendedConfigRead16Ey",
+            reinterpret_cast<mach_vm_address_t>(hookExtRead16),
+            &gOrgExtRead16, nullptr, nullptr, 0, GapuHookTier::Core, "pci"
+        },
+        {
+            "__ZN11IOPCIDevice20extendedConfigRead32Ey",
+            reinterpret_cast<mach_vm_address_t>(hookExtRead32),
+            &gOrgExtRead32, nullptr, nullptr, 0, GapuHookTier::Core, "pci"
+        },
+    };
+    GapuResolveSummary summary {};
+    if (!GapuResolver::applyHooks(patcher, pciKextIndex, specs, arrsize(specs), &summary)) {
+        setGlobalCoreFailed();
+        return false;
+    }
+    return true;
+}
+
+void setGlobalCoreFailed() {
+    gGlobalCoreFailed = true;
+}
+
+bool isGlobalCoreFailed() {
+    return gGlobalCoreFailed;
+}
+
+GapuDeviceRecord *findByPci(IOPCIDevice *pci) {
+    if (!pci || !gLock) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].pci == pci) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+    return nullptr;
+}
+
+GapuDeviceRecord *findByAccel(void *accelObj) {
+    if (!accelObj || !gLock) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].accelObj == accelObj) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+    return nullptr;
+}
+
+GapuDeviceRecord *findByHwMem(void *hwMemObj) {
+    if (!hwMemObj || !gLock) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (gDevices[i].hwMemObj == hwMemObj) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+    return nullptr;
+}
+
+GapuDeviceRecord *getPrimaryDevice() {
+    if (!gLock) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    GapuDeviceRecord *hit = gDeviceCount > 0 ? &gDevices[0] : nullptr;
+    IOLockUnlock(gLock);
+    return hit;
+}
+
+size_t getOwnedDeviceCount() {
+    return gDeviceCount;
+}
+
+void bindAccel(IOPCIDevice *pci, void *accelObj) {
+    if (GapuDeviceRecord *rec = findByPci(pci)) {
+        rec->accelObj = accelObj;
+    }
+}
+
+void bindHwMem(GapuDeviceRecord *rec, void *hwMemObj) {
+    if (rec) {
+        rec->hwMemObj = hwMemObj;
+    }
+}
+
+bool hasGarnetRdna4()     { return gHasGarnetRdna4; }
+bool hasNvidiaGpu()       { return gHasNvidiaGpu; }
+bool hasAppleNavi2xDgpu() { return gHasAppleNavi2x; }
+bool hasOtherDisplayGpu() { return gHasOtherDisplay; }
+
+bool ensureMmioMapped(GapuDeviceRecord &rec) {
+    if (rec.mmioBase != nullptr) {
+        return true;
+    }
+    if (!rec.pci) {
+        return false;
+    }
+    IODeviceMemory *bar5 = rec.pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+    if (!bar5) {
+        return false;
+    }
+    rec.bar5Phys = static_cast<uint64_t>(bar5->getPhysicalAddress());
+    rec.bar5Size = static_cast<uint64_t>(bar5->getLength());
+    IOMemoryMap *map = bar5->map(kIOMapInhibitCache);
+    if (!map) {
+        return false;
+    }
+    rec.mmioMap  = map;
+    rec.mmioBase = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    rec.mmioLen  = static_cast<size_t>(map->getLength());
+    return rec.mmioBase != nullptr;
+}
+
+bool readMmio32(GapuDeviceRecord &rec, uint32_t byteOffset, uint32_t *outVal) {
+    if (!outVal || (byteOffset & 3u) != 0u || !ensureMmioMapped(rec)) {
+        return false;
+    }
+    if (byteOffset > rec.mmioLen || (rec.mmioLen - byteOffset) < 4u) {
+        return false;
+    }
+    const auto *reg = reinterpret_cast<const volatile uint32_t *>(rec.mmioBase + byteOffset);
+    *outVal = *reg;
+    return true;
+}
+
+bool writeMmio32(GapuDeviceRecord &rec, uint32_t byteOffset, uint32_t val) {
+    if ((byteOffset & 3u) != 0u || !ensureMmioMapped(rec)) {
+        return false;
+    }
+    if (byteOffset > rec.mmioLen || (rec.mmioLen - byteOffset) < 4u) {
+        return false;
+    }
+    auto *reg = reinterpret_cast<volatile uint32_t *>(rec.mmioBase + byteOffset);
+    *reg = val;
+    return true;
+}
+
+bool readSmn32(GapuDeviceRecord &rec, uint32_t smnAddr, uint32_t *outVal) {
+    if (!gSmnLock || !outVal) {
+        return false;
+    }
+    IOLockLock(gSmnLock);
+    bool ok = writeMmio32(rec, kRegPcieIndex2Byte, smnAddr) &&
+              readMmio32(rec, kRegPcieData2Byte, outVal);
+    IOLockUnlock(gSmnLock);
+    return ok;
+}
+
+bool writeSmn32(GapuDeviceRecord &rec, uint32_t smnAddr, uint32_t val) {
+    if (!gSmnLock) {
+        return false;
+    }
+    IOLockLock(gSmnLock);
+    bool ok = writeMmio32(rec, kRegPcieIndex2Byte, smnAddr) &&
+              writeMmio32(rec, kRegPcieData2Byte, val);
+    IOLockUnlock(gSmnLock);
+    return ok;
+}
+
+void finalizeMatchedDevice(GapuDeviceRecord &rec) {
+    if (rec.propertiesPublished || !rec.pci || gGlobalCoreFailed) {
+        return;
+    }
+
+    ensureMmioMapped(rec);
+    readIpDiscoveryFromBar0(rec);
+
+    gapu_mode_t mode = GapuModePolicy::resolveForDevice(rec);
+    gapu_gva_state_t gva = GapuModePolicy::resolveGvaForDevice(rec, mode);
+    rec.mode     = mode;
+    rec.gvaState = gva;
+
+    if (mode == GAPU_MODE_OFF) {
+        rec.coreFailed = true;
+        rec.pci->setProperty(GAPU_PROP_MODE, GAPU_MODE_STR_OFF);
+        rec.pci->setProperty(GAPU_PROP_STATUS, "disabled-by-policy");
+        rec.propertiesPublished = true;
+        return;
+    }
+
+    // Attach ACPI VFCT VBIOS if no explicit OpenCore override exists.
+    GapuVbiosVfct::attachToDevice(rec);
+
+    // Mode 1 (headless): quiesce dangling UEFI GOP OTG if active and set native "headless" property.
+    if (mode == GAPU_MODE_HEADLESS) {
+        GapuModePolicy::quiesceUefiGopIfNeeded(rec);
+        rec.pci->setProperty("headless", kOSBooleanTrue);
+    }
+
+    // Publish ownership, matching, and iGPU identity properties.
+    rec.pci->setProperty(GAPU_PROP_OWNER, kOSBooleanTrue);
+    rec.pci->setProperty(GAPU_PROP_MODE, modeToString(mode));
+    rec.pci->setProperty(GAPU_PROP_GVA_STATE, gva == GAPU_GVA_ACTIVE ? "active" : "off");
+    rec.pci->setProperty(GAPU_PROP_STATUS, "active");
+
+    if (auto *num = OSNumber::withNumber(rec.realDeviceId, 32)) {
+        rec.pci->setProperty(GAPU_PROP_REAL_DEV_ID, num);
+        num->release();
+    }
+    if (auto *num = OSNumber::withNumber(rec.realRevId, 32)) {
+        rec.pci->setProperty(GAPU_PROP_REAL_REV_ID, num);
+        num->release();
+    }
+
+    rec.pci->setProperty("LoadAccelerator", kOSBooleanTrue);
+    rec.pci->setProperty("LoadHWServices", kOSBooleanTrue);
+
+    const uint32_t ignoreNdrv = 1u;
+    if (auto *d = OSData::withBytes(&ignoreNdrv, sizeof(ignoreNdrv))) {
+        rec.pci->setProperty(GAPU_PROP_IGNORE_NDRV, d);
+        d->release();
+    }
+    const uint8_t builtIn = 0u;
+    if (auto *d = OSData::withBytes(&builtIn, sizeof(builtIn))) {
+        rec.pci->setProperty("built-in", d);
+        d->release();
+    }
+
+    char slotBuf[32];
+    snprintf(slotBuf, sizeof(slotBuf), "Internal@%u,%u,%u", rec.bus, rec.dev, rec.func);
+    rec.pci->setProperty("AAPL,slot-name", slotBuf);
+
+    if (!rec.pci->getProperty("model")) {
+        const char *m = GAPU_MODEL_DEFAULT;
+        if (auto *d = OSData::withBytes(m, static_cast<unsigned int>(strlen(m) + 1u))) {
+            rec.pci->setProperty("model", d);
+            d->release();
+        }
+    }
+
+    rec.propertiesPublished = true;
+    SYSLOG("gapu", "[pci] finalized %s mode=%s gva=%s mem=%uMB",
+           rec.profile ? rec.profile->name : "610M",
+           modeToString(mode),
+           gva == GAPU_GVA_ACTIVE ? "active" : "off",
+           rec.configMemsizeMB);
+}
+
+} // namespace GapuPciOwner
