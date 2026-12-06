@@ -16,6 +16,10 @@
 
 namespace {
 
+constexpr uint32_t kRegMmIndexByte      = 0x0000u;
+constexpr uint32_t kRegMmDataByte       = 0x0004u;
+constexpr uint32_t kRegMmIndexHiByte    = 0x0018u;
+constexpr uint32_t kMmIndexVramMask     = 0x80000000u;
 constexpr uint32_t kRegRccConfigMemsize = 0x0DE3u;
 constexpr uint32_t kRegPcieIndex2Byte   = 0x0038u;
 constexpr uint32_t kRegPcieData2Byte    = 0x003Cu;
@@ -43,6 +47,41 @@ mach_vm_address_t gOrgExtRead8  = 0;
 mach_vm_address_t gOrgExtRead16 = 0;
 mach_vm_address_t gOrgExtRead32 = 0;
 
+bool readVramViaMmIndex(GapuDeviceRecord &rec, uint64_t vramByteAddr, uint8_t *dst, size_t len) {
+    if (!dst || (len & 3u) != 0u || (vramByteAddr & 3u) != 0u || !GapuPciOwner::ensureMmioMapped(rec)) {
+        return false;
+    }
+    uint32_t savedIdx = 0, savedHi = 0;
+    (void)GapuPciOwner::readMmio32(rec, kRegMmIndexByte, &savedIdx);
+    (void)GapuPciOwner::readMmio32(rec, kRegMmIndexHiByte, &savedHi);
+
+    uint32_t lastHi = 0xFFFFFFFFu;
+    auto *out32 = reinterpret_cast<uint32_t *>(dst);
+    const size_t dwords = len / 4u;
+    bool ok = true;
+    for (size_t i = 0; i < dwords; ++i) {
+        const uint64_t pos = vramByteAddr + (static_cast<uint64_t>(i) * 4u);
+        const uint32_t lo  = static_cast<uint32_t>(pos & 0x7FFFFFFFu) | kMmIndexVramMask;
+        const uint32_t hi  = static_cast<uint32_t>(pos >> 31);
+        if (hi != lastHi) {
+            if (!GapuPciOwner::writeMmio32(rec, kRegMmIndexHiByte, hi)) {
+                ok = false;
+                break;
+            }
+            lastHi = hi;
+        }
+        if (!GapuPciOwner::writeMmio32(rec, kRegMmIndexByte, lo) ||
+            !GapuPciOwner::readMmio32(rec, kRegMmDataByte, &out32[i])) {
+            ok = false;
+            break;
+        }
+    }
+
+    (void)GapuPciOwner::writeMmio32(rec, kRegMmIndexHiByte, savedHi);
+    (void)GapuPciOwner::writeMmio32(rec, kRegMmIndexByte, savedIdx);
+    return ok;
+}
+
 void readIpDiscoveryFromBar0(GapuDeviceRecord &rec) {
     if (rec.ipDiscReady || !rec.pci) {
         return;
@@ -61,27 +100,40 @@ void readIpDiscoveryFromBar0(GapuDeviceRecord &rec) {
     }
 
     uint64_t vramBytes = static_cast<uint64_t>(memsizeMB) << 20;
-    if (vramBytes == 0 || vramBytes > rec.bar0Size) {
+    if (vramBytes == 0) {
         vramBytes = rec.bar0Size;
     }
     if (vramBytes < kIpDiscTmrTailOffset) {
         return;
     }
 
-    IOMemoryMap *tmrMap = bar0->createMappingInTask(
-        kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache | kIOMapReadOnly,
-        vramBytes - kIpDiscTmrTailOffset, kIpDiscTmrSize);
-    if (!tmrMap) {
+    auto *buf = static_cast<uint8_t *>(IOMalloc(kIpDiscTmrSize));
+    if (!buf) {
         return;
     }
+    memset(buf, 0, kIpDiscTmrSize);
 
-    auto *buf = static_cast<uint8_t *>(IOMalloc(kIpDiscTmrSize));
-    if (buf) {
-        const auto *src = reinterpret_cast<const volatile uint8_t *>(tmrMap->getVirtualAddress());
-        for (size_t i = 0; i < kIpDiscTmrSize; ++i) {
-            buf[i] = src[i];
+    const uint64_t tmrOff = vramBytes - kIpDiscTmrTailOffset;
+    bool haveRaw = false;
+
+    // If full UMA fits inside BAR0, map directly; otherwise (e.g. 512 MiB UMA on 256 MiB BAR0)
+    // read via MM_INDEX/MM_INDEX_HI/MM_DATA indirect VRAM access (MIT amdgpu_device_vram_access).
+    if (tmrOff + kIpDiscTmrSize <= rec.bar0Size) {
+        if (IOMemoryMap *tmrMap = bar0->createMappingInTask(
+                kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache | kIOMapReadOnly,
+                tmrOff, kIpDiscTmrSize)) {
+            const auto *src = reinterpret_cast<const volatile uint8_t *>(tmrMap->getVirtualAddress());
+            for (size_t i = 0; i < kIpDiscTmrSize; ++i) {
+                buf[i] = src[i];
+            }
+            tmrMap->release();
+            haveRaw = true;
         }
+    } else {
+        haveRaw = readVramViaMmIndex(rec, tmrOff, buf, kIpDiscTmrSize);
+    }
 
+    if (haveRaw) {
         gapu_ipdisc_view_t view {};
         if (gapu_ipdisc_parse(buf, kIpDiscTmrSize, &view) == GAPU_IPDISC_OK) {
             gapu_ip_entry_t ip {};
@@ -102,12 +154,12 @@ void readIpDiscoveryFromBar0(GapuDeviceRecord &rec) {
                 rec.dmuSeg2Base = ip.bases[2];
             }
             rec.ipDiscReady = true;
-            SYSLOG("gapu", "[pci] IP Discovery cached: gc0=0x%x mmhub1=0x%x sdma0=0x%x dmu2=0x%x",
+            SYSLOG("gapu", "[pci] IP Discovery cached (off=0x%llx): gc0=0x%x mmhub1=0x%x sdma0=0x%x dmu2=0x%x",
+                   static_cast<unsigned long long>(tmrOff),
                    rec.gcSeg0Base, rec.mmhubSeg1Base, rec.sdma0Seg0Base, rec.dmuSeg2Base);
         }
-        IOFree(buf, kIpDiscTmrSize);
     }
-    tmrMap->release();
+    IOFree(buf, kIpDiscTmrSize);
 }
 
 GapuDeviceRecord *inspectOrRegisterPci(IOPCIDevice *pci) {

@@ -4,14 +4,20 @@
 
 #include <string.h>
 
-/* Public ACPI SDT + AMD UEFI_ACPI_VFCT wire layout (little-endian). */
+/* Public ACPI SDT + AMD UEFI_ACPI_VFCT wire layout (little-endian, MIT amdgpu_bios.c).
+ *   0x00..0x23 (36B): ACPI SDT header (Signature="VFCT", Length at +0x04)
+ *   0x24..0x33 (16B): TableUUID[16]
+ *   0x34..0x37 ( 4B): VBIOSImageOffset (typically 0x4C = 76)
+ *   0x38..0x3B ( 4B): Lib1ImageOffset
+ *   0x3C..0x4B (16B): Reserved[4]
+ */
 #define VFCT_ACPI_HDR_SIZE      36u
-#define VFCT_HEADER_MIN_SIZE    84u  /* 36-byte ACPI header + 48-byte VFCT body */
+#define VFCT_HEADER_MIN_SIZE    76u  /* 0x4C: 36-byte ACPI header + 40-byte VFCT body */
 #define VFCT_OFF_LENGTH         4u
-#define VFCT_OFF_IMAGE_OFFSET   80u
+#define VFCT_OFF_IMAGE_OFFSET   52u  /* 0x34 */
 
-/* VFCT_IMAGE_HEADER (48 bytes) followed by GOP_VBIOS_CONTENT metadata (24 bytes). */
-#define VFCT_IMG_HDR_SIZE       48u
+/* VFCT_IMAGE_HEADER (28 bytes = 0x1C) immediately followed by VBIOSContent[ImageLength]. */
+#define VFCT_IMG_HDR_SIZE       28u
 #define VFCT_IMG_OFF_PCIBUS     0u
 #define VFCT_IMG_OFF_PCIDEV     4u
 #define VFCT_IMG_OFF_PCIFUNC    8u
@@ -21,7 +27,6 @@
 #define VFCT_IMG_OFF_SSID       18u
 #define VFCT_IMG_OFF_REVISION   20u
 #define VFCT_IMG_OFF_IMGLEN     24u
-#define VFCT_IMG_OFF_COMPLETE   28u
 
 #define ATOM_ROM_MIN_SIZE       512u
 #define ATOM_ROM_MAX_SIZE       (256u * 1024u)
@@ -99,7 +104,6 @@ gapu_vfct_status_t gapu_vfct_extract_vbios(const uint8_t     *table,
         uint16_t vendor    = rd16(hdr + VFCT_IMG_OFF_VENDOR);
         uint16_t device    = rd16(hdr + VFCT_IMG_OFF_DEVICE);
         uint32_t img_len   = rd32(hdr + VFCT_IMG_OFF_IMGLEN);
-        uint8_t  complete  = hdr[VFCT_IMG_OFF_COMPLETE];
 
         /* Zero-length entry terminates VFCT GOP image list. */
         if (img_len == 0u) {
@@ -117,7 +121,7 @@ gapu_vfct_status_t gapu_vfct_extract_vbios(const uint8_t     *table,
                              : (gapu_match_pci_device(vendor, device,
                                                       GAPU_PCI_CLASS_DISPLAY << 16) != NULL));
 
-        if (id_match && complete != 0u) {
+        if (id_match) {
             matched_any = true;
             if (!valid_atom_rom(table + payload_off, (size_t)img_len)) {
                 return GAPU_VFCT_ERR_BAD_ROM;

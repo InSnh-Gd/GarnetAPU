@@ -184,33 +184,32 @@ static void test_vfct_parser(void) {
     uint8_t buf[2048];
     memset(buf, 0, sizeof(buf));
 
-    const size_t img_start = 84u;
+    const size_t img_start = 76u;  /* 0x4C: standard AMD UEFI_ACPI_VFCT header size */
+    const size_t hdr_size  = 28u;  /* 0x1C: VFCT_IMAGE_HEADER size */
     const size_t rom1_len  = 512u;
     const size_t rom2_len  = 512u;
-    const size_t total_len = img_start + 48u + rom1_len + 48u + rom2_len;
+    const size_t total_len = img_start + hdr_size + rom1_len + hdr_size + rom2_len;
 
     memcpy(buf, "VFCT", 4u);
     wr32(buf + 4u, (uint32_t)total_len);
-    wr32(buf + 80u, (uint32_t)img_start);
+    wr32(buf + 52u, (uint32_t)img_start); /* VBIOSImageOffset at 0x34 */
 
     /* Entry 0: unrelated GPU (1002:7590) */
     uint8_t *e0 = buf + img_start;
     wr16(e0 + 12u, 0x1002u);
     wr16(e0 + 14u, 0x7590u);
     wr32(e0 + 24u, (uint32_t)rom1_len);
-    e0[28u] = 1u;
 
     /* Entry 1: Raphael 610M (1002:164E) with valid Option ROM + ATOM header */
-    uint8_t *e1 = e0 + 48u + rom1_len;
+    uint8_t *e1 = e0 + hdr_size + rom1_len;
     wr32(e1 + 0u, 0x75u); /* bus */
     wr32(e1 + 4u, 0x00u); /* dev */
     wr32(e1 + 8u, 0x00u); /* func */
     wr16(e1 + 12u, 0x1002u);
     wr16(e1 + 14u, 0x164Eu);
     wr32(e1 + 24u, (uint32_t)rom2_len);
-    e1[28u] = 1u;
 
-    uint8_t *rom2 = e1 + 48u;
+    uint8_t *rom2 = e1 + hdr_size;
     rom2[0] = 0x55u;
     rom2[1] = 0xAAu;
     wr16(rom2 + 0x48u, 0x0100u);

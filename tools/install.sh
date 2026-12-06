@@ -285,10 +285,10 @@ verify_full_sip() {
     if command -v kmutil >/dev/null 2>&1; then
         local loaded=""
         loaded=$(kmutil showloaded --list-only 2>/dev/null || true)
-        printf '%s\n' "$loaded" | grep -q 'org\.garnetapu\.GarnetAPU' && has_gapu_loaded=1 || true
-        printf '%s\n' "$loaded" | grep -q 'org\.garnet\.driver'        && has_garnet=1      || true
-        printf '%s\n' "$loaded" | grep -q 'AMFIAnchor'                 && has_amfianchor=1  || true
-        printf '%s\n' "$loaded" | grep -q 'com\.nullmoth\.NVRM'        && has_nullmoth=1    || true
+        printf '%s\n' "$loaded" | grep 'org\.garnetapu\.GarnetAPU' >/dev/null 2>&1 && has_gapu_loaded=1 || true
+        printf '%s\n' "$loaded" | grep 'org\.garnet\.driver'        >/dev/null 2>&1 && has_garnet=1      || true
+        printf '%s\n' "$loaded" | grep 'AMFIAnchor'                 >/dev/null 2>&1 && has_amfianchor=1  || true
+        printf '%s\n' "$loaded" | grep 'com\.nullmoth\.NVRM'        >/dev/null 2>&1 && has_nullmoth=1    || true
     fi
     if [ -d "/Library/NullMoth" ]; then
         has_nullmoth=1

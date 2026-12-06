@@ -108,10 +108,12 @@ detect_coexistence_stack() {
     local has_garnet=0
     local has_nullmoth=0
     if command -v kmutil >/dev/null 2>&1; then
-        if kmutil showloaded --list-only 2>/dev/null | grep -q 'org\.garnet\.driver'; then
+        local loaded=""
+        loaded=$(kmutil showloaded --list-only 2>/dev/null || true)
+        if printf '%s\n' "$loaded" | grep 'org\.garnet\.driver' >/dev/null 2>&1; then
             has_garnet=1
         fi
-        if kmutil showloaded --list-only 2>/dev/null | grep -q 'com\.nullmoth\.NVRM'; then
+        if printf '%s\n' "$loaded" | grep 'com\.nullmoth\.NVRM' >/dev/null 2>&1; then
             has_nullmoth=1
         fi
     fi
@@ -185,7 +187,7 @@ disable_kext_in_esp_fallback() {
 append_gapuoff_if_relaxed_sip() {
     # Never attempt to mutate system-GUID boot-args when Full SIP is enabled.
     if command -v csrutil >/dev/null 2>&1; then
-        if csrutil status 2>/dev/null | grep -qi 'enabled'; then
+        if csrutil status 2>/dev/null | grep -i 'enabled' >/dev/null 2>&1; then
             return 1
         fi
     fi
@@ -215,7 +217,7 @@ check_system_alive() {
         return 1
     fi
     if command -v ioreg >/dev/null 2>&1; then
-        if ! ioreg -r -c IOPCIDevice -d 3 2>/dev/null | grep -qE '"GarnetAPUOwner" = Yes|"GapuProbe,Active" = Yes'; then
+        if ! ioreg -r -c IOPCIDevice -d 3 2>/dev/null | grep -E '"GarnetAPUOwner" = Yes|"GapuProbe,Active" = Yes' >/dev/null 2>&1; then
             return 1
         fi
     fi

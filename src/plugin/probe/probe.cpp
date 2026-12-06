@@ -20,7 +20,11 @@
 
 namespace {
 
-// Verified GFX10.3 / NBIO / DCN 3.1.5 read-only register offsets (in dwords).
+// Verified GFX10.3 / NBIO / DCN 3.1.5 register offsets.
+constexpr uint32_t kRegMmIndexByte           = 0x0000u;
+constexpr uint32_t kRegMmDataByte            = 0x0004u;
+constexpr uint32_t kRegMmIndexHiByte         = 0x0018u;
+constexpr uint32_t kMmIndexVramMask          = 0x80000000u;
 constexpr uint32_t kRegRccConfigMemsize      = 0x0DE3u; // Byte offset 0x378C
 constexpr uint32_t kRegGcMcVmFbOffset        = 0x16E7u; // GC BASE_IDX 0
 constexpr uint32_t kRegGcMcVmFbLocationBase  = 0x16FCu; // GC BASE_IDX 0
@@ -41,6 +45,53 @@ inline bool mmioRead32(const volatile uint8_t *base, size_t mapLen,
     const auto *reg = reinterpret_cast<const volatile uint32_t *>(base + byteOffset);
     *outVal = *reg;
     return true;
+}
+
+inline bool mmioWrite32(volatile uint8_t *base, size_t mapLen,
+                        uint32_t byteOffset, uint32_t val) {
+    if (!base || (byteOffset & 3u) != 0u ||
+        byteOffset > mapLen || (mapLen - byteOffset) < 4u) {
+        return false;
+    }
+    auto *reg = reinterpret_cast<volatile uint32_t *>(base + byteOffset);
+    *reg = val;
+    return true;
+}
+
+bool probeReadVramViaMmIndex(volatile uint8_t *mmio, size_t mmioLen,
+                             uint64_t vramByteAddr, uint8_t *dst, size_t len) {
+    if (!mmio || !dst || (len & 3u) != 0u || (vramByteAddr & 3u) != 0u) {
+        return false;
+    }
+    uint32_t savedIdx = 0, savedHi = 0;
+    (void)mmioRead32(mmio, mmioLen, kRegMmIndexByte, &savedIdx);
+    (void)mmioRead32(mmio, mmioLen, kRegMmIndexHiByte, &savedHi);
+
+    uint32_t lastHi = 0xFFFFFFFFu;
+    auto *out32 = reinterpret_cast<uint32_t *>(dst);
+    const size_t dwords = len / 4u;
+    bool ok = true;
+    for (size_t i = 0; i < dwords; ++i) {
+        const uint64_t pos = vramByteAddr + (static_cast<uint64_t>(i) * 4u);
+        const uint32_t lo  = static_cast<uint32_t>(pos & 0x7FFFFFFFu) | kMmIndexVramMask;
+        const uint32_t hi  = static_cast<uint32_t>(pos >> 31);
+        if (hi != lastHi) {
+            if (!mmioWrite32(mmio, mmioLen, kRegMmIndexHiByte, hi)) {
+                ok = false;
+                break;
+            }
+            lastHi = hi;
+        }
+        if (!mmioWrite32(mmio, mmioLen, kRegMmIndexByte, lo) ||
+            !mmioRead32(mmio, mmioLen, kRegMmDataByte, &out32[i])) {
+            ok = false;
+            break;
+        }
+    }
+
+    (void)mmioWrite32(mmio, mmioLen, kRegMmIndexHiByte, savedHi);
+    (void)mmioWrite32(mmio, mmioLen, kRegMmIndexByte, savedIdx);
+    return ok;
 }
 
 void setU64Prop(IOPCIDevice *pci, const char *key, uint64_t val) {
@@ -86,6 +137,12 @@ void probeAcpiVfctReadOnly(IOPCIDevice *pci, uint16_t vendorId, uint16_t deviceI
         char buf[32];
         snprintf(buf, sizeof(buf), "err-%d", static_cast<int>(st));
         pci->setProperty(GAPU_PROBE_PROP_VFCT_STATUS, buf);
+        setU32Prop(pci, GAPU_PROBE_PROP_VFCT_LEN, static_cast<uint32_t>(len));
+        const unsigned int dumpLen = static_cast<unsigned int>(len < 128u ? len : 128u);
+        if (auto *hdrData = OSData::withBytes(bytes, dumpLen)) {
+            pci->setProperty(GAPU_PROBE_PROP_VFCT_RAW, hdrData);
+            hdrData->release();
+        }
         SYSLOG("gapu", "[probe] VFCT parse status=%d (table=%zu bytes)",
                static_cast<int>(st), len);
     }
@@ -161,9 +218,9 @@ void inspectMatched610M(IOPCIDevice *pci, const gapu_asic_profile_t *prof) {
            pci->getBusNumber(), pci->getDeviceNumber(), pci->getFunctionNumber(),
            bar0Size >> 20, bar5Size >> 10);
 
-    // Map BAR5 read-only for status registers (zero writes).
-    IOMemoryMap *mmioMap = bar5 ? bar5->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
-    const auto *mmio = mmioMap ? reinterpret_cast<const volatile uint8_t *>(mmioMap->getVirtualAddress()) : nullptr;
+    // Map BAR5 uncached (needed for status reads + MM_INDEX/MM_INDEX_HI selector when UMA > BAR0).
+    IOMemoryMap *mmioMap = bar5 ? bar5->map(kIOMapInhibitCache) : nullptr;
+    auto *mmio = mmioMap ? reinterpret_cast<volatile uint8_t *>(mmioMap->getVirtualAddress()) : nullptr;
     const size_t mmioLen = mmioMap ? static_cast<size_t>(mmioMap->getLength()) : 0;
 
     uint32_t memsizeMB = 0;
@@ -171,42 +228,52 @@ void inspectMatched610M(IOPCIDevice *pci, const gapu_asic_profile_t *prof) {
         setU32Prop(pci, GAPU_PROBE_PROP_MEMSIZE_MB, memsizeMB);
     }
 
-    // Read IP Discovery TMR from BAR0 tail (vram_size - 64 KiB) strictly read-only.
+    // Read IP Discovery TMR from VRAM tail (vram_size - 64 KiB): direct BAR0 map when
+    // UMA fits inside BAR0, or MM_INDEX/MM_INDEX_HI/MM_DATA when UMA > BAR0 (e.g. 512MB / 256MB).
     gapu_ipdisc_view_t ipView {};
     bool ipDiscValid = false;
     uint8_t *ipBuf = nullptr;
 
     uint64_t vramBytes = static_cast<uint64_t>(memsizeMB) << 20;
-    if (vramBytes == 0 || vramBytes > bar0Size) {
+    if (vramBytes == 0) {
         vramBytes = bar0Size;
     }
-    if (bar0 && vramBytes >= kIpDiscTmrTailOffset) {
+    if (vramBytes >= kIpDiscTmrTailOffset) {
         const uint64_t tmrOff = vramBytes - kIpDiscTmrTailOffset;
-        IOMemoryMap *tmrMap = bar0->createMappingInTask(
-            kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache | kIOMapReadOnly,
-            tmrOff, kIpDiscTmrSize);
-        if (tmrMap) {
-            ipBuf = static_cast<uint8_t *>(IOMalloc(kIpDiscTmrSize));
-            if (ipBuf) {
-                const auto *src = reinterpret_cast<const volatile uint8_t *>(tmrMap->getVirtualAddress());
-                for (size_t i = 0; i < kIpDiscTmrSize; ++i) {
-                    ipBuf[i] = src[i];
-                }
-                if (gapu_ipdisc_parse(ipBuf, kIpDiscTmrSize, &ipView) == GAPU_IPDISC_OK) {
-                    ipDiscValid = true;
-                    setU32Prop(pci, GAPU_PROBE_PROP_IPDISC_SIG, GAPU_IPDISC_BINARY_SIG);
-                    if (auto *raw = OSData::withBytes(ipBuf, static_cast<unsigned int>(ipView.binary_size))) {
-                        pci->setProperty(GAPU_PROBE_PROP_IPDISC_RAW, raw);
-                        raw->release();
+        ipBuf = static_cast<uint8_t *>(IOMalloc(kIpDiscTmrSize));
+        if (ipBuf) {
+            memset(ipBuf, 0, kIpDiscTmrSize);
+            bool haveRaw = false;
+            if (bar0 && tmrOff + kIpDiscTmrSize <= bar0Size) {
+                if (IOMemoryMap *tmrMap = bar0->createMappingInTask(
+                        kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache | kIOMapReadOnly,
+                        tmrOff, kIpDiscTmrSize)) {
+                    const auto *src = reinterpret_cast<const volatile uint8_t *>(tmrMap->getVirtualAddress());
+                    for (size_t i = 0; i < kIpDiscTmrSize; ++i) {
+                        ipBuf[i] = src[i];
                     }
-                    SYSLOG("gapu", "[probe] IP Discovery OK: bin=%uB ipds=v%u die0_ips=%u",
-                           ipView.binary_size, ipView.ipds_ver, ipView.die0_ip_count);
-                } else {
-                    setU32Prop(pci, GAPU_PROBE_PROP_IPDISC_SIG, 0);
-                    SYSLOG("gapu", "[probe] IP Discovery invalid/absent at BAR0+%llu", tmrOff);
+                    tmrMap->release();
+                    haveRaw = true;
                 }
+            } else if (mmio) {
+                haveRaw = probeReadVramViaMmIndex(mmio, mmioLen, tmrOff, ipBuf, kIpDiscTmrSize);
             }
-            tmrMap->release();
+
+            if (haveRaw && gapu_ipdisc_parse(ipBuf, kIpDiscTmrSize, &ipView) == GAPU_IPDISC_OK) {
+                ipDiscValid = true;
+                setU32Prop(pci, GAPU_PROBE_PROP_IPDISC_SIG, GAPU_IPDISC_BINARY_SIG);
+                if (auto *raw = OSData::withBytes(ipBuf, static_cast<unsigned int>(ipView.binary_size))) {
+                    pci->setProperty(GAPU_PROBE_PROP_IPDISC_RAW, raw);
+                    raw->release();
+                }
+                SYSLOG("gapu", "[probe] IP Discovery OK (off=0x%llx): bin=%uB ipds=v%u die0_ips=%u",
+                       static_cast<unsigned long long>(tmrOff),
+                       ipView.binary_size, ipView.ipds_ver, ipView.die0_ip_count);
+            } else {
+                setU32Prop(pci, GAPU_PROBE_PROP_IPDISC_SIG, 0);
+                SYSLOG("gapu", "[probe] IP Discovery invalid/absent at VRAM+0x%llx (haveRaw=%d)",
+                       static_cast<unsigned long long>(tmrOff), haveRaw ? 1 : 0);
+            }
         }
     }
 
