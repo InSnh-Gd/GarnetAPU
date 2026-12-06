@@ -722,6 +722,7 @@ void syncGvaProperties(GapuDeviceRecord &rec) {
     };
     static const char *const kAllGvaKeys[] = {
         "IOGVACodec", "IOGVAHEVCDecode", "IOGVAHEVCDecodeCapabilities",
+        "IOGVAVP9Decode", "IOGVAVP9DecodeCapabilities",
         "IOGVAScaler", "IOGVAXDecode",
     };
 
@@ -933,9 +934,8 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
         d->release();
     }
 
-    char slotBuf[32];
-    snprintf(slotBuf, sizeof(slotBuf), "Internal@%u,%u,%u", rec.bus, rec.dev, rec.func);
-    rec.pci->setProperty("AAPL,slot-name", slotBuf);
+    // Verified Tahoe 25G332 SPDisplaysReporter reads AAPL,slot-name directly into sppci_slot_name.
+    rec.pci->setProperty("AAPL,slot-name", "Built In");
 
     if (!rec.pci->getProperty("model")) {
         const char *m = GAPU_MODEL_DEFAULT;

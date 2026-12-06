@@ -4,6 +4,7 @@
 #include "gapu_abi_probe.h"
 #include "gapu_mem_policy.h"
 #include "hw_ip/ip_discovery.hpp"
+#include "mem/vtrim.hpp"
 #include "mode_policy.hpp"
 #include "pci_owner.hpp"
 #include "resolver.hpp"
@@ -14,6 +15,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 namespace {
@@ -40,22 +42,57 @@ size_t             gHwMemCount = 0;
 SysmemBackingNode *gBuckets[kHashBuckets];
 uint64_t           gWiredBytes = 0;
 size_t             gWiredCount = 0;
+bool               gDccEnabled = true;
 
-using InitVramInfoFn       = bool (*)(void *hwMem);
-using AllocPhysicalFn      = bool (*)(void *vidMem);
-using DeallocPhysicalFn    = void (*)(void *vidMem);
-using GetPhysSegFn         = uint64_t (*)(void *vidMem, uint64_t offset, uint64_t *outLen);
-using AdjustVramAddrFn     = uint64_t (*)(void *hwMem, uint64_t addr);
-using GetPteValueFn        = uint64_t (*)(void *vmm, int level, uint64_t phys, uint32_t flags, uint32_t frag);
-using ShouldAllocDccFn     = bool (*)(const void *resAddr, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+// Verified Tahoe 25G332 AMDRadeonX6000_AMDHWMemory allocator constants:
+// - _gAMDHWMemoryAllocationTypeNames[0] = "Visible" (lower real UMA)
+// - _gAMDHWMemoryAllocationTypeNames[1] = "Non-Visible" (upper Mechanism B pool)
+// - _eOP_ORIGINATOR == 4 is passed by AMDAccelVidMemory::allocPhysical for
+//   displayable/scanout (0x40000 / +0x138) and 256MB-aligned aperture (0x20000) paths.
+constexpr uint32_t kAmdMemAllocTypeVisible    = 0u;
+constexpr uint32_t kAmdMemAllocTypeNonVisible = 1u;
+constexpr uint32_t kAmdOpOriginatorDisplay    = 4u;
+// Verified Tahoe 25G332 IOAccelResource2::accelerator pointer offset (+0x18).
+constexpr size_t   kResourceAccelOffset       = 0x18u;
 
-mach_vm_address_t gOrgInitVramInfo   = 0;
-mach_vm_address_t gOrgAllocPhysical  = 0;
-mach_vm_address_t gOrgDeallocPhys    = 0;
-mach_vm_address_t gOrgGetPhysSeg     = 0;
-mach_vm_address_t gOrgAdjustVramAddr = 0;
-mach_vm_address_t gOrgGetPteValue    = 0;
-mach_vm_address_t gOrgShouldAllocDcc = 0;
+using InitVramInfoFn           = bool (*)(void *hwMem);
+using AllocPhysicalFn          = bool (*)(void *vidMem);
+using DeallocPhysicalFn        = void (*)(void *vidMem);
+using GetPhysSegFn             = uint64_t (*)(void *vidMem, uint64_t offset, uint64_t *outLen);
+using AdjustVramAddrFn         = uint64_t (*)(void *hwMem, uint64_t addr);
+using GetPteValueFn            = uint64_t (*)(void *vmm, int level, uint64_t phys, uint32_t flags, uint32_t frag);
+using AllocNonContigRangeFn    = bool (*)(void *hwMem, void *elem,
+                                          uint64_t size, uint64_t align,
+                                          uint64_t rangeStart, uint64_t rangeSize,
+                                          bool reserve, bool contiguous,
+                                          uint64_t blockSize,
+                                          uint32_t originator, uint32_t opType);
+using AllocNonContigTypeFn     = bool (*)(void *hwMem, void *elem,
+                                          uint64_t size, uint64_t align,
+                                          uint32_t allocType,
+                                          bool reserve, bool contiguous,
+                                          uint64_t blockSize,
+                                          uint32_t originator, uint32_t opType);
+using AllocLargeBlocksFn       = bool (*)(void *hwMem, void *elem,
+                                          uint64_t size, uint64_t align,
+                                          uint64_t minBlockSize,
+                                          uint32_t originator, uint32_t opType,
+                                          bool strictUpperOnly);
+using ShouldAllocDccFn         = bool (*)(const void *resAddr, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+using DetermineDccAllocBytesFn = uint32_t (*)(void *resAddr, uint32_t inSize,
+                                              uint32_t *outSize, const void *params);
+
+mach_vm_address_t gOrgInitVramInfo       = 0;
+mach_vm_address_t gOrgAllocPhysical      = 0;
+mach_vm_address_t gOrgDeallocPhys        = 0;
+mach_vm_address_t gOrgGetPhysSeg         = 0;
+mach_vm_address_t gOrgAdjustVramAddr     = 0;
+mach_vm_address_t gOrgGetPteValue        = 0;
+mach_vm_address_t gOrgAllocNonContigRng  = 0;
+mach_vm_address_t gOrgAllocNonContigType = 0;
+mach_vm_address_t gOrgAllocLargeBlocks   = 0;
+mach_vm_address_t gOrgShouldAllocDcc     = 0;
+mach_vm_address_t gOrgDetermineDcc       = 0;
 
 gapu_hwmem_vram_layout_t gHwMemLayout  {};
 gapu_vidmem_layout_t     gVidMemLayout {};
@@ -384,12 +421,185 @@ uint64_t hookGetPteValue(void *vmm, int level, uint64_t phys, uint32_t flags, ui
     return reinterpret_cast<GetPteValueFn>(gOrgGetPteValue)(vmm, level, phys, flags, frag);
 }
 
+bool lookupOwnedHwMem(void *hwMem, uint64_t *outMcBase, gapu_mem_plan_t *outPlan) {
+    if (!hwMem || !gMemLock) {
+        return false;
+    }
+    bool found = false;
+    IOLockLock(gMemLock);
+    if (HwMemState *st = findHwMemStateLocked(hwMem)) {
+        if (outMcBase) {
+            *outMcBase = st->mcBase;
+        }
+        if (outPlan) {
+            *outPlan = st->plan;
+        }
+        found = true;
+    }
+    IOLockUnlock(gMemLock);
+    return found;
+}
+
+bool isResourceOwnedByGapu(const void *resAddr) {
+    if (!resAddr) {
+        return false;
+    }
+    void *accel = *reinterpret_cast<void *const *>(
+        static_cast<const uint8_t *>(resAddr) + kResourceAccelOffset);
+    return GapuPciOwner::findByAccel(accel) != nullptr;
+}
+
+bool hookAllocNonContigRange(void *hwMem, void *elem,
+                             uint64_t size, uint64_t align,
+                             uint64_t rangeStart, uint64_t rangeSize,
+                             bool reserve, bool contiguous,
+                             uint64_t blockSize,
+                             uint32_t originator, uint32_t opType) {
+    auto orig = reinterpret_cast<AllocNonContigRangeFn>(gOrgAllocNonContigRng);
+    uint64_t mcBase = 0;
+    gapu_mem_plan_t plan {};
+    if (!lookupOwnedHwMem(hwMem, &mcBase, &plan) || !plan.mech_b_enabled ||
+        plan.real_uma_bytes == 0u) {
+        return orig(hwMem, elem, size, align, rangeStart, rangeSize,
+                    reserve, contiguous, blockSize, originator, opType);
+    }
+
+    const uint64_t lowerEnd = mcBase + plan.real_uma_bytes;
+    if (lowerEnd < mcBase) {
+        return orig(hwMem, elem, size, align, rangeStart, rangeSize,
+                    reserve, contiguous, blockSize, originator, opType);
+    }
+
+    const bool isScanout = (originator == kAmdOpOriginatorDisplay);
+    if (isScanout) {
+        // Keep all display/scanout allocations strictly inside lower real UMA (+0x68)
+        // so DCN HUBP (VMID 0) never scans out an upper Mechanism B virtual MC address.
+        if (rangeStart >= lowerEnd || rangeStart < mcBase) {
+            rangeStart = mcBase;
+            rangeSize  = plan.real_uma_bytes;
+        } else if (rangeSize > (lowerEnd - rangeStart)) {
+            rangeSize = lowerEnd - rangeStart;
+        }
+        const bool ok = orig(hwMem, elem, size, align, rangeStart, rangeSize,
+                             reserve, contiguous, blockSize, originator, opType);
+        if (!ok) {
+            GapuVtrim::triggerSoon();
+        }
+        return ok;
+    }
+
+    bool ok = orig(hwMem, elem, size, align, rangeStart, rangeSize,
+                   reserve, contiguous, blockSize, originator, opType);
+    if (!ok) {
+        GapuVtrim::triggerSoon();
+        // Dual-pool fallback: if an upper Mechanism B allocation failed, retry lower real UMA.
+        // Never move a lower-pool request to upper pool here because the caller may require BAR0 CPU access.
+        if (rangeStart >= lowerEnd) {
+            ok = orig(hwMem, elem, size, align, mcBase, plan.real_uma_bytes,
+                      reserve, contiguous, blockSize, originator, opType);
+        }
+    }
+    return ok;
+}
+
+bool hookAllocNonContigType(void *hwMem, void *elem,
+                            uint64_t size, uint64_t align,
+                            uint32_t allocType,
+                            bool reserve, bool contiguous,
+                            uint64_t blockSize,
+                            uint32_t originator, uint32_t opType) {
+    auto orig = reinterpret_cast<AllocNonContigTypeFn>(gOrgAllocNonContigType);
+    uint64_t mcBase = 0;
+    gapu_mem_plan_t plan {};
+    if (!lookupOwnedHwMem(hwMem, &mcBase, &plan) || !plan.mech_b_enabled ||
+        plan.real_uma_bytes == 0u) {
+        return orig(hwMem, elem, size, align, allocType,
+                    reserve, contiguous, blockSize, originator, opType);
+    }
+
+    const bool isScanout = (originator == kAmdOpOriginatorDisplay);
+    if (isScanout && allocType != kAmdMemAllocTypeVisible) {
+        allocType = kAmdMemAllocTypeVisible;
+    }
+
+    bool ok = orig(hwMem, elem, size, align, allocType,
+                   reserve, contiguous, blockSize, originator, opType);
+    if (!ok) {
+        GapuVtrim::triggerSoon();
+        // Non-scanout upper-pool failure -> safe fallback to CPU-visible lower real UMA.
+        if (!isScanout && allocType == kAmdMemAllocTypeNonVisible) {
+            ok = orig(hwMem, elem, size, align, kAmdMemAllocTypeVisible,
+                      reserve, contiguous, blockSize, originator, opType);
+        }
+    }
+    return ok;
+}
+
+bool hookAllocLargeBlocks(void *hwMem, void *elem,
+                          uint64_t size, uint64_t align,
+                          uint64_t minBlockSize,
+                          uint32_t originator, uint32_t opType,
+                          bool strictUpperOnly) {
+    auto orig = reinterpret_cast<AllocLargeBlocksFn>(gOrgAllocLargeBlocks);
+    uint64_t mcBase = 0;
+    gapu_mem_plan_t plan {};
+    if (!lookupOwnedHwMem(hwMem, &mcBase, &plan) || !plan.mech_b_enabled ||
+        plan.real_uma_bytes == 0u) {
+        return orig(hwMem, elem, size, align, minBlockSize, originator, opType, strictUpperOnly);
+    }
+
+    const bool isScanout = (originator == kAmdOpOriginatorDisplay);
+    if (isScanout) {
+        // allocateLargeBlocks targets allocType=1 (upper pool); redirect scanout to lower real UMA.
+        if (gOrgAllocNonContigType) {
+            auto origType = reinterpret_cast<AllocNonContigTypeFn>(gOrgAllocNonContigType);
+            bool ok = origType(hwMem, elem, size, align, kAmdMemAllocTypeVisible,
+                               false, true, 0u, originator, opType);
+            if (!ok && minBlockSize > 0u) {
+                ok = origType(hwMem, elem, size, align, kAmdMemAllocTypeVisible,
+                              false, false, minBlockSize, originator, opType);
+            }
+            if (!ok) {
+                GapuVtrim::triggerSoon();
+            }
+            return ok;
+        }
+    }
+
+    bool ok = orig(hwMem, elem, size, align, minBlockSize, originator, opType, strictUpperOnly);
+    if (!ok) {
+        GapuVtrim::triggerSoon();
+        // Dual-pool fallback: if strictUpperOnly suppressed lower fallback, retry allowing lower pool.
+        if (!isScanout && strictUpperOnly) {
+            ok = orig(hwMem, elem, size, align, minBlockSize, originator, opType, false);
+        }
+        // Final non-contiguous fallback in lower real UMA if upper fragmented pools are full.
+        if (!ok && !isScanout && gOrgAllocNonContigType && minBlockSize > 0u) {
+            auto origType = reinterpret_cast<AllocNonContigTypeFn>(gOrgAllocNonContigType);
+            ok = origType(hwMem, elem, size, align, kAmdMemAllocTypeVisible,
+                          false, false, minBlockSize, originator, opType);
+        }
+    }
+    return ok;
+}
+
 bool hookShouldAllocScanoutDcc(const void *resAddr, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    if (GapuPciOwner::getOwnedDeviceCount() > 0 && !GapuPciOwner::hasAppleNavi2xDgpu() &&
-        !GapuModePolicy::config().noGtt) {
+    if (!GapuModePolicy::config().noGtt && isResourceOwnedByGapu(resAddr)) {
         return false;
     }
     return reinterpret_cast<ShouldAllocDccFn>(gOrgShouldAllocDcc)(resAddr, a, b, c, d);
+}
+
+uint32_t hookDetermineDccAllocBytes(void *resAddr, uint32_t inSize,
+                                    uint32_t *outSize, const void *params) {
+    if (!gDccEnabled && isResourceOwnedByGapu(resAddr)) {
+        if (outSize) {
+            *outSize = inSize;
+        }
+        return 0u;
+    }
+    return reinterpret_cast<DetermineDccAllocBytesFn>(gOrgDetermineDcc)(
+        resAddr, inSize, outSize, params);
 }
 
 } // namespace
@@ -403,10 +613,37 @@ bool init() {
     gHwMemCount = 0;
     gWiredBytes = 0;
     gWiredCount = 0;
+    gDccEnabled = true;
+
+    uint32_t dccArg = 1u;
+    if (PE_parse_boot_argn("gapudcc", &dccArg, sizeof(dccArg))) {
+        gDccEnabled = (dccArg != 0u);
+    }
     return gMemLock != nullptr;
 }
 
 bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
+    // Always install DCC guards independently of Mechanism B ABI probing so gapudcc=0
+    // works even in pure UMA mode.
+    const GapuHookSpec dccSpecs[] = {
+        {
+            "__ZNK36AMDRadeonX6000_AMDAccelResourceAddr221shouldAllocScanoutDccEjjjj",
+            reinterpret_cast<mach_vm_address_t>(hookShouldAllocScanoutDcc),
+            &gOrgShouldAllocDcc, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
+        },
+        {
+            "__ZN36AMDRadeonX6000_AMDAccelResourceAddr240determineMaskMemoryAllocBytesForDccAddr2EjRjPK31_AMD_MASK_SURFACE_BUFFER_PARAMS",
+            reinterpret_cast<mach_vm_address_t>(hookDetermineDccAllocBytes),
+            &gOrgDetermineDcc, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
+        },
+    };
+    GapuResolveSummary dccSummary {};
+    (void)GapuResolver::applyHooks(patcher, x6000Index, dccSpecs, arrsize(dccSpecs), &dccSummary);
+    if (!gDccEnabled) {
+        SYSLOG("gapu", "[mem] gapudcc=0 active (dcc_hook=%u)",
+               gOrgDetermineDcc ? 1u : 0u);
+    }
+
     // Dynamically probe AMDHWMemory and AMDAccelVidMemory layouts before routing.
     // On unrecognized macOS versions, gracefully degrade to pure UMA instead of panicking.
     mach_vm_address_t initVramAddr = patcher.solveSymbol(
@@ -461,9 +698,19 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
             &gOrgGetPteValue, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
         },
         {
-            "__ZNK36AMDRadeonX6000_AMDAccelResourceAddr221shouldAllocScanoutDccEjjjj",
-            reinterpret_cast<mach_vm_address_t>(hookShouldAllocScanoutDcc),
-            &gOrgShouldAllocDcc, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
+            "__ZN26AMDRadeonX6000_AMDHWMemory21allocateNonContiguousEP16AMDMemoryElementyyyybby15_eOP_ORIGINATOR9_eOP_TYPE",
+            reinterpret_cast<mach_vm_address_t>(hookAllocNonContigRange),
+            &gOrgAllocNonContigRng, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
+        },
+        {
+            "__ZN26AMDRadeonX6000_AMDHWMemory21allocateNonContiguousEP16AMDMemoryElementyy28_eAMD_MEMORY_ALLOCATION_TYPEbby15_eOP_ORIGINATOR9_eOP_TYPE",
+            reinterpret_cast<mach_vm_address_t>(hookAllocNonContigType),
+            &gOrgAllocNonContigType, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
+        },
+        {
+            "__ZN26AMDRadeonX6000_AMDHWMemory19allocateLargeBlocksEP16AMDMemoryElementyyy15_eOP_ORIGINATOR9_eOP_TYPEb",
+            reinterpret_cast<mach_vm_address_t>(hookAllocLargeBlocks),
+            &gOrgAllocLargeBlocks, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
         },
     };
     GapuResolveSummary summary {};
@@ -507,6 +754,40 @@ size_t snapshotBackedVidMemories(void **outPtrs, size_t maxOut) {
     }
     IOLockUnlock(gMemLock);
     return copied;
+}
+
+bool isLowerUmaAddress(void *hwMem, uint64_t mcAddr) {
+    if (!hwMem || gapu_is_tagged_sysmem_pa(mcAddr)) {
+        return false;
+    }
+    uint64_t mcBase = 0;
+    gapu_mem_plan_t plan {};
+    if (!lookupOwnedHwMem(hwMem, &mcBase, &plan) || plan.real_uma_bytes == 0u) {
+        return false;
+    }
+    const uint64_t umaEnd = mcBase + plan.real_uma_bytes;
+    if (umaEnd < mcBase) {
+        return false;
+    }
+    return mcAddr >= mcBase && mcAddr < umaEnd;
+}
+
+bool getUmaBounds(GapuDeviceRecord *rec, uint64_t *outMcBase, uint64_t *outRealUmaBytes) {
+    if (!rec || !rec->hwMemObj) {
+        return false;
+    }
+    uint64_t mcBase = 0;
+    gapu_mem_plan_t plan {};
+    if (!lookupOwnedHwMem(rec->hwMemObj, &mcBase, &plan) || plan.real_uma_bytes == 0u) {
+        return false;
+    }
+    if (outMcBase) {
+        *outMcBase = mcBase;
+    }
+    if (outRealUmaBytes) {
+        *outRealUmaBytes = plan.real_uma_bytes;
+    }
+    return true;
 }
 
 } // namespace GapuSharedRam

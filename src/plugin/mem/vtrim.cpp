@@ -22,6 +22,7 @@ TestAllEventFn  gTestAllEvent  = nullptr;
 PruneMappingsFn gPruneMappings = nullptr;
 thread_call_t   gTrimTimer     = nullptr;
 bool            gTimerArmed    = false;
+bool            gUrgentPending = false;
 
 void scheduleNextTick() {
     if (!gTrimTimer || !gTimerArmed) {
@@ -33,7 +34,8 @@ void scheduleNextTick() {
 }
 
 void vtrimCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
-    if (!gTimerArmed || !gTestAllEvent || !gPruneMappings) {
+    const bool urgent = __atomic_exchange_n(&gUrgentPending, false, __ATOMIC_ACQ_REL);
+    if ((!gTimerArmed && !urgent) || !gTestAllEvent || !gPruneMappings) {
         return;
     }
 
@@ -41,7 +43,7 @@ void vtrimCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
         static_cast<uint64_t>(GapuModePolicy::config().vtrimThresholdMB) << 20;
     const uint64_t wired = GapuSharedRam::getWiredSysmemBytes();
 
-    if (wired > thresholdBytes) {
+    if (urgent || wired > thresholdBytes) {
         void *candidates[kVtrimBatchMax];
         size_t n = GapuSharedRam::snapshotBackedVidMemories(candidates, kVtrimBatchMax);
         size_t pruned = 0;
@@ -56,8 +58,9 @@ void vtrimCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
             }
         }
         if (pruned > 0) {
-            SYSLOG("gapu", "[vtrim] wired=%lluMB > %uMB: scanned=%zu pruned=%zu",
-                   wired >> 20, GapuModePolicy::config().vtrimThresholdMB, n, pruned);
+            SYSLOG("gapu", "[vtrim] urgent=%d wired=%lluMB thr=%uMB: scanned=%zu pruned=%zu",
+                   urgent ? 1 : 0, wired >> 20, GapuModePolicy::config().vtrimThresholdMB,
+                   n, pruned);
         }
     }
 
@@ -104,6 +107,16 @@ void startBackgroundTimer() {
     if (!gTimerArmed) {
         gTimerArmed = true;
         scheduleNextTick();
+    }
+}
+
+void triggerSoon() {
+    if (!gTrimTimer || !gTestAllEvent || !gPruneMappings ||
+        GapuModePolicy::config().noVtrim || GapuModePolicy::config().noGtt) {
+        return;
+    }
+    if (!__atomic_exchange_n(&gUrgentPending, true, __ATOMIC_ACQ_REL)) {
+        (void)thread_call_enter(gTrimTimer);
     }
 }
 
