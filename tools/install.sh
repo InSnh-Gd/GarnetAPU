@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Pure Bash 3.2 installer/restorer for GarnetAPU on macOS 26 Tahoe (zero Python/Homebrew).
-# Strictly isolated to /Users/Shared/GarnetAPUTest and EFI/OC/config.plist.garnetapu-pre
-# (never touches Garnet test roots, active-backup, or pre-Garnet backups).
+# Pure Bash 3.2 installer/restorer/auditor for GarnetAPU on macOS 26 Tahoe (zero Python/Homebrew).
+# - Default --install-efi installs BootKC-only GarnetAPU.kext to ESP (Full SIP 0x00000000 + Sealed SSV
+#   + Stock AMFI, zero /Library/Extensions writes, zero kmutil).
+# - Preserves Garnet BootKC load order (Lilu -> AMFIAnchor -> GarnetAnchorInjector -> Garnet* -> GarnetAPU).
+# - Strictly isolated to /Users/Shared/GarnetAPUTest and EFI/OC/config.plist.garnetapu-pre
+#   (never touches GarnetRecover.efi, config.plist.garnet-pre-garnet, or /Library/NullMoth).
 
 set -euo pipefail
 
@@ -18,6 +21,7 @@ DRY_RUN=0
 STAGE_DIR="/Users/Shared/GarnetAPUTest"
 SUPPORT_DIR="/Library/Application Support/GarnetAPU"
 WATCHDOG_DST="$SUPPORT_DIR/watchdog.sh"
+ESP_UUID_FILE="$SUPPORT_DIR/esp-uuid"
 DAEMON_PLIST="/Library/LaunchDaemons/org.garnetapu.watchdog.plist"
 PLIST_BUDDY="/usr/libexec/PlistBuddy"
 FB_DST="/Library/Extensions/AMDGarnetAPUFramebuffer.kext"
@@ -27,15 +31,19 @@ usage() {
 Usage: tools/install.sh <mode> [options]
 
 Modes (choose exactly one):
-  --mode1-efi-only     Install GarnetAPU.kext to ESP only (Mode 1 headless, zero /L/E writes)
-  --full-auxkc         Install GarnetAPU.kext to ESP + AMDGarnetAPUFramebuffer.kext to /L/E (AuxKC)
+  --install-efi        Install BootKC-only GarnetAPU.kext to ESP (Full-SIP default; Mode 1/2/3)
+  --mode1-efi-only     Alias for --install-efi (backward-compatible)
+  --legacy-auxkc       Dev fallback: ESP GarnetAPU.kext + /L/E AMDGarnetAPUFramebuffer.kext (AuxKC)
+  --full-auxkc         Alias for --legacy-auxkc (backward-compatible)
+  --verify-full-sip    Read-only security & coexistence audit (full-sip-standalone /
+                       full-sip-with-garnet / relaxed-sip-with-nullmoth)
   --restore            Restore EFI/OC/config.plist.garnetapu-pre and remove GarnetAPU artifacts
 
 Options:
-  --esp <mountpoint>   Mounted ESP root containing EFI/OC/config.plist (required unless --dry-run)
+  --esp <mountpoint>   Mounted ESP root containing EFI/OC/config.plist (required for install/restore)
   --build-dir <dir>    Build output directory containing plugin/ and fbkext/ (default: ./build)
   --boot-args <args>   Extra GarnetAPU boot-args to append (e.g. "gapumode=vfb")
-                       Note: macOS 26 Tahoe (Darwin 25) requires Lilu 1.7+ or -lilubetaall.
+                       Note: macOS 26 Tahoe requires Lilu 1.7.2+ (or -lilubetaall on older builds).
   --dry-run            Print actions without modifying ESP, /Library/Extensions, or LaunchDaemons
 EOF
 }
@@ -80,27 +88,74 @@ verify_kext_bundle() {
     printf 'OK: verified %s (sha256=%s)\n' "$bin_name" "$h"
 }
 
+record_esp_uuid() {
+    local esp_path="$1"
+    run_cmd mkdir -p "$SUPPORT_DIR"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] record ESP partition UUID for %s -> %s\n' "$esp_path" "$ESP_UUID_FILE"
+        return 0
+    fi
+    if ! command -v diskutil >/dev/null 2>&1; then
+        return 0
+    fi
+    local uuid=""
+    uuid=$(diskutil info "$esp_path" 2>/dev/null | awk -F': *' '/Disk \/ Partition UUID:/ {print $2; exit}' || true)
+    if [ -z "$uuid" ]; then
+        uuid=$(diskutil info "$esp_path" 2>/dev/null | awk -F': *' '/Volume UUID:/ {print $2; exit}' || true)
+    fi
+    if [ -n "$uuid" ]; then
+        printf '%s\n' "$uuid" > "$ESP_UUID_FILE"
+        printf 'OK: locked ESP UUID=%s for watchdog fallback\n' "$uuid"
+    fi
+}
+
+# Preserve official Lilu + Garnet + NullMoth BootKC load order:
+#   Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext -> AMFIPass.kext
+#   -> Garnet.kext -> GarnetAccel.kext -> GarnetAPU.kext
 plist_ensure_kext_entry() {
     local cfg="$1"
     local bundle_name="$2"
     local exec_rel="$3"
     local idx=0
     local found=-1
+    local must_follow_max=-1
+    local lilu_found=0
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] PlistBuddy ensure Kernel:Add entry %s in %s\n' "$bundle_name" "$cfg"
+        printf '[dry-run] PlistBuddy ensure %s after Lilu/AMFIAnchor/Garnet* in %s\n' "$bundle_name" "$cfg"
         return 0
     fi
 
     while "$PLIST_BUDDY" -c "Print :Kernel:Add:${idx}:BundlePath" "$cfg" >/dev/null 2>&1; do
-        local cur
+        local cur=""
         cur=$("$PLIST_BUDDY" -c "Print :Kernel:Add:${idx}:BundlePath" "$cfg")
-        if [ "$cur" = "$bundle_name" ]; then
-            found="$idx"
-            break
-        fi
+        case "$cur" in
+            Lilu.kext)
+                lilu_found=1
+                must_follow_max="$idx"
+                ;;
+            AMFIAnchor.kext|GarnetAnchorInjector.kext|AMFIPass.kext|GarnetPCIBarCompat.kext|Garnet.kext|GarnetAccel.kext)
+                must_follow_max="$idx"
+                ;;
+            "$bundle_name")
+                found="$idx"
+                ;;
+        esac
         idx=$((idx + 1))
     done
+
+    if [ "$lilu_found" -eq 0 ]; then
+        printf 'WARN: Lilu.kext not found in %s Kernel:Add — GarnetAPU requires Lilu 1.7.2+\n' "$cfg" >&2
+    fi
+
+    # If GarnetAPU.kext exists earlier than Lilu/AMFIAnchor/Garnet*, remove and re-append at end.
+    if [ "$found" -ge 0 ] && [ "$found" -lt "$must_follow_max" ]; then
+        printf 'INFO: relocating %s from Kernel:Add[%d] to end to preserve BootKC load order\n' \
+            "$bundle_name" "$found"
+        "$PLIST_BUDDY" -c "Delete :Kernel:Add:${found}" "$cfg"
+        found=-1
+        idx=$((idx - 1))
+    fi
 
     if [ "$found" -ge 0 ]; then
         "$PLIST_BUDDY" -c "Set :Kernel:Add:${found}:Enabled true" "$cfg"
@@ -156,7 +211,7 @@ install_watchdog() {
     run_cmd chmod 755 "$WATCHDOG_DST"
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] write %s and arm watchdog\n' "$DAEMON_PLIST"
+        printf '[dry-run] write %s and arm Full-SIP watchdog\n' "$DAEMON_PLIST"
         return 0
     fi
 
@@ -187,17 +242,114 @@ EOF
     bash "$WATCHDOG_DST" --arm
 }
 
+verify_full_sip() {
+    local sip_enabled=0
+    local ssv_sealed=0
+    local secure_boot_ok=0
+    local stock_amfi=1
+    local has_garnet=0
+    local has_amfianchor=0
+    local has_nullmoth=0
+    local has_legacy_le=0
+    local has_gapu_loaded=0
+
+    local sip_str="unknown"
+    local ssv_str="unknown"
+    local csr_hex="unknown"
+    local sb_policy="unknown"
+    local boot_args=""
+
+    if command -v csrutil >/dev/null 2>&1; then
+        sip_str=$(csrutil status 2>/dev/null | head -n 1 || true)
+        case "$sip_str" in
+            *"enabled."*) sip_enabled=1 ;;
+        esac
+        ssv_str=$(csrutil authenticated-root status 2>/dev/null | head -n 1 || true)
+        case "$ssv_str" in
+            *"enabled"*) ssv_sealed=1 ;;
+        esac
+    fi
+
+    if command -v nvram >/dev/null 2>&1; then
+        csr_hex=$(nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:csr-active-config 2>/dev/null | sed 's/^[^[:space:]]*[[:space:]]*//' || true)
+        sb_policy=$(nvram 94B73556-2197-4702-82A8-3E1337DAFBEF:AppleSecureBootPolicy 2>/dev/null | sed 's/^[^[:space:]]*[[:space:]]*//' || true)
+        boot_args=$(nvram boot-args 2>/dev/null | sed 's/^boot-args[[:space:]]*//' || true)
+        case "$sb_policy" in
+            *%01*|*%02*) secure_boot_ok=1 ;;
+        esac
+        case " $boot_args " in
+            *" amfi=0x80 "*|*" amfi_get_out_of_my_way"*) stock_amfi=0 ;;
+        esac
+    fi
+
+    if command -v kmutil >/dev/null 2>&1; then
+        local loaded=""
+        loaded=$(kmutil showloaded --list-only 2>/dev/null || true)
+        printf '%s\n' "$loaded" | grep -q 'org\.garnetapu\.GarnetAPU' && has_gapu_loaded=1 || true
+        printf '%s\n' "$loaded" | grep -q 'org\.garnet\.driver'        && has_garnet=1      || true
+        printf '%s\n' "$loaded" | grep -q 'AMFIAnchor'                 && has_amfianchor=1  || true
+        printf '%s\n' "$loaded" | grep -q 'com\.nullmoth\.NVRM'        && has_nullmoth=1    || true
+    fi
+    if [ -d "/Library/NullMoth" ]; then
+        has_nullmoth=1
+    fi
+    if [ -d "$FB_DST" ]; then
+        has_legacy_le=1
+    fi
+
+    printf '=== GarnetAPU Security & Coexistence Audit ===\n'
+    printf '  SIP status         : %s\n' "$sip_str"
+    printf '  Authenticated Root : %s\n' "$ssv_str"
+    printf '  csr-active-config  : %s\n' "${csr_hex:-<unset/0x00000000>}"
+    printf '  SecureBootPolicy   : %s\n' "${sb_policy:-<unset>}"
+    printf '  Stock AMFI         : %s\n' "$([ "$stock_amfi" -eq 1 ] && printf yes || printf 'no (amfi override in boot-args)')"
+    printf '  GarnetAPU loaded   : %s\n' "$([ "$has_gapu_loaded" -eq 1 ] && printf yes || printf no)"
+    printf '  Garnet RDNA 4      : %s (AMFIAnchor=%s)\n' \
+        "$([ "$has_garnet" -eq 1 ] && printf present || printf absent)" \
+        "$([ "$has_amfianchor" -eq 1 ] && printf yes || printf no)"
+    printf '  NullMoth RTX       : %s\n' "$([ "$has_nullmoth" -eq 1 ] && printf present || printf absent)"
+    printf '  Legacy /L/E FBKext : %s\n' "$([ "$has_legacy_le" -eq 1 ] && printf 'present (breaks Full-SIP)' || printf absent)"
+
+    if [ "$has_nullmoth" -eq 1 ]; then
+        printf 'POSTURE: relaxed-sip-with-nullmoth\n'
+        printf 'NOTE: NullMoth v3.2 requires relaxed SIP (0x0A43) + amfi=0x80; GarnetAPU remains BootKC-only.\n'
+        if [ "$has_legacy_le" -eq 1 ]; then
+            printf 'WARN: legacy %s is present; reinstall with --install-efi to stay pure BootKC.\n' "$FB_DST" >&2
+        fi
+        return 0
+    fi
+
+    if [ "$sip_enabled" -eq 1 ] && [ "$ssv_sealed" -eq 1 ] && [ "$stock_amfi" -eq 1 ] && \
+       [ "$secure_boot_ok" -eq 1 ] && [ "$has_legacy_le" -eq 0 ]; then
+        if [ "$has_garnet" -eq 1 ]; then
+            printf 'POSTURE: full-sip-with-garnet\n'
+        else
+            printf 'POSTURE: full-sip-standalone\n'
+        fi
+        return 0
+    fi
+
+    printf 'POSTURE: attention-needed (not yet Full-SIP compliant)\n' >&2
+    [ "$sip_enabled" -eq 0 ]    && printf '  - Enable SIP (csr-active-config=0x00000000)\n' >&2
+    [ "$ssv_sealed" -eq 0 ]     && printf '  - Keep Sealed SSV (authenticated-root enabled)\n' >&2
+    [ "$stock_amfi" -eq 0 ]     && printf '  - Remove amfi=0x80 / amfi_get_out_of_my_way from boot-args\n' >&2
+    [ "$secure_boot_ok" -eq 0 ] && printf '  - Set OpenCore SecureBootModel=Default (AppleSecureBootPolicy >= %%01)\n' >&2
+    [ "$has_legacy_le" -eq 1 ]  && printf '  - Remove legacy %s and use --install-efi\n' "$FB_DST" >&2
+    return 1
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --mode1-efi-only) MODE="mode1" ;;
-        --full-auxkc)     MODE="full" ;;
-        --restore)        MODE="restore" ;;
-        --esp)            shift; ESP_MOUNT="${1:-}" ;;
-        --build-dir)      shift; BUILD_DIR="${1:-}" ;;
-        --boot-args)      shift; EXTRA_BOOT_ARGS="${1:-}" ;;
-        --dry-run)        DRY_RUN=1 ;;
-        -h|--help)        usage; exit 0 ;;
-        *)                printf 'Unknown option: %s\n' "$1" >&2; usage; exit 2 ;;
+        --install-efi|--mode1-efi-only) MODE="efi" ;;
+        --legacy-auxkc|--full-auxkc)    MODE="legacy-auxkc" ;;
+        --verify-full-sip)              MODE="verify" ;;
+        --restore)                      MODE="restore" ;;
+        --esp)                          shift; ESP_MOUNT="${1:-}" ;;
+        --build-dir)                    shift; BUILD_DIR="${1:-}" ;;
+        --boot-args)                    shift; EXTRA_BOOT_ARGS="${1:-}" ;;
+        --dry-run)                      DRY_RUN=1 ;;
+        -h|--help)                      usage; exit 0 ;;
+        *)                              printf 'Unknown option: %s\n' "$1" >&2; usage; exit 2 ;;
     esac
     shift
 done
@@ -205,6 +357,11 @@ done
 if [ -z "$MODE" ]; then
     usage >&2
     exit 2
+fi
+
+if [ "$MODE" = "verify" ]; then
+    verify_full_sip
+    exit $?
 fi
 
 if [ -z "$ESP_MOUNT" ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -225,10 +382,15 @@ if [ "$MODE" = "restore" ]; then
     else
         run_cmd cp "$BACKUP_PLIST" "$CFG_PLIST"
     fi
+    # Only remove GarnetAPU artifacts — never touch Lilu, AMFIAnchor, Garnet*, GarnetRecover.efi,
+    # config.plist.garnet-pre-garnet, or /Library/NullMoth.
     run_cmd rm -rf "$ESP_KEXT_DST"
     if [ -f "$DAEMON_PLIST" ] || [ "$DRY_RUN" -eq 1 ]; then
         run_cmd launchctl bootout system "$DAEMON_PLIST" 2>/dev/null || true
         run_cmd rm -f "$DAEMON_PLIST"
+    fi
+    if [ -x "$WATCHDOG_DST" ]; then
+        run_cmd bash "$WATCHDOG_DST" --disarm || true
     fi
     run_cmd rm -rf "$SUPPORT_DIR"
     if [ -d "$FB_DST" ] || [ "$DRY_RUN" -eq 1 ]; then
@@ -237,7 +399,7 @@ if [ "$MODE" = "restore" ]; then
             run_cmd kmutil install --update-all --check-rebuild
         fi
     fi
-    printf 'OK: GarnetAPU restored cleanly\n'
+    printf 'OK: GarnetAPU restored cleanly (Garnet/NullMoth assets preserved untouched)\n'
     exit 0
 fi
 
@@ -245,7 +407,7 @@ PLUGIN_SRC="$BUILD_DIR/plugin/GarnetAPU.kext"
 FB_SRC="$BUILD_DIR/fbkext/AMDGarnetAPUFramebuffer.kext"
 
 verify_kext_bundle "$PLUGIN_SRC" "GarnetAPU"
-if [ "$MODE" = "full" ]; then
+if [ "$MODE" = "legacy-auxkc" ]; then
     verify_kext_bundle "$FB_SRC" "AMDGarnetAPUFramebuffer"
 fi
 
@@ -254,7 +416,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$CFG_PLIST" ]; then
     exit 1
 fi
 
-# Create isolated GarnetAPU backup once (never clobbers earlier pre-GarnetAPU snapshot).
+# Create isolated GarnetAPU backup once (never clobbers earlier pre-GarnetAPU or Garnet snapshots).
 if [ ! -f "$BACKUP_PLIST" ] || [ "$DRY_RUN" -eq 1 ]; then
     run_cmd cp "$CFG_PLIST" "$BACKUP_PLIST"
 fi
@@ -265,8 +427,10 @@ run_cmd cp -R "$PLUGIN_SRC" "$ESP_KEXT_DST"
 
 plist_ensure_kext_entry "$CFG_PLIST" "GarnetAPU.kext" "Contents/MacOS/GarnetAPU"
 plist_append_boot_args "$CFG_PLIST" "$EXTRA_BOOT_ARGS"
+record_esp_uuid "${ESP_MOUNT:-/Volumes/EFI}"
 
-if [ "$MODE" = "full" ]; then
+if [ "$MODE" = "legacy-auxkc" ]; then
+    printf 'WARN: --legacy-auxkc writes to /Library/Extensions and requires relaxed SIP (dev fallback only)\n' >&2
     run_cmd rm -rf "$FB_DST"
     run_cmd cp -R "$FB_SRC" "$FB_DST"
     run_cmd chown -R root:wheel "$FB_DST"
