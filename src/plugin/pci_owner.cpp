@@ -745,6 +745,23 @@ GapuDeviceRecord *getPrimaryDevice() {
     return hit;
 }
 
+OSObject *copyPrimaryAccel() {
+    if (!gLock || gGlobalCoreFailed) {
+        return nullptr;
+    }
+    OSObject *accel = nullptr;
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (!gDevices[i].coreFailed && gDevices[i].accelObj != nullptr) {
+            accel = static_cast<OSObject *>(gDevices[i].accelObj);
+            accel->retain();
+            break;
+        }
+    }
+    IOLockUnlock(gLock);
+    return accel;
+}
+
 size_t getOwnedDeviceCount() {
     // Lock-free: called on every _cs_validate_range page fault across the OS.
     return __atomic_load_n(&gActiveOwnedCount, __ATOMIC_ACQUIRE);

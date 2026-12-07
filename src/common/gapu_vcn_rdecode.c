@@ -862,18 +862,18 @@ bool gapu_vcn_agp_translate(const gapu_vcn_agp_aperture_t *agp,
 static bool emit_gpcom_addr_cmd(uint32_t *out,
                                 size_t    max_dwords,
                                 size_t   *io_pos,
-                                uint32_t  vcn_seg0_base,
                                 uint64_t  mc_addr,
                                 uint32_t  cmd_id) {
     if (!gpu_mc_addr_valid(mc_addr) || (*io_pos + 6u) > max_dwords) {
         return false;
     }
     size_t p = *io_pos;
-    out[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
+    /* VCN 3.0 IB PACKET0 uses VCN-internal offsets (0x10/0x11/0x0f), NOT vcn_seg0_base. */
+    out[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA0, 0u);
     out[p++] = (uint32_t)(mc_addr & 0xFFFFFFFFULL);
-    out[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1, 0u);
+    out[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA1, 0u);
     out[p++] = (uint32_t)(mc_addr >> 32);
-    out[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u);
+    out[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u);
     out[p++] = (cmd_id << 1);
     *io_pos  = p;
     return true;
@@ -891,65 +891,68 @@ size_t gapu_vcn_build_decode_ib(uint32_t                  *out_dwords,
     size_t pos = 0u;
 
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_SESSION_CONTEXT) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                                  addrs->session_context_addr, RDECODE_CMD_SESSION_CONTEXT_BUFFER)) {
             return 0u;
         }
     }
-    if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+    if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                              addrs->msg_buffer_addr, RDECODE_CMD_MSG_BUFFER)) {
         return 0u;
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_DPB_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                                  addrs->dpb_buffer_addr, RDECODE_CMD_DPB_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_DECODING_TARGET) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                                  addrs->target_buffer_addr, RDECODE_CMD_DECODING_TARGET_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_BITSTREAM_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                                  addrs->bitstream_buffer_addr, RDECODE_CMD_BITSTREAM_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_PROB_TBL_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                                  addrs->prob_tbl_addr, RDECODE_CMD_PROB_TBL_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_CONTEXT_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                                  addrs->context_buffer_addr, RDECODE_CMD_CONTEXT_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
                                  addrs->feedback_buffer_addr, RDECODE_CMD_FEEDBACK_BUFFER)) {
             return 0u;
         }
     }
 
-    /* Emit RDECODE_IB_PARAM_END trigger via mmUVD_ENGINE_CNTL = 1 */
+    /* Trigger decode via internal mmUVD_ENGINE_CNTL (0x026D) = 1 (Mesa radv_video.c). */
     if (pos + 2u > max_dwords) {
         return 0u;
     }
-    out_dwords[pos++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_ENGINE_CNTL, 0u);
+    out_dwords[pos++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_ENGINE_CNTL, 0u);
     out_dwords[pos++] = RDECODE_IB_PARAM_DECODE_BUFFER;
 
-    /* Pad IB to 8-dword alignment using MIT PACKET2 NOP (0x80000000U). */
+    /* Pad IB to 8-dword alignment using VCN 3.0 internal NO_OP pairs (amdgpu_vcn_dec_send_msg
+     * and Apple 25G332 _queue_decode_3_0_build_command: PACKET0(0x29, 0), 0).
+     */
     while ((pos & 7u) != 0u) {
-        if (pos >= max_dwords) {
+        if (pos + 2u > max_dwords) {
             return 0u;
         }
-        out_dwords[pos++] = GAPU_VCN3_PACKET2_NOP;
+        out_dwords[pos++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_NO_OP, 0u);
+        out_dwords[pos++] = 0u;
     }
 
     return pos;
@@ -966,35 +969,47 @@ size_t gapu_vcn_build_rb_submit(uint32_t *out_dwords,
         !gpu_mc_addr_valid(ib_mc_addr) || (ib_mc_addr & 3ULL) != 0u ||
         ib_size_dwords == 0u ||
         !gpu_mc_addr_valid(fence_mc_addr) || (fence_mc_addr & 3ULL) != 0u ||
-        max_dwords < 16u) {
+        max_dwords < 24u) {
         return 0u;
     }
 
     size_t p = 0u;
 
-    /* Real MIT vcn_v3_0_dec_ring_emit_ib (VMID 0, 64-bit GPU-MC BAR + dword length) */
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_LMI_RBC_IB_VMID, 0u);
+    /* 1. MIT vcn_v2_0_dec_ring_insert_start (used by vcn_v3_0_dec_ring_vm_funcs) */
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA0, 0u);
     out_dwords[p++] = 0u;
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_LO, 0u);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u);
+    out_dwords[p++] = GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_PACKET_START << 1);
+
+    /* 2. MIT vcn_v2_0_dec_ring_emit_ib (VCN 3.0 internal offsets, VMID 0) */
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_LMI_RBC_IB_VMID, 0u);
+    out_dwords[p++] = 0u;
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_LO, 0u);
     out_dwords[p++] = (uint32_t)(ib_mc_addr & 0xFFFFFFFFULL);
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_HI, 0u);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_HI, 0u);
     out_dwords[p++] = (uint32_t)(ib_mc_addr >> 32);
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_RBC_IB_SIZE, 0u);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_RBC_IB_SIZE, 0u);
     out_dwords[p++] = ib_size_dwords;
 
     /*
-     * Real MIT vcn_v3_0_dec_ring_emit_fence: write fence_value to private GPU-MC
-     * fence_mc_addr via mmUVD_CONTEXT_ID + GPCOM_VCPU_DATA0/1 + VCN_DEC_CMD_FENCE.
-     * Leaves Apple's MMUVD_SCRATCH9 completely untouched.
+     * 3. MIT vcn_v2_0_dec_ring_emit_fence: write fence_value to private GPU-MC
+     * fence_mc_addr via internal CONTEXT_ID + DATA0/1 + (VCN_DEC_KMD_CMD | FENCE<<1).
+     * Leaves Apple's SCRATCH9 (0xC01D) completely untouched.
      */
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_CONTEXT_ID, 0u);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_CONTEXT_ID, 0u);
     out_dwords[p++] = fence_value;
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA0, 0u);
     out_dwords[p++] = (uint32_t)(fence_mc_addr & 0xFFFFFFFFULL);
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1, 0u);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA1, 0u);
     out_dwords[p++] = (uint32_t)(fence_mc_addr >> 32);
-    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u);
-    out_dwords[p++] = (GAPU_VCN3_DEC_CMD_FENCE << 1);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u);
+    out_dwords[p++] = GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_FENCE << 1);
+
+    /* 4. MIT vcn_v2_0_dec_ring_insert_end + 2-dword NO_OP pad (24 dwords, 8-dw aligned) */
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u);
+    out_dwords[p++] = GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_PACKET_END << 1);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_NO_OP, 0u);
+    out_dwords[p++] = 0u;
 
     return p;
 }

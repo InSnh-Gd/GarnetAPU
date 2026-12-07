@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/dcn31_adv.hpp"
 #include "display/dcn31.hpp"
+#include "mode_policy.hpp"
 
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
@@ -35,8 +36,7 @@ uint32_t dphyPatternSelCode(uint8_t tps) {
 namespace GapuDcn31Adv {
 
 bool isEnabled() {
-    uint32_t adv = 0u;
-    return PE_parse_boot_argn("gapudcnadv", &adv, sizeof(adv)) != 0 && adv != 0u;
+    return GapuModePolicy::config().dcnAdvEnabled;
 }
 
 bool configureDsc(GapuDeviceRecord            &rec,

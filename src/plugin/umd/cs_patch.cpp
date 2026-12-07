@@ -81,6 +81,7 @@ struct GapuUmdCodePatch {
     const uint8_t *mask;
     const uint8_t *replace;
     size_t         len;
+    size_t         writeLen;
 };
 
 static const GapuUmdCodePatch kUmdPatches[] = {
@@ -90,6 +91,7 @@ static const GapuUmdCodePatch kUmdPatches[] = {
         kGfx10PipeBankXorMask,
         kGfx10PipeBankXorReplace,
         sizeof(kGfx10PipeBankXorFind),
+        kPipeBankXorWriteLen,
     },
 };
 static constexpr size_t kUmdPatchCount = sizeof(kUmdPatches) / sizeof(kUmdPatches[0]);
@@ -256,8 +258,9 @@ void applyPatchesToValidatedRange(void *writableData, size_t len) {
             continue;
         }
         // Toggle CR0.WP under Lilu's kernelWriteLock so RO code pages never fault on write.
+        // Write strictly p.writeLen bytes (never clobber masked tail bytes such as jne rel8).
         if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
-            memcpy(bytes + off, p.replace, p.len);
+            memcpy(bytes + off, p.replace, p.writeLen);
             (void)MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
             const uint64_t total = __atomic_add_fetch(&gPatchedPages, 1u, __ATOMIC_RELAXED);
             if (total == 1u) {
@@ -565,9 +568,10 @@ IOReturn hookNewUserClient(void     *accel,
     auto orig = reinterpret_cast<NewUserClientFn>(gOrgNewUserClient);
     const IOReturn rc = orig(accel, owningTask, securityId, type, outHandler);
 
-    // Filter strictly to owned 610M accelerators (zero touch on companion GPUs).
+    // Filter strictly to active owned 610M accelerators (zero touch on companion GPUs).
+    GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel);
     if (rc == kIOReturnSuccess && owningTask &&
-        GapuPciOwner::findByAccel(accel) != nullptr &&
+        rec != nullptr && !rec->coreFailed && !GapuPciOwner::isGlobalCoreFailed() &&
         shouldPatchVmPages()) {
         patchTaskUmdImages(owningTask);
     }

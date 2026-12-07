@@ -2112,26 +2112,39 @@ static void test_codec_parse_and_vcn_rdecode(void) {
     uint32_t ib_dw[64];
     size_t ib_len = gapu_vcn_build_decode_ib(ib_dw, 64u, vcn_seg0, &ib_addrs);
     assert(ib_len >= 26u && (ib_len & 7u) == 0u);
-    assert(ib_dw[0] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u));
-    assert((ib_dw[0] >> 28) == 0u && (ib_dw[0] & 0x3FFFFu) == (vcn_seg0 + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0));
-    assert(ib_dw[ib_len - 1u] == GAPU_VCN3_PACKET2_NOP);
-    /* Reject invalid seg0 base exceeding 18-bit SOC15 PACKET0 field. */
+    /* Verify VCN 3.0 internal register PACKET0 encoding (soc15d.h + vcn_v3_0.c, NO vcn_seg0). */
+    assert(ib_dw[0] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA0, 0u));
+    assert((ib_dw[0] >> 30) == 0u && (ib_dw[0] & 0xFFFFu) == GAPU_VCN3_INT_GPCOM_VCPU_DATA0);
+    /* Verify Mesa ac_vcn_dec.h RDECODE_CMD_BITSTREAM_BUFFER = 0x100 << 1 = 0x200. */
+    assert(ib_dw[17] == (RDECODE_CMD_BITSTREAM_BUFFER << 1) && RDECODE_CMD_BITSTREAM_BUFFER == 0x100u);
+    assert(RDECODE_CODEC_AV1 == 0x13u && RDECODE_CODEC_VP9 == 0x11u && RDECODE_MESSAGE_VP9 == 0x0Eu);
+    /* Verify internal ENGINE_CNTL (0x026D) trigger + internal NO_OP (0x0029) padding. */
+    assert(ib_dw[24] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_ENGINE_CNTL, 0u) && ib_dw[25] == 1u);
+    assert(ib_dw[ib_len - 2u] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_NO_OP, 0u) && ib_dw[ib_len - 1u] == 0u);
+    /* Reject invalid seg0 base exceeding SOC15 ceiling. */
     assert(gapu_vcn_build_decode_ib(ib_dw, 64u, GAPU_VCN3_MAX_SEG_BASE + 1u, &ib_addrs) == 0u);
 
     uint32_t rb_dw[32];
     size_t rb_len = gapu_vcn_build_rb_submit(rb_dw, 32u, vcn_seg0,
                                              0x000000F402000000ULL, (uint32_t)ib_len,
                                              0x000000F402001000ULL, 42u);
-    assert(rb_len == 16u);
-    assert(rb_dw[0] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_LMI_RBC_IB_VMID, 0u));
-    assert(rb_dw[1] == 0u);
-    assert(rb_dw[2] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_LO, 0u));
-    assert(rb_dw[6] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_RBC_IB_SIZE, 0u));
-    assert(rb_dw[7] == (uint32_t)ib_len);
-    assert(rb_dw[8] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_CONTEXT_ID, 0u));
-    assert(rb_dw[9] == 42u);
-    assert(rb_dw[14] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u));
-    assert(rb_dw[15] == (GAPU_VCN3_DEC_CMD_FENCE << 1));
+    assert(rb_len == 24u);
+    /* PACKET_START bracket (vcn_v2_0_dec_ring_insert_start). */
+    assert(rb_dw[0] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA0, 0u) && rb_dw[1] == 0u);
+    assert(rb_dw[2] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u));
+    assert(rb_dw[3] == (GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_PACKET_START << 1)));
+    /* IB emit (VCN 3.0 internal offsets). */
+    assert(rb_dw[4] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_LMI_RBC_IB_VMID, 0u) && rb_dw[5] == 0u);
+    assert(rb_dw[6] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_LO, 0u));
+    assert(rb_dw[10] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_RBC_IB_SIZE, 0u) && rb_dw[11] == (uint32_t)ib_len);
+    /* Fence emit with VCN_DEC_KMD_CMD bit 31 set (never collides with RDECODE_CMD_MSG_BUFFER=0). */
+    assert(rb_dw[12] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_CONTEXT_ID, 0u) && rb_dw[13] == 42u);
+    assert(rb_dw[18] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u));
+    assert(rb_dw[19] == (GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_FENCE << 1)));
+    /* PACKET_END bracket + NO_OP pad. */
+    assert(rb_dw[20] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u));
+    assert(rb_dw[21] == (GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_PACKET_END << 1)));
+    assert(rb_dw[22] == GAPU_VCN3_PACKET0(GAPU_VCN3_INT_NO_OP, 0u) && rb_dw[23] == 0u);
     /* Reject >48-bit GPU MC address and misaligned fence address. */
     assert(gapu_vcn_build_rb_submit(rb_dw, 32u, vcn_seg0, 1ULL << 48, (uint32_t)ib_len,
                                     0x000000F402001000ULL, 42u) == 0u);

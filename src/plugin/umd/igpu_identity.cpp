@@ -79,7 +79,7 @@ void hookPopulateAccelConfig(void *accel, void *ioAccelConfig) {
     orig(accel, ioAccelConfig);
 
     GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel);
-    if (!rec) {
+    if (!rec || rec->coreFailed || GapuPciOwner::isGlobalCoreFailed()) {
         return;
     }
 

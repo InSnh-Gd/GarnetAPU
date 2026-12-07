@@ -472,6 +472,7 @@ void ih52InterruptAction(OSObject *owner, IOInterruptEventSource * /*sender*/, i
         if (curRptr == targetWptr) {
             uint32_t freshWptr = 0u;
             if (!ihRead32(st, GAPU_REG_IH_RB_WPTR, &freshWptr) ||
+                freshWptr == 0xFFFFFFFFu ||
                 (freshWptr & GAPU_IH_RB_WPTR_OVERFLOW_BIT) != 0u) {
                 break;
             }
@@ -653,6 +654,9 @@ bool isStubMode() {
 
 bool startForDevice(GapuDeviceRecord &rec) {
     if (!gInitialized && !init()) {
+        return false;
+    }
+    if (rec.coreFailed || GapuPciOwner::isGlobalCoreFailed()) {
         return false;
     }
     if (gStubMode) {
@@ -893,6 +897,33 @@ void unregisterHpdListener(uint32_t hpdIdx) {
     gHpdListeners[hpdIdx].cb  = nullptr;
     gHpdListeners[hpdIdx].ctx = nullptr;
     IOLockUnlock(gSlotLock);
+}
+
+static IOReturn noopBarrierAction(OSObject *, void *, void *, void *, void *) {
+    return kIOReturnSuccess;
+}
+
+void syncWorkLoopBarrier() {
+    if (!gInitialized || gStubMode || !gStateLock) {
+        return;
+    }
+    IOWorkLoop *loops[kGapuMaxDevices] {};
+    size_t count = 0u;
+    IOLockLock(gStateLock);
+    for (size_t i = 0u; i < kGapuMaxDevices; ++i) {
+        if (gDevStates[i].hwActive && gDevStates[i].workLoop) {
+            gDevStates[i].workLoop->retain();
+            loops[count++] = gDevStates[i].workLoop;
+        }
+    }
+    IOLockUnlock(gStateLock);
+
+    for (size_t i = 0u; i < count; ++i) {
+        if (!loops[i]->inGate()) {
+            (void)loops[i]->runAction(noopBarrierAction, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
+        loops[i]->release();
+    }
 }
 
 } // namespace GapuIh52Icm

@@ -881,60 +881,76 @@ static void sim_vcn_execute_rb(sim_vcn_hw_t *hw) {
     uint32_t ib_vmid = 0xFFu;
     uint32_t ib_lo = 0u, ib_hi = 0u, ib_sz = 0u;
     uint32_t ctx_id = 0u, data0 = 0u, data1 = 0u;
+    bool saw_pkt_start = false;
+    bool saw_pkt_end   = false;
 
     while (hw->rbc_rb_rptr < hw->rbc_rb_wptr) {
         uint32_t pkt = hw->ring_mem[hw->rbc_rb_rptr++];
         if (pkt == GAPU_VCN3_PACKET2_NOP) {
             continue;
         }
-        assert((pkt >> 28) == GAPU_VCN3_PACKET_TYPE0);
-        uint32_t reg_soc15 = pkt & 0x3FFFFu;
-        assert(reg_soc15 >= SIM_VCN_SEG0_BASE);
-        uint32_t reg_off = reg_soc15 - SIM_VCN_SEG0_BASE;
-        assert(reg_off != SIM_VCN_SCRATCH9_OFF); /* MUST NEVER touch Apple SCRATCH9 */
+        assert((pkt >> 30) == GAPU_VCN3_PACKET_TYPE0);
+        /* Real VCN 3.0 RBC PACKET0 encodes 16-bit internal register offsets (NO seg0 base). */
+        uint32_t reg_int = pkt & 0xFFFFu;
+        assert(reg_int != GAPU_VCN3_INT_SCRATCH9); /* MUST NEVER touch Apple SCRATCH9 */
         uint32_t val = hw->ring_mem[hw->rbc_rb_rptr++];
 
-        if (reg_off == GAPU_VCN3_MMUVD_LMI_RBC_IB_VMID) {
+        if (reg_int == GAPU_VCN3_INT_NO_OP) {
+            assert(val == 0u);
+        } else if (reg_int == GAPU_VCN3_INT_LMI_RBC_IB_VMID) {
             ib_vmid = val;
-        } else if (reg_off == GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_LO) {
+        } else if (reg_int == GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_LO) {
             ib_lo = val;
-        } else if (reg_off == GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_HI) {
+        } else if (reg_int == GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_HI) {
             ib_hi = val;
-        } else if (reg_off == GAPU_VCN3_MMUVD_RBC_IB_SIZE) {
+        } else if (reg_int == GAPU_VCN3_INT_RBC_IB_SIZE) {
+            assert(saw_pkt_start);
             ib_sz = val;
             uint64_t ib_mc = (uint64_t)ib_lo | ((uint64_t)ib_hi << 32);
             assert(ib_vmid == 0u && ib_mc == SIM_VCN_IB_MC_ADDR && ib_sz > 0u && ib_sz <= 64u);
-            /* Walk IB packets verifying real MIT vcn_v3_0 PACKET0/PACKET2 encoding. */
+            /* Walk IB packets verifying real MIT soc15d.h / vcn_v3_0 internal PACKET0 encoding. */
             uint32_t ip = 0u;
             bool saw_engine_cntl = false;
+            bool saw_bitstream   = false;
             while (ip < ib_sz) {
                 uint32_t ipkt = hw->ib_mem[ip++];
-                if (ipkt == GAPU_VCN3_PACKET2_NOP) {
-                    continue;
-                }
-                assert((ipkt >> 28) == GAPU_VCN3_PACKET_TYPE0);
-                uint32_t ireg = (ipkt & 0x3FFFFu) - SIM_VCN_SEG0_BASE;
+                assert((ipkt >> 30) == GAPU_VCN3_PACKET_TYPE0);
+                uint32_t ireg = ipkt & 0xFFFFu;
                 uint32_t ival = hw->ib_mem[ip++];
-                if (ireg == GAPU_VCN3_MMUVD_ENGINE_CNTL && ival == RDECODE_IB_PARAM_DECODE_BUFFER) {
+                if (ireg == GAPU_VCN3_INT_GPCOM_VCPU_CMD &&
+                    ival == (RDECODE_CMD_BITSTREAM_BUFFER << 1)) {
+                    saw_bitstream = true;
+                }
+                if (ireg == GAPU_VCN3_INT_ENGINE_CNTL && ival == RDECODE_IB_PARAM_DECODE_BUFFER) {
                     saw_engine_cntl = true;
                 }
             }
-            assert(saw_engine_cntl);
+            assert(saw_bitstream && saw_engine_cntl);
             hw->executed_ib_dwords += ib_sz;
-        } else if (reg_off == GAPU_VCN3_MMUVD_CONTEXT_ID) {
+        } else if (reg_int == GAPU_VCN3_INT_CONTEXT_ID) {
             ctx_id = val;
-        } else if (reg_off == GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0) {
+        } else if (reg_int == GAPU_VCN3_INT_GPCOM_VCPU_DATA0) {
             data0 = val;
-        } else if (reg_off == GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1) {
+        } else if (reg_int == GAPU_VCN3_INT_GPCOM_VCPU_DATA1) {
             data1 = val;
-        } else if (reg_off == GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD) {
-            assert(val == (GAPU_VCN3_DEC_CMD_FENCE << 1));
-            uint64_t fence_mc = (uint64_t)data0 | ((uint64_t)data1 << 32);
-            assert(fence_mc == SIM_VCN_FENCE_MC_ADDR);
-            hw->fence_mem = ctx_id;
-            hw->executed_fences++;
+        } else if (reg_int == GAPU_VCN3_INT_GPCOM_VCPU_CMD) {
+            assert((val & GAPU_VCN3_DEC_KMD_CMD) != 0u);
+            uint32_t kmd_op = (val & ~GAPU_VCN3_DEC_KMD_CMD) >> 1;
+            if (kmd_op == GAPU_VCN3_DEC_CMD_PACKET_START) {
+                saw_pkt_start = true;
+            } else if (kmd_op == GAPU_VCN3_DEC_CMD_FENCE) {
+                uint64_t fence_mc = (uint64_t)data0 | ((uint64_t)data1 << 32);
+                assert(fence_mc == SIM_VCN_FENCE_MC_ADDR);
+                hw->fence_mem = ctx_id;
+                hw->executed_fences++;
+            } else if (kmd_op == GAPU_VCN3_DEC_CMD_PACKET_END) {
+                saw_pkt_end = true;
+            } else {
+                assert(false && "unexpected VCN KMD command");
+            }
         }
     }
+    assert(saw_pkt_start && saw_pkt_end);
 }
 
 static bool sim_vcn_read32(void *ctx, uint32_t reg_dw, uint32_t *out_val) {
@@ -1046,7 +1062,7 @@ static void sim_test_vcn_rbc(void) {
     size_t rb_dw = gapu_vcn_build_rb_submit(hw.ring_mem, 1024u, SIM_VCN_SEG0_BASE,
                                             SIM_VCN_IB_MC_ADDR, (uint32_t)ib_dw,
                                             SIM_VCN_FENCE_MC_ADDR, fence_val);
-    assert(rb_dw == 16u);
+    assert(rb_dw == 24u);
     assert(sim_vcn_write32(&hw, SIM_VCN_SEG0_BASE + GAPU_VCN3_MMUVD_RBC_RB_WPTR, (uint32_t)rb_dw));
     assert(hw.rbc_rb_rptr == (uint32_t)rb_dw);
     assert(hw.fence_mem == fence_val && hw.executed_fences == 1u && hw.executed_ib_dwords == (uint32_t)ib_dw);

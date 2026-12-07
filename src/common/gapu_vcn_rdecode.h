@@ -26,29 +26,29 @@ extern "C" {
 #define RDECODE_MSG_DECODE                     0x00000001u
 #define RDECODE_MSG_DESTROY                    0x00000002u
 
-/* VCN 3.x RDECODE sub-message IDs (rvcn_dec_message_index_t.message_id) */
+/* VCN 3.x RDECODE sub-message IDs (Mesa ac_vcn_dec.h) */
 #define RDECODE_MESSAGE_CREATE                 0x00000001u
 #define RDECODE_MESSAGE_DECODE                 0x00000002u
-#define RDECODE_MESSAGE_VP9                    0x0000000Bu
+#define RDECODE_MESSAGE_VP9                    0x0000000Eu
 #define RDECODE_MESSAGE_DYNAMIC_DPB_T2         0x00000010u
 #define RDECODE_MESSAGE_AV1                    0x00000011u
 
-/* VCN 3.x codec stream types */
+/* VCN 3.x codec stream types (Mesa ac_vcn_dec.h) */
 #define RDECODE_CODEC_H264_PERF                0x00000007u
-#define RDECODE_CODEC_H265                     0x00000008u
-#define RDECODE_CODEC_VP9                      0x00000009u
-#define RDECODE_CODEC_AV1                      0x00000010u
+#define RDECODE_CODEC_H265                     0x00000010u
+#define RDECODE_CODEC_VP9                      0x00000011u
+#define RDECODE_CODEC_AV1                      0x00000013u
 
-/* VCN 3.x RDECODE command buffer target IDs (GPCOM VCPU commands) */
+/* VCN 3.x RDECODE command buffer target IDs (Mesa ac_vcn_dec.h GPCOM VCPU commands) */
 #define RDECODE_CMD_MSG_BUFFER                 0x00000000u
 #define RDECODE_CMD_DPB_BUFFER                 0x00000001u
 #define RDECODE_CMD_DECODING_TARGET_BUFFER     0x00000002u
 #define RDECODE_CMD_FEEDBACK_BUFFER            0x00000003u
 #define RDECODE_CMD_PROB_TBL_BUFFER            0x00000004u
 #define RDECODE_CMD_SESSION_CONTEXT_BUFFER     0x00000005u
-#define RDECODE_CMD_BITSTREAM_BUFFER           0x00000006u
-#define RDECODE_CMD_IT_SCALING_TABLE_BUFFER    0x00000007u
-#define RDECODE_CMD_CONTEXT_BUFFER             0x00000008u
+#define RDECODE_CMD_BITSTREAM_BUFFER           0x00000100u
+#define RDECODE_CMD_IT_SCALING_TABLE_BUFFER    0x00000204u
+#define RDECODE_CMD_CONTEXT_BUFFER             0x00000206u
 
 /* VCN 3.x IB parameter signatures */
 #define RDECODE_IB_PARAM_DECODE_BUFFER         0x00000001u
@@ -56,19 +56,25 @@ extern "C" {
 #define RDECODE_IB_PARAM_FEEDBACK              0x00000003u
 #define RDECODE_IB_PARAM_END                   0x0000000Fu
 
-/* VCN 3.x MIT vcn_v3_0 PACKET0 / PACKET2 ring & IB wire encoding macros */
+/* VCN 3.x MIT soc15d.h / vcn_v3_0 PACKET0 / PACKET2 ring & IB wire encoding macros.
+ * VCN 3.0 RBC/IB PACKET0 encodes 16-bit VCN-internal register offsets (NO vcn_seg0_base).
+ */
 #define GAPU_VCN3_PACKET_TYPE0                 0u
-#define GAPU_VCN3_PACKET0(reg_soc15, n) \
-    (((uint32_t)GAPU_VCN3_PACKET_TYPE0 << 28) | \
-     (((uint32_t)(n) & 0x3FFFu) << 18) | \
-     ((uint32_t)(reg_soc15) & 0x3FFFFu))
+#define GAPU_VCN3_PACKET0(reg_internal, n) \
+    (((uint32_t)GAPU_VCN3_PACKET_TYPE0 << 30) | \
+     (((uint32_t)(n) & 0x3FFFu) << 16) | \
+     ((uint32_t)(reg_internal) & 0xFFFFu))
 #define GAPU_VCN3_PACKET2_NOP                  0x80000000u
 
-/* Compatibility aliases backed by real MIT vcn_v3_0 wire encoding */
-#define RDECODE_PKT0(reg_soc15, n)             GAPU_VCN3_PACKET0((reg_soc15), (n))
+/* Compatibility aliases backed by real MIT soc15d.h / vcn_v3_0 wire encoding */
+#define RDECODE_PKT0(reg_internal, n)          GAPU_VCN3_PACKET0((reg_internal), (n))
 #define RDECODE_PKT2()                         GAPU_VCN3_PACKET2_NOP
 
-/* VCN 3.x GPCOM_VCPU_CMD decode ring opcodes (MIT amdgpu_vcn.h) */
+/* VCN 3.x GPCOM_VCPU_CMD KMD ring opcodes (MIT amdgpu_vcn.h / vcn_v2_0.c).
+ * Bit 31 (VCN_DEC_KMD_CMD) distinguishes KMD ring commands (FENCE, PACKET_START,
+ * PACKET_END) from UMD IB RDECODE_CMD_* buffer commands (e.g. MSG_BUFFER=0).
+ */
+#define GAPU_VCN3_DEC_KMD_CMD                  0x80000000u
 #define GAPU_VCN3_DEC_CMD_FENCE                0x00000000u
 #define GAPU_VCN3_DEC_CMD_TRAP                 0x00000001u
 #define GAPU_VCN3_DEC_CMD_WRITE_REG            0x00000004u
@@ -100,30 +106,41 @@ extern "C" {
 #define RDECODE_FEEDBACK_PROFILING             0x00000001u
 
 /*
- * Real MIT VCN 3.0 / 3.1.1 / 3.1.2 MMIO dword offsets (vcn_3_0_0_offset.h,
- * verified against Tahoe 25G332 AMDRadeonX6000HWLibs _queue_decode_3_0_*).
- * All offsets are relative to the VCN UVD base segment (IP Discovery bases[1]
- * on VCN 3.x, BASE_IDX = 1).
+ * Real MIT VCN 3.0 / 3.1.1 / 3.1.2 register offsets (Linux vcn_v3_0.c,
+ * vcn_3_0_0_offset.h, verified against Tahoe 25G332 AMDRadeonX6000HWLibs
+ * _queue_decode_3_0_hw_init_ring & _queue_decode_3_0_build_command):
+ *
+ *  - Internal offsets (GAPU_VCN3_INT_*): used directly inside RBC/IB PACKET0
+ *    headers (16-bit VCN-internal address space, NEVER add vcn_seg0_base).
+ *  - External MMIO offsets (GAPU_VCN3_MMUVD_*): added to IP Discovery VCN
+ *    bases[1] (BASE_IDX = 1) for CPU BAR5 MMIO register reads/writes.
  */
-#define GAPU_VCN3_MMUVD_POWER_STATUS           0x0004u
-#define GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD         0x000Fu
-#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0       0x0010u
-#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1       0x0011u
-#define GAPU_VCN3_MMUVD_ENGINE_CNTL            0x0012u
-#define GAPU_VCN3_MMUVD_CONTEXT_ID             0x0027u
-#define GAPU_VCN3_MMUVD_NO_OP                  0x0029u
-#define GAPU_VCN3_MMUVD_STATUS                 0x0080u
-#define GAPU_VCN3_MMUVD_RBC_IB_SIZE            0x025Cu
-#define GAPU_VCN3_MMUVD_RBC_RB_CNTL            0x02DEu
-#define GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR       0x02DFu
-#define GAPU_VCN3_MMUVD_RBC_RB_RPTR            0x02E0u
-#define GAPU_VCN3_MMUVD_RBC_RB_WPTR            0x02E1u
-#define GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_LO 0x03B4u
-#define GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_HI 0x03B5u
-#define GAPU_VCN3_MMUVD_LMI_RBC_IB_VMID        0x0431u
-#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO   0x0432u
-#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI   0x0433u
-#define GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID        0x04B0u
+#define GAPU_VCN3_INT_GPCOM_VCPU_CMD            0x000Fu
+#define GAPU_VCN3_INT_GPCOM_VCPU_DATA0          0x0010u
+#define GAPU_VCN3_INT_GPCOM_VCPU_DATA1          0x0011u
+#define GAPU_VCN3_INT_CONTEXT_ID                0x0027u
+#define GAPU_VCN3_INT_NO_OP                     0x0029u
+#define GAPU_VCN3_INT_RBC_IB_SIZE               0x025Cu
+#define GAPU_VCN3_INT_ENGINE_CNTL               0x026Du /* mmUVD_ENGINE_CNTL (0x02ED) - 0x80 */
+#define GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_LO   0x03B4u
+#define GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_HI   0x03B5u
+#define GAPU_VCN3_INT_LMI_RBC_IB_VMID           0x0431u
+#define GAPU_VCN3_INT_SCRATCH9                  0xC01Du
+
+#define GAPU_VCN3_MMUVD_POWER_STATUS            0x0004u
+#define GAPU_VCN3_MMUVD_STATUS                  0x0080u
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD          0x008Fu
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0        0x0090u
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1        0x0091u
+#define GAPU_VCN3_MMUVD_CONTEXT_ID              0x00A7u
+#define GAPU_VCN3_MMUVD_RBC_RB_CNTL             0x02DEu
+#define GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR        0x02DFu
+#define GAPU_VCN3_MMUVD_RBC_RB_RPTR             0x02E0u
+#define GAPU_VCN3_MMUVD_RBC_RB_WPTR             0x02E1u
+#define GAPU_VCN3_MMUVD_ENGINE_CNTL             0x02EDu
+#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO    0x0432u
+#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI    0x0433u
+#define GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID         0x04B0u
 
 /* VCN 3.x UVD_RBC_RB_CNTL bit definitions (MIT vcn_3_0_0_sh_mask.h) */
 #define GAPU_VCN3_RBC_CNTL_BUFSZ_MASK          0x0000001Fu

@@ -704,7 +704,7 @@ IOReturn AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords,
     const uint64_t fenceMcAddr = ringBuf_.gpuMcAddr + static_cast<uint64_t>(kRingBufRingBytes);
     auto *fenceCpuPtr = reinterpret_cast<volatile uint32_t *>(ringBuf_.cpuPtr + kRingBufRingBytes);
 
-    uint32_t rbPkt[24];
+    uint32_t rbPkt[32];
     size_t pktDw = gapu_vcn_build_rb_submit(
         rbPkt, arrsize(rbPkt), vcnSeg0Base_, ibBuf_.gpuMcAddr, ibDwords, fenceMcAddr, fenceVal);
     if (pktDw == 0u || pktDw >= kRingSizeDwords) {

@@ -2,6 +2,7 @@
 #include "display/fb_latebind.hpp"
 #include "display/dcn31.hpp"
 #include "display/display_controller.hpp"
+#include "hw_ip/ih52_icm.hpp"
 
 #include "gapu_contract.h"
 #include "gapu_dcn.h"
@@ -341,6 +342,8 @@ void lateFbStop(void *self, IOService *provider) {
         GapuDcn31::setFbHpdSink(ex->headIndex, nullptr, nullptr, nullptr);
         GapuDcn31::enableHwVbl(*ex->controller->getDeviceRecord(), ex->headIndex, false);
         GapuDcn31::setFbVblSink(ex->headIndex, nullptr, nullptr);
+        // Drain any in-flight IH 5.2 workloop VBL/HPD callback before tearing down FB state.
+        GapuIh52Icm::syncWorkLoopBarrier();
     }
     if (ex && ex->vblSpinLock) {
         IOSimpleLockLock(ex->vblSpinLock);
@@ -365,6 +368,7 @@ void lateFbFree(void *self) {
         if (ex->head && !ex->head->virtualHead) {
             GapuDcn31::setFbHpdSink(ex->headIndex, nullptr, nullptr, nullptr);
             GapuDcn31::setFbVblSink(ex->headIndex, nullptr, nullptr);
+            GapuIh52Icm::syncWorkLoopBarrier();
         }
         if (ex->vblTimer) {
             thread_call_cancel_wait(ex->vblTimer);
@@ -376,6 +380,7 @@ void lateFbFree(void *self) {
             ex->vblSpinLock = nullptr;
         }
         if (ex->fallbackBuf) {
+            ex->fallbackBuf->complete(kIODirectionInOut);
             ex->fallbackBuf->release();
             ex->fallbackBuf = nullptr;
         }
@@ -411,16 +416,24 @@ IODeviceMemory *lateFbGetApertureRange(void *self, IOPixelAperture aperture) {
         return nullptr;
     }
     if (IODeviceMemory *bar0 = ex->controller->getBar0Memory()) {
-        if (ex->head->fbOffset + ex->head->fbSize <= static_cast<uint64_t>(bar0->getLength())) {
+        const uint64_t bar0Len = static_cast<uint64_t>(bar0->getLength());
+        if (ex->head->fbOffset <= bar0Len && ex->head->fbSize <= bar0Len - ex->head->fbOffset) {
             if (IODeviceMemory *sub = IODeviceMemory::withSubRange(bar0, ex->head->fbOffset, ex->head->fbSize)) {
                 return sub;
             }
         }
     }
     if (!ex->fallbackBuf) {
-        ex->fallbackBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
             ex->head->fbSize, 0x00000FFFFFFFFFFFULL);
+        if (buf) {
+            if (buf->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+                ex->fallbackBuf = buf;
+            } else {
+                buf->release();
+            }
+        }
     }
     if (ex->fallbackBuf) {
         IOPhysicalAddress phys = ex->fallbackBuf->getPhysicalAddress();

@@ -89,14 +89,13 @@ void invokeDisplayWakeOnce(const GapuDeviceRecord *rec) {
 }
 
 void restoreBeforeGpuWork(GapuDeviceRecord &rec) {
-    bool needRestore = true;
+    bool needRestore = false;
     if (gPmLock) {
         IOLockLock(gPmLock);
         if (DevicePmState *st = findOrAllocPmLocked(&rec)) {
-            if (st->hwRestoredThisWake) {
-                needRestore = false;
-            } else {
+            if (st->asleep && !st->hwRestoredThisWake) {
                 st->hwRestoredThisWake = true;
+                needRestore            = true;
             }
         }
         IOLockUnlock(gPmLock);
@@ -118,7 +117,7 @@ void hookInternalDidSleep(void *accel) {
     reinterpret_cast<InternalDidSleepFn>(gOrgInternalDidSleep)(accel);
 
     GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel);
-    if (!rec) {
+    if (!rec || rec->coreFailed || GapuPciOwner::isGlobalCoreFailed()) {
         return;
     }
 
@@ -141,6 +140,9 @@ void hookInternalDidSleep(void *accel) {
 
 bool hookHardwareWillWake(void *hw) {
     GapuDeviceRecord *rec = GapuPciOwner::findByHw(hw);
+    if (rec && (rec->coreFailed || GapuPciOwner::isGlobalCoreFailed())) {
+        rec = nullptr;
+    }
     if (rec) {
         restoreBeforeGpuWork(*rec);
     }
@@ -156,6 +158,9 @@ bool hookHardwareWillWake(void *hw) {
 
 void hookInternalDidWake(void *accel) {
     GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel);
+    if (rec && (rec->coreFailed || GapuPciOwner::isGlobalCoreFailed())) {
+        rec = nullptr;
+    }
     if (rec) {
         // Covers wake paths where willWake did not run prior to internalDidWake.
         restoreBeforeGpuWork(*rec);

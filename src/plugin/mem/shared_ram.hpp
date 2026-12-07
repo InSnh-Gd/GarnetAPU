@@ -19,8 +19,12 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index);
 uint64_t getWiredSysmemBytes();
 size_t   getWiredObjectCount();
 
-// Snapshot up to maxOut Mechanism-B-backed AMDAccelVidMemory* pointers for Tier-1 vtrim.
-size_t   snapshotBackedVidMemories(void **outPtrs, size_t maxOut);
+// Snapshot up to maxOut live Mechanism-B-backed AMDAccelVidMemory* pointers belonging to accelObj.
+// Caller MUST hold IOGraphicsAccelerator2::acceleratorLock() for accelObj while iterating results.
+size_t   snapshotBackedVidMemoriesForAccel(void *accelObj, void **outPtrs, size_t maxOut);
+
+// Verify vidMemObj still has a live, non-dying Mechanism-B backing entry.
+bool     isBackedVidMemoryAlive(void *vidMemObj);
 
 // Validate whether mcAddr lies strictly within lower real UMA [mcBase, mcBase + realUmaBytes).
 bool     isLowerUmaAddress(void *hwMem, uint64_t mcAddr);

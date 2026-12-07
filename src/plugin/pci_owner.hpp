@@ -83,6 +83,7 @@ GapuDeviceRecord *findByTtlServices(void *ttlServicesObj);
 GapuDeviceRecord *findBySmuCtx(void *smuCtx);
 GapuDeviceRecord *findByPspCtx(void *pspCtx);
 GapuDeviceRecord *getPrimaryDevice();
+OSObject         *copyPrimaryAccel();
 size_t            getOwnedDeviceCount();
 
 void bindAccel(IOPCIDevice *pci, void *accelObj);

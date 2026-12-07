@@ -68,6 +68,10 @@ void unregisterVblListener(uint32_t headIdx);
 bool registerHpdListener(uint32_t hpdIdx, HpdCb cb, void *ctx);
 void unregisterHpdListener(uint32_t hpdIdx);
 
+// Synchronize with all active IH 5.2 workloops so in-flight VBL/HPD callbacks drain
+// before callers tear down sink contexts (no-op if already executing on the workloop).
+void syncWorkLoopBarrier();
+
 } // namespace GapuIh52Icm
 
 #endif // GARNETAPU_HW_IP_IH52_ICM_HPP

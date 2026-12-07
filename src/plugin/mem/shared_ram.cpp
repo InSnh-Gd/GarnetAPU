@@ -33,15 +33,19 @@ struct ThreadAllocState {
 
 struct HwMemState {
     void           *hwMemObj;
+    void           *accelObj;
     uint64_t        mcBase;
     gapu_mem_plan_t plan;
 };
 
 struct SysmemBackingNode {
     void                     *vidMemObj;
+    void                     *accelObj;
     IOBufferMemoryDescriptor *buf;
     IODMACommand             *dmaCmd;
     uint64_t                  allocSize;
+    uint32_t                  inFlightSegs;
+    bool                      dying;
     SysmemBackingNode        *next;
 };
 
@@ -73,6 +77,7 @@ constexpr size_t   kResourceAccelOffset       = 0x18u;
 using InitVramInfoFn           = bool (*)(void *hwMem);
 using AllocPhysicalFn          = bool (*)(void *vidMem);
 using DeallocPhysicalFn        = void (*)(void *vidMem);
+using VidMemFreeFn             = void (*)(void *vidMem);
 using GetPhysSegFn             = uint64_t (*)(void *vidMem, uint64_t offset, uint64_t *outLen);
 using AdjustVramAddrFn         = uint64_t (*)(void *hwMem, uint64_t addr);
 using GetPteValueFn            = uint64_t (*)(void *vmm, int level, uint64_t phys, uint32_t flags, uint32_t frag);
@@ -100,6 +105,7 @@ using DetermineDccAllocBytesFn = uint32_t (*)(void *resAddr, uint32_t inSize,
 mach_vm_address_t gOrgInitVramInfo       = 0;
 mach_vm_address_t gOrgAllocPhysical      = 0;
 mach_vm_address_t gOrgDeallocPhys        = 0;
+mach_vm_address_t gOrgVidMemFree         = 0;
 mach_vm_address_t gOrgGetPhysSeg         = 0;
 mach_vm_address_t gOrgAdjustVramAddr     = 0;
 mach_vm_address_t gOrgGetPteValue        = 0;
@@ -140,22 +146,39 @@ SysmemBackingNode *findBackingLocked(void *vidMemObj) {
     return nullptr;
 }
 
+SysmemBackingNode *removeBackingLocked(void *vidMemObj);
+
 bool insertBackingLocked(void *vidMemObj,
+                         void *accelObj,
                          IOBufferMemoryDescriptor *buf,
                          IODMACommand *dmaCmd,
-                         uint64_t allocSize) {
+                         uint64_t allocSize,
+                         SysmemBackingNode **outReplaced) {
+    if (outReplaced) {
+        *outReplaced = nullptr;
+    }
     auto *node = static_cast<SysmemBackingNode *>(IOMalloc(sizeof(SysmemBackingNode)));
     if (!node) {
         return false;
     }
-    node->vidMemObj = vidMemObj;
-    node->buf       = buf;
-    node->dmaCmd    = dmaCmd;
-    node->allocSize = allocSize;
-    size_t idx      = hashPtr(vidMemObj);
-    node->next      = gBuckets[idx];
-    gBuckets[idx]   = node;
-    gWiredBytes    += allocSize;
+    // If vidMemObj already has a stale entry (re-alloc without dealloc), unlink it cleanly.
+    if (SysmemBackingNode *old = removeBackingLocked(vidMemObj)) {
+        old->dying = true;
+        if (old->inFlightSegs == 0u && outReplaced) {
+            *outReplaced = old;
+        }
+    }
+    node->vidMemObj    = vidMemObj;
+    node->accelObj     = accelObj;
+    node->buf          = buf;
+    node->dmaCmd       = dmaCmd;
+    node->allocSize    = allocSize;
+    node->inFlightSegs = 0u;
+    node->dying        = false;
+    size_t idx         = hashPtr(vidMemObj);
+    node->next         = gBuckets[idx];
+    gBuckets[idx]      = node;
+    gWiredBytes       += allocSize;
     gWiredCount++;
     return true;
 }
@@ -326,12 +349,23 @@ bool hookInitVramInfo(void *hwMem) {
     }
 
     auto *bytes = static_cast<uint8_t *>(hwMem);
-    GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
-    if (!rec && gHwMemLayout.hw_iface_off != 0u) {
-        void *hwIface = *reinterpret_cast<void **>(bytes + gHwMemLayout.hw_iface_off);
-        rec = GapuPciOwner::findByHw(hwIface);
+    GapuDeviceRecord *rec = nullptr;
+    void *hwIface = nullptr;
+    if (gHwMemLayout.hw_iface_off != 0u) {
+        hwIface = *reinterpret_cast<void **>(bytes + gHwMemLayout.hw_iface_off);
+        if (hwIface) {
+            rec = GapuPciOwner::findByHw(hwIface);
+        }
     }
+    // Fall back to thread-local IP-discovery owner ONLY if hwIface is unbound (initial boot),
+    // never hijacking a companion discrete AMD GPU's already-distinct hwIface.
     if (!rec) {
+        GapuDeviceRecord *tlsRec = GapuIpDiscovery::currentOwnedDevice();
+        if (tlsRec && (!tlsRec->hwObj || !hwIface || tlsRec->hwObj == hwIface)) {
+            rec = tlsRec;
+        }
+    }
+    if (!rec || rec->coreFailed || GapuPciOwner::isGlobalCoreFailed()) {
         return ok;
     }
     GapuPciOwner::bindHwMem(rec, hwMem);
@@ -366,6 +400,7 @@ bool hookInitVramInfo(void *hwMem) {
     }
     if (st) {
         st->hwMemObj = hwMem;
+        st->accelObj = rec->accelObj;
         st->mcBase   = mcBase;
         st->plan     = plan;
     }
@@ -435,18 +470,25 @@ bool hookAllocPhysical(void *vidMem) {
 
     gapu_mem_plan_t plan {};
     uint64_t mcBase = 0;
+    void *accelObj = nullptr;
     bool mechB = false;
 
     IOLockLock(gMemLock);
     if (HwMemState *st = findHwMemStateLocked(hwMem)) {
-        plan   = st->plan;
-        mcBase = st->mcBase;
-        mechB  = st->plan.mech_b_enabled;
+        plan     = st->plan;
+        mcBase   = st->mcBase;
+        accelObj = st->accelObj;
+        mechB    = st->plan.mech_b_enabled;
     }
     IOLockUnlock(gMemLock);
 
     if (!mechB) {
         return true;
+    }
+    if (!accelObj) {
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByHwMem(hwMem)) {
+            accelObj = rec->accelObj;
+        }
     }
 
     // Check whether the allocated virtual MC range lies in the upper invisible pool (+0x70).
@@ -488,9 +530,14 @@ bool hookAllocPhysical(void *vidMem) {
         return false;
     }
 
+    SysmemBackingNode *replaced = nullptr;
     IOLockLock(gMemLock);
-    bool inserted = insertBackingLocked(vidMem, buf, dmaCmd, size);
+    bool inserted = insertBackingLocked(vidMem, accelObj, buf, dmaCmd, size, &replaced);
     IOLockUnlock(gMemLock);
+
+    if (replaced) {
+        releaseBackingNode(replaced);
+    }
 
     if (!inserted) {
         dmaCmd->clearMemoryDescriptor();
@@ -504,67 +551,109 @@ bool hookAllocPhysical(void *vidMem) {
     return true;
 }
 
-void hookDeallocPhysical(void *vidMem) {
-    // Run Apple's deallocPhysical FIRST so IOAccelMemory::finishAllEvent() drains GPU DMA
-    // before we unwire and free any Mechanism B DDR5 pages.
-    reinterpret_cast<DeallocPhysicalFn>(gOrgDeallocPhys)(vidMem);
-
+void markBackingDying(void *vidMem) {
     if (!vidMem || !gMemLock) {
         return;
     }
-
     IOLockLock(gMemLock);
-    SysmemBackingNode *node = removeBackingLocked(vidMem);
+    if (SysmemBackingNode *node = findBackingLocked(vidMem)) {
+        node->dying = true;
+    }
+    IOLockUnlock(gMemLock);
+}
+
+void finishDetachBacking(void *vidMem) {
+    if (!vidMem || !gMemLock) {
+        return;
+    }
+    SysmemBackingNode *toRelease = nullptr;
+    IOLockLock(gMemLock);
+    if (SysmemBackingNode *node = removeBackingLocked(vidMem)) {
+        node->dying = true;
+        if (node->inFlightSegs == 0u) {
+            toRelease = node;
+        }
+        // If inFlightSegs > 0, the last exiting hookGetPhysicalSegment() releases node.
+    }
     IOLockUnlock(gMemLock);
 
-    if (node) {
-        releaseBackingNode(node);
+    if (toRelease) {
+        releaseBackingNode(toRelease);
     }
+}
+
+void hookDeallocPhysical(void *vidMem) {
+    // Prevent new vtrim / getPhysicalSegment lookups immediately, then run Apple's
+    // deallocPhysical FIRST so IOAccelMemory::finishAllEvent() drains GPU DMA
+    // before we unwire and free any Mechanism B DDR5 pages.
+    markBackingDying(vidMem);
+    reinterpret_cast<DeallocPhysicalFn>(gOrgDeallocPhys)(vidMem);
+    finishDetachBacking(vidMem);
+}
+
+void hookVidMemFree(void *vidMem) {
+    // Verified Tahoe 25G332 AMDRadeonX6000_AMDAccelVidMemory::free() bypasses
+    // deallocPhysical() and calls [memMgr+0x1a0] directly when [this+0x139]&1 is set.
+    // Intercepting free() ensures Mechanism B backing is always unwired and never leaked.
+    markBackingDying(vidMem);
+    reinterpret_cast<VidMemFreeFn>(gOrgVidMemFree)(vidMem);
+    finishDetachBacking(vidMem);
 }
 
 uint64_t hookGetPhysicalSegment(void *vidMem, uint64_t offset, uint64_t *outLen) {
     if (vidMem && gMemLock) {
-        IODMACommand *dmaCmd = nullptr;
-        uint64_t allocSize = 0;
+        SysmemBackingNode *node = nullptr;
+        IODMACommand *dmaCmd    = nullptr;
+        uint64_t allocSize      = 0;
 
         IOLockLock(gMemLock);
-        if (SysmemBackingNode *node = findBackingLocked(vidMem)) {
+        node = findBackingLocked(vidMem);
+        if (node && !node->dying && node->dmaCmd) {
+            node->inFlightSegs++;
             dmaCmd    = node->dmaCmd;
             allocSize = node->allocSize;
-            if (dmaCmd) {
-                dmaCmd->retain();
-            }
+        } else {
+            node = nullptr;
         }
         IOLockUnlock(gMemLock);
 
-        if (dmaCmd) {
-            if (offset >= allocSize) {
-                dmaCmd->release();
-                if (outLen) {
-                    *outLen = 0;
-                }
-                return 0;
-            }
-            IODMACommand::Segment64 seg {};
-            UInt32 numSegs = 1;
-            UInt64 off = offset;
-            IOReturn rc = dmaCmd->gen64IOVMSegments(&off, &seg, &numSegs);
-            dmaCmd->release();
-            if (rc == kIOReturnSuccess && numSegs == 1) {
-                uint64_t tagged = 0;
-                if (gapu_tag_sysmem_dma_pa(seg.fIOVMAddr, &tagged)) {
-                    uint64_t remain = allocSize - offset;
-                    uint64_t segLen = seg.fLength < remain ? seg.fLength : remain;
-                    if (outLen) {
-                        *outLen = segLen;
+        if (node) {
+            uint64_t result = 0;
+            uint64_t outSegLen = 0;
+            if (offset < allocSize) {
+                IODMACommand::Segment64 seg {};
+                UInt32 numSegs = 1;
+                UInt64 off = offset;
+                IOReturn rc = dmaCmd->gen64IOVMSegments(&off, &seg, &numSegs);
+                if (rc == kIOReturnSuccess && numSegs == 1) {
+                    uint64_t tagged = 0;
+                    if (gapu_tag_sysmem_dma_pa(seg.fIOVMAddr, &tagged)) {
+                        uint64_t remain = allocSize - offset;
+                        outSegLen = seg.fLength < remain ? seg.fLength : remain;
+                        result    = tagged;
                     }
-                    return tagged;
                 }
+            }
+
+            SysmemBackingNode *toRelease = nullptr;
+            IOLockLock(gMemLock);
+            if (node->inFlightSegs > 0u) {
+                node->inFlightSegs--;
+            }
+            // If finishDetachBacking() already unlinked node while we were in-flight,
+            // release it now that no DMA segment lookup remains active.
+            if (node->dying && node->inFlightSegs == 0u && findBackingLocked(vidMem) != node) {
+                toRelease = node;
+            }
+            IOLockUnlock(gMemLock);
+
+            if (toRelease) {
+                releaseBackingNode(toRelease);
             }
             if (outLen) {
-                *outLen = 0;
+                *outLen = outSegLen;
             }
-            return 0;
+            return result;
         }
     }
     return reinterpret_cast<GetPhysSegFn>(gOrgGetPhysSeg)(vidMem, offset, outLen);
@@ -606,12 +695,13 @@ bool lookupOwnedHwMem(void *hwMem, uint64_t *outMcBase, gapu_mem_plan_t *outPlan
 }
 
 bool isResourceOwnedByGapu(const void *resAddr) {
-    if (!resAddr) {
+    if (!resAddr || GapuPciOwner::isGlobalCoreFailed()) {
         return false;
     }
     void *accel = *reinterpret_cast<void *const *>(
         static_cast<const uint8_t *>(resAddr) + kResourceAccelOffset);
-    return GapuPciOwner::findByAccel(accel) != nullptr;
+    GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel);
+    return rec != nullptr && !rec->coreFailed;
 }
 
 bool hookAllocNonContigRange(void *hwMem, void *elem,
@@ -884,6 +974,11 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
             &gOrgDeallocPhys, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
         },
         {
+            "__ZN32AMDRadeonX6000_AMDAccelVidMemory4freeEv",
+            reinterpret_cast<mach_vm_address_t>(hookVidMemFree),
+            &gOrgVidMemFree, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
+        },
+        {
             "__ZN32AMDRadeonX6000_AMDAccelVidMemory18getPhysicalSegmentEyPy",
             reinterpret_cast<mach_vm_address_t>(hookGetPhysicalSegment),
             &gOrgGetPhysSeg, nullptr, nullptr, 0, GapuHookTier::Optional, "shared-ram"
@@ -938,23 +1033,34 @@ size_t getWiredObjectCount() {
     return cnt;
 }
 
-size_t snapshotBackedVidMemories(void **outPtrs, size_t maxOut) {
-    if (!outPtrs || maxOut == 0 || !gMemLock) {
+size_t snapshotBackedVidMemoriesForAccel(void *accelObj, void **outPtrs, size_t maxOut) {
+    if (!accelObj || !outPtrs || maxOut == 0 || !gMemLock) {
         return 0;
     }
     size_t copied = 0;
     IOLockLock(gMemLock);
     for (size_t b = 0; b < kHashBuckets && copied < maxOut; ++b) {
         for (SysmemBackingNode *n = gBuckets[b]; n && copied < maxOut; n = n->next) {
-            if (auto *obj = static_cast<OSObject *>(n->vidMemObj)) {
-                // Retain under gMemLock so concurrent deallocPhysical() cannot cause UAF in vtrim.
-                obj->retain();
-                outPtrs[copied++] = obj;
+            // Caller holds IOGraphicsAccelerator2::acceleratorLock() for accelObj; never call
+            // OSObject::retain() on raw vidMemObj (avoids XNU refcount-0 resurrection panic).
+            if (!n->dying && n->vidMemObj && (!n->accelObj || n->accelObj == accelObj)) {
+                outPtrs[copied++] = n->vidMemObj;
             }
         }
     }
     IOLockUnlock(gMemLock);
     return copied;
+}
+
+bool isBackedVidMemoryAlive(void *vidMemObj) {
+    if (!vidMemObj || !gMemLock) {
+        return false;
+    }
+    IOLockLock(gMemLock);
+    SysmemBackingNode *node = findBackingLocked(vidMemObj);
+    const bool alive = (node != nullptr && !node->dying);
+    IOLockUnlock(gMemLock);
+    return alive;
 }
 
 bool isLowerUmaAddress(void *hwMem, uint64_t mcAddr) {

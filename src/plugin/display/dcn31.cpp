@@ -1606,7 +1606,7 @@ bool enableHwHpd(GapuDeviceRecord &rec, uint32_t headIdx, bool enable) {
     IOLockUnlock(gDcnLock);
 
     if (callToCancel) {
-        thread_call_cancel(callToCancel);
+        thread_call_cancel_wait(callToCancel);
     }
     return live;
 }
