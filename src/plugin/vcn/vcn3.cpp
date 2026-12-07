@@ -2,6 +2,7 @@
 #include "vcn3.hpp"
 
 #include "gapu_ip_norm.h"
+#include "gapu_vcn_rdecode.h"
 #include "hw_ip/ip_discovery.hpp"
 #include "hw_ip/smu13.hpp"
 #include "mode_policy.hpp"
@@ -56,12 +57,35 @@ void armIdleDecayLocked() {
 using PowerGateVcnFn = uint32_t (*)(void *hwmgr, uint32_t bgate, uint32_t instance);
 using FillVmRegsFn   = void (*)(void *hub, gapu_gfx10_vm_hub_regs_t *outRegs);
 using WaitForStampFn = int (*)(void *eventMachine, int ring, uint32_t stamp, uint32_t *out);
+using VcnCommitIbFn  = uint32_t (*)(void *channel, void *submitInfo);
+using HwGartAddFn    = bool (*)(void               *gart,
+                                IOMemoryDescriptor *desc,
+                                uint64_t           *outMcAddr,
+                                uint32_t            align,
+                                uint32_t            orig,
+                                uint32_t            opType,
+                                bool                snoop,
+                                bool                readOnly);
+using HwGartRemoveFn = void (*)(void *gart, IOMemoryDescriptor *desc, uint64_t mcAddr);
 
-mach_vm_address_t gOrgPowerGateVcn   = 0;
-mach_vm_address_t gOrgFillVmMmhub211 = 0;
-mach_vm_address_t gOrgFillVmMmhub210 = 0;
-mach_vm_address_t gOrgFillVmMmhub200 = 0;
-mach_vm_address_t gOrgWaitForStamp   = 0;
+// Verified Tahoe 25G332 offsets:
+//   AMDHWChannel::init stores IAMDHWInterface* at +0x20, accelerator at +0x38;
+//   AMDVCN2DecChannel/AMDVCN3UnifiedChannel::init store AmdTtlServices* at +0x140;
+//   AMDHardware::init stores AMDHWGart* at +0x378.
+constexpr size_t kHwChannelHwObjOff  = 0x20u;
+constexpr size_t kHwChannelAccelOff  = 0x38u;
+constexpr size_t kVcnChannelTtlOff   = 0x140u;
+constexpr size_t kHwObjGartPtrOff    = 0x378u;
+
+mach_vm_address_t gOrgPowerGateVcn     = 0;
+mach_vm_address_t gOrgFillVmMmhub211   = 0;
+mach_vm_address_t gOrgFillVmMmhub210   = 0;
+mach_vm_address_t gOrgFillVmMmhub200   = 0;
+mach_vm_address_t gOrgWaitForStamp     = 0;
+mach_vm_address_t gOrgVcn2DecCommitIb  = 0;
+mach_vm_address_t gOrgVcn3UniCommitIb  = 0;
+HwGartAddFn       gFnHwGartAdd         = nullptr;
+HwGartRemoveFn    gFnHwGartRemove      = nullptr;
 
 uint32_t hookPowerGateVcn(void *hwmgr, uint32_t bgate, uint32_t instance) {
     GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
@@ -168,6 +192,56 @@ int hookWaitForStamp(void *eventMachine, int ring, uint32_t stamp, uint32_t *out
     return rc;
 }
 
+bool isOwnedVcnChannel(void *channel) {
+    if (!channel) {
+        return false;
+    }
+    auto *base = static_cast<uint8_t *>(channel);
+    void *hwObj = *reinterpret_cast<void **>(base + kHwChannelHwObjOff);
+    if (hwObj && GapuPciOwner::findByHw(hwObj) != nullptr) {
+        return true;
+    }
+    void *accelObj = *reinterpret_cast<void **>(base + kHwChannelAccelOff);
+    if (accelObj && GapuPciOwner::findByAccel(accelObj) != nullptr) {
+        return true;
+    }
+    void *ttlObj = *reinterpret_cast<void **>(base + kVcnChannelTtlOff);
+    if (ttlObj && GapuPciOwner::findByTtlServices(ttlObj) != nullptr) {
+        return true;
+    }
+    return false;
+}
+
+uint32_t commitVcnIbSerialized(void *channel, void *submitInfo, mach_vm_address_t origAddr) {
+    auto orig = reinterpret_cast<VcnCommitIbFn>(origAddr);
+    if (!gVcnLock || !isOwnedVcnChannel(channel)) {
+        return orig(channel, submitInfo);
+    }
+    // Serialize Apple AMDRadeonVADriver2 (H.264/HEVC) VCN ring submission with
+    // AMDGarnetAPUVcnUserClient (AV1/VP9) RBC save/switch/restore under gVcnLock.
+    // Verified in 25G332 disassembly: commitIndirectCommandBuffer calls only TTL
+    // query/build/submitFrame (ring memcpy + WPTR/doorbell), never PowerGateVcn.
+    IOLockLock(gVcnLock);
+    uint32_t rc = orig(channel, submitInfo);
+    IOLockUnlock(gVcnLock);
+    return rc;
+}
+
+uint32_t hookVcn2DecCommitIb(void *channel, void *submitInfo) {
+    return commitVcnIbSerialized(channel, submitInfo, gOrgVcn2DecCommitIb);
+}
+
+uint32_t hookVcn3UnifiedCommitIb(void *channel, void *submitInfo) {
+    return commitVcnIbSerialized(channel, submitInfo, gOrgVcn3UniCommitIb);
+}
+
+void *resolveHwGart(const GapuDeviceRecord &rec) {
+    if (!rec.hwObj) {
+        return nullptr;
+    }
+    return *reinterpret_cast<void **>(static_cast<uint8_t *>(rec.hwObj) + kHwObjGartPtrOff);
+}
+
 } // namespace
 
 namespace GapuVcn3 {
@@ -217,9 +291,43 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index) {
             reinterpret_cast<mach_vm_address_t>(hookWaitForStamp),
             &gOrgWaitForStamp, nullptr, nullptr, 0, GapuHookTier::Optional, "vcn3-stamp"
         },
+        {
+            "__ZN32AMDRadeonX6000_AMDVCN2DecChannel27commitIndirectCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
+            reinterpret_cast<mach_vm_address_t>(hookVcn2DecCommitIb),
+            &gOrgVcn2DecCommitIb, nullptr, nullptr, 0, GapuHookTier::Optional, "vcn3-submit"
+        },
+        {
+            "__ZN36AMDRadeonX6000_AMDVCN3UnifiedChannel27commitIndirectCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
+            reinterpret_cast<mach_vm_address_t>(hookVcn3UnifiedCommitIb),
+            &gOrgVcn3UniCommitIb, nullptr, nullptr, 0, GapuHookTier::Optional, "vcn3-submit"
+        },
     };
     GapuResolveSummary summary {};
-    return GapuResolver::applyHooks(patcher, x6000Index, specs, arrsize(specs), &summary);
+    bool ok = GapuResolver::applyHooks(patcher, x6000Index, specs, arrsize(specs), &summary);
+
+    // Resolve AMDRadeonX6000_AMDHWGart::{add,remove} (symbol lookup only, 0 trampoline bytes)
+    // for MMHUB VMID 0 GART fallback when MMMC_VM_AGP is disabled.
+    patcher.clearError();
+    mach_vm_address_t addSym = patcher.solveSymbol(
+        x6000Index,
+        "__ZN24AMDRadeonX6000_AMDHWGart3addEP18IOMemoryDescriptorPyj15_eOP_ORIGINATOR9_eOP_TYPEbb");
+    patcher.clearError();
+    mach_vm_address_t remSym = patcher.solveSymbol(
+        x6000Index,
+        "__ZN24AMDRadeonX6000_AMDHWGart6removeEP18IOMemoryDescriptory");
+    patcher.clearError();
+
+    if (addSym && remSym) {
+        gFnHwGartAdd    = reinterpret_cast<HwGartAddFn>(addSym);
+        gFnHwGartRemove = reinterpret_cast<HwGartRemoveFn>(remSym);
+        SYSLOG("gapu", "[vcn3] resolved AMDHWGart::{add,remove} for VMID 0 GART fallback");
+    } else {
+        gFnHwGartAdd    = nullptr;
+        gFnHwGartRemove = nullptr;
+        SYSLOG("gapu", "[vcn3] AMDHWGart::{add,remove} unavailable (will require active MMMC_VM_AGP)");
+    }
+
+    return ok;
 }
 
 bool setVcnBoostMode(int mode) {
@@ -313,6 +421,48 @@ void releaseHardwareAfterDecode(GapuDeviceRecord &rec) {
             armIdleDecayLocked();
         }
     }
+}
+
+bool mapBufferToVmid0Gart(GapuDeviceRecord   &rec,
+                          IOMemoryDescriptor *desc,
+                          bool                readOnly,
+                          uint64_t           *outGpuMcAddr) {
+    if (outGpuMcAddr) {
+        *outGpuMcAddr = 0u;
+    }
+    if (!desc || !outGpuMcAddr || !gFnHwGartAdd || !gFnHwGartRemove) {
+        return false;
+    }
+    void *gart = resolveHwGart(rec);
+    if (!gart) {
+        return false;
+    }
+
+    uint64_t mcAddr = 0u;
+    // Verified 25G332 AMDHWGart::add arg8: false -> flags=3 (R/W), true -> flags=1 (R/O).
+    bool ok = gFnHwGartAdd(gart, desc, &mcAddr, 4096u, 0u, 0u, true, readOnly);
+    if (!ok || mcAddr == 0u || (mcAddr & ~GAPU_VCN_GPU_MC_ADDR_MASK) != 0u) {
+        if (ok && mcAddr != 0u) {
+            gFnHwGartRemove(gart, desc, mcAddr);
+        }
+        return false;
+    }
+
+    *outGpuMcAddr = mcAddr;
+    return true;
+}
+
+void unmapBufferFromVmid0Gart(GapuDeviceRecord   &rec,
+                              IOMemoryDescriptor *desc,
+                              uint64_t            gpuMcAddr) {
+    if (!desc || gpuMcAddr == 0u || !gFnHwGartRemove) {
+        return;
+    }
+    void *gart = resolveHwGart(rec);
+    if (!gart) {
+        return;
+    }
+    gFnHwGartRemove(gart, desc, gpuMcAddr);
 }
 
 } // namespace GapuVcn3

@@ -33,8 +33,30 @@ static size_t align_up_sz(size_t val, size_t align) {
     return val + add;
 }
 
+static bool gpu_mc_addr_valid(uint64_t addr) {
+    return addr != 0u && (addr & ~GAPU_VCN_GPU_MC_ADDR_MASK) == 0u;
+}
+
 static bool dma_addr_valid(uint64_t addr) {
-    return addr != 0u && (addr & ~GAPU_VCN_DMA_ADDR_MASK) == 0u;
+    return gpu_mc_addr_valid(addr);
+}
+
+static bool host_dma_range_valid(uint64_t addr, uint64_t byte_size) {
+    if (addr == 0u || byte_size == 0u || addr > GAPU_VCN_DMA_ADDR_MASK) {
+        return false;
+    }
+    return byte_size <= (GAPU_VCN_DMA_ADDR_MASK - addr) + 1ULL;
+}
+
+static bool gpu_mc_range_valid(uint64_t addr, uint64_t byte_size) {
+    if (addr == 0u || byte_size == 0u || addr > GAPU_VCN_GPU_MC_ADDR_MASK) {
+        return false;
+    }
+    return byte_size <= (GAPU_VCN_GPU_MC_ADDR_MASK - addr) + 1ULL;
+}
+
+static bool vcn_seg_base_valid(uint32_t vcn_seg0_base) {
+    return vcn_seg0_base <= GAPU_VCN3_MAX_SEG_BASE;
 }
 
 uint32_t gapu_vcn_align_pitch(uint32_t width, uint32_t bytes_per_pixel) {
@@ -777,22 +799,81 @@ size_t gapu_vcn_build_vp9_decode_msg(uint8_t                        *out_buf,
     return total;
 }
 
+/* ===================== MMHUB VMID 0 AGP Translation ===================== */
+
+bool gapu_vcn_agp_translate(const gapu_vcn_agp_aperture_t *agp,
+                            uint64_t                       host_phys_addr,
+                            uint64_t                       byte_size,
+                            uint64_t                      *out_gpu_mc_addr) {
+    if (out_gpu_mc_addr != NULL) {
+        *out_gpu_mc_addr = 0u;
+    }
+    if (agp == NULL || out_gpu_mc_addr == NULL || byte_size == 0u) {
+        return false;
+    }
+
+    /* Reject unmapped MMIO reads and non-24-bit aperture register values. */
+    if (agp->agp_base == 0xFFFFFFFFu || agp->agp_bot == 0xFFFFFFFFu || agp->agp_top == 0xFFFFFFFFu) {
+        return false;
+    }
+    if ((agp->agp_base & ~0x00FFFFFFu) != 0u ||
+        (agp->agp_bot & ~0x00FFFFFFu) != 0u ||
+        (agp->agp_top & ~0x00FFFFFFu) != 0u) {
+        return false;
+    }
+
+    /* Aperture disabled when BOT > TOP (e.g., Apple default BOT=0xFFFFFF, TOP=0). */
+    if (agp->agp_bot > agp->agp_top) {
+        return false;
+    }
+
+    if (!host_dma_range_valid(host_phys_addr, byte_size)) {
+        return false;
+    }
+
+    /* MMHUB AGP registers represent 16 MiB-granularity [47:24] addresses; TOP is inclusive. */
+    uint64_t base_bytes   = ((uint64_t)agp->agp_base) << 24;
+    uint64_t bot_bytes    = ((uint64_t)agp->agp_bot) << 24;
+    uint64_t top_end_excl = (((uint64_t)agp->agp_top) + 1ULL) << 24;
+    if (top_end_excl <= bot_bytes) {
+        return false;
+    }
+    uint64_t aperture_size = top_end_excl - bot_bytes;
+
+    if (host_phys_addr < base_bytes) {
+        return false;
+    }
+    uint64_t offset = host_phys_addr - base_bytes;
+    if (offset >= aperture_size || byte_size > (aperture_size - offset)) {
+        return false;
+    }
+
+    uint64_t mc_addr = bot_bytes + offset;
+    if (!gpu_mc_range_valid(mc_addr, byte_size)) {
+        return false;
+    }
+
+    *out_gpu_mc_addr = mc_addr;
+    return true;
+}
+
 /* ===================== VCN 3.1.x IB & RB Packet Emitters ===================== */
 
 static bool emit_gpcom_addr_cmd(uint32_t *out,
                                 size_t    max_dwords,
                                 size_t   *io_pos,
-                                uint64_t  dma_addr,
+                                uint32_t  vcn_seg0_base,
+                                uint64_t  mc_addr,
                                 uint32_t  cmd_id) {
-    if (!dma_addr_valid(dma_addr) || (*io_pos + 6u) > max_dwords) {
+    if (!gpu_mc_addr_valid(mc_addr) || (*io_pos + 6u) > max_dwords) {
         return false;
     }
     size_t p = *io_pos;
-    out[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
-    out[p++] = (uint32_t)(dma_addr & 0xFFFFFFFFULL);
-    out[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1, 0u);
-    out[p++] = (uint32_t)(dma_addr >> 32);
-    out[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u);
+    out[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
+    out[p++] = (uint32_t)(mc_addr & 0xFFFFFFFFULL);
+    out[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1, 0u);
+    out[p++] = (uint32_t)(mc_addr >> 32);
+    out[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u);
     out[p++] = (cmd_id << 1);
     *io_pos  = p;
     return true;
@@ -800,75 +881,75 @@ static bool emit_gpcom_addr_cmd(uint32_t *out,
 
 size_t gapu_vcn_build_decode_ib(uint32_t                  *out_dwords,
                                 size_t                     max_dwords,
+                                uint32_t                   vcn_seg0_base,
                                 const gapu_vcn_ib_addrs_t *addrs) {
-    if (out_dwords == NULL || addrs == NULL ||
+    if (out_dwords == NULL || addrs == NULL || !vcn_seg_base_valid(vcn_seg0_base) ||
         (addrs->valid_mask & RDECODE_CMDBUF_FLAGS_MSG_BUFFER) == 0u) {
         return 0u;
     }
 
     size_t pos = 0u;
 
-    /* Emit IB parameter header block (RDECODE_IB_PARAM_DECODE_BUFFER) */
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_SESSION_CONTEXT) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                                  addrs->session_context_addr, RDECODE_CMD_SESSION_CONTEXT_BUFFER)) {
             return 0u;
         }
     }
-    if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+    if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                              addrs->msg_buffer_addr, RDECODE_CMD_MSG_BUFFER)) {
         return 0u;
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_DPB_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                                  addrs->dpb_buffer_addr, RDECODE_CMD_DPB_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_DECODING_TARGET) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                                  addrs->target_buffer_addr, RDECODE_CMD_DECODING_TARGET_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_BITSTREAM_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                                  addrs->bitstream_buffer_addr, RDECODE_CMD_BITSTREAM_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_PROB_TBL_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                                  addrs->prob_tbl_addr, RDECODE_CMD_PROB_TBL_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_CONTEXT_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                                  addrs->context_buffer_addr, RDECODE_CMD_CONTEXT_BUFFER)) {
             return 0u;
         }
     }
     if ((addrs->valid_mask & RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER) != 0u) {
-        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos,
+        if (!emit_gpcom_addr_cmd(out_dwords, max_dwords, &pos, vcn_seg0_base,
                                  addrs->feedback_buffer_addr, RDECODE_CMD_FEEDBACK_BUFFER)) {
             return 0u;
         }
     }
 
-    /* Emit RDECODE_IB_PARAM_END trigger (mmUVD_ENGINE_CNTL = 1) */
+    /* Emit RDECODE_IB_PARAM_END trigger via mmUVD_ENGINE_CNTL = 1 */
     if (pos + 2u > max_dwords) {
         return 0u;
     }
-    out_dwords[pos++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_ENGINE_CNTL, 0u);
+    out_dwords[pos++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_ENGINE_CNTL, 0u);
     out_dwords[pos++] = RDECODE_IB_PARAM_DECODE_BUFFER;
 
-    /* Pad IB to 8-dword alignment using RDECODE_PKT2() NOPs (VCN 3.x alignment rule). */
+    /* Pad IB to 8-dword alignment using MIT PACKET2 NOP (0x80000000U). */
     while ((pos & 7u) != 0u) {
         if (pos >= max_dwords) {
             return 0u;
         }
-        out_dwords[pos++] = RDECODE_PKT2();
+        out_dwords[pos++] = GAPU_VCN3_PACKET2_NOP;
     }
 
     return pos;
@@ -876,35 +957,307 @@ size_t gapu_vcn_build_decode_ib(uint32_t                  *out_dwords,
 
 size_t gapu_vcn_build_rb_submit(uint32_t *out_dwords,
                                 size_t    max_dwords,
-                                uint64_t  ib_dma_addr,
+                                uint32_t  vcn_seg0_base,
+                                uint64_t  ib_mc_addr,
                                 uint32_t  ib_size_dwords,
-                                uint64_t  fence_dma_addr,
+                                uint64_t  fence_mc_addr,
                                 uint32_t  fence_value) {
-    if (out_dwords == NULL || !dma_addr_valid(ib_dma_addr) || ib_size_dwords == 0u ||
-        !dma_addr_valid(fence_dma_addr) || max_dwords < 16u) {
+    if (out_dwords == NULL || !vcn_seg_base_valid(vcn_seg0_base) ||
+        !gpu_mc_addr_valid(ib_mc_addr) || (ib_mc_addr & 3ULL) != 0u ||
+        ib_size_dwords == 0u ||
+        !gpu_mc_addr_valid(fence_mc_addr) || (fence_mc_addr & 3ULL) != 0u ||
+        max_dwords < 16u) {
         return 0u;
     }
 
     size_t p = 0u;
-    /* Indirect buffer pointer + size */
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
-    out_dwords[p++] = (uint32_t)(ib_dma_addr & 0xFFFFFFFFULL);
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1, 0u);
-    out_dwords[p++] = (uint32_t)(ib_dma_addr >> 32);
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u);
-    out_dwords[p++] = GAPU_VCN3_RB_CMD_IB_BASE_LO;
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
-    out_dwords[p++] = ib_size_dwords;
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u);
-    out_dwords[p++] = GAPU_VCN3_RB_CMD_IB_SIZE;
 
-    /* Fence writeback + trap */
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
-    out_dwords[p++] = (uint32_t)(fence_dma_addr & 0xFFFFFFFFULL);
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1, 0u);
-    out_dwords[p++] = (uint32_t)(fence_dma_addr >> 32);
-    out_dwords[p++] = RDECODE_PKT0(GAPU_VCN3_MMUVD_SCRATCH9, 0u);
+    /* Real MIT vcn_v3_0_dec_ring_emit_ib (VMID 0, 64-bit GPU-MC BAR + dword length) */
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_LMI_RBC_IB_VMID, 0u);
+    out_dwords[p++] = 0u;
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_LO, 0u);
+    out_dwords[p++] = (uint32_t)(ib_mc_addr & 0xFFFFFFFFULL);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_HI, 0u);
+    out_dwords[p++] = (uint32_t)(ib_mc_addr >> 32);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_RBC_IB_SIZE, 0u);
+    out_dwords[p++] = ib_size_dwords;
+
+    /*
+     * Real MIT vcn_v3_0_dec_ring_emit_fence: write fence_value to private GPU-MC
+     * fence_mc_addr via mmUVD_CONTEXT_ID + GPCOM_VCPU_DATA0/1 + VCN_DEC_CMD_FENCE.
+     * Leaves Apple's MMUVD_SCRATCH9 completely untouched.
+     */
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_CONTEXT_ID, 0u);
     out_dwords[p++] = fence_value;
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u);
+    out_dwords[p++] = (uint32_t)(fence_mc_addr & 0xFFFFFFFFULL);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1, 0u);
+    out_dwords[p++] = (uint32_t)(fence_mc_addr >> 32);
+    out_dwords[p++] = GAPU_VCN3_PACKET0(vcn_seg0_base + GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u);
+    out_dwords[p++] = (GAPU_VCN3_DEC_CMD_FENCE << 1);
 
     return p;
+}
+
+/* ===================== VCN 3.1.x Pure-C RBC Save / Switch / Restore ===================== */
+
+static bool mmio_ops_valid(const gapu_vcn_mmio_ops_t *ops) {
+    return ops != NULL && ops->read32 != NULL && ops->write32 != NULL;
+}
+
+static bool rbc_read(const gapu_vcn_mmio_ops_t *ops, uint32_t reg_dw, uint32_t *out_val) {
+    if (!ops->read32(ops->ctx, reg_dw, out_val)) {
+        return false;
+    }
+    return *out_val != 0xFFFFFFFFu;
+}
+
+bool gapu_vcn_rbc_plan_valid(const gapu_vcn_rbc_plan_t *plan, uint32_t *out_rb_bufsz) {
+    if (plan == NULL || !vcn_seg_base_valid(plan->vcn_seg0_base)) {
+        return false;
+    }
+    if (!gpu_mc_range_valid(plan->ring_mc_addr, plan->ring_size_bytes) ||
+        (plan->ring_mc_addr & 0xFFULL) != 0u) {
+        return false;
+    }
+    uint32_t sz = plan->ring_size_bytes;
+    if (sz < 256u || sz > (1u << 20) || (sz & (sz - 1u)) != 0u) {
+        return false;
+    }
+    uint32_t log2_sz = 0u;
+    uint32_t tmp = sz;
+    while (tmp > 1u) {
+        tmp >>= 1;
+        log2_sz++;
+    }
+    if (log2_sz > GAPU_VCN3_RBC_CNTL_BUFSZ_MASK) {
+        return false;
+    }
+    if (out_rb_bufsz != NULL) {
+        *out_rb_bufsz = log2_sz;
+    }
+    return true;
+}
+
+gapu_vcn_rbc_status_t gapu_vcn_rbc_check_vcpu_alive(const gapu_vcn_mmio_ops_t *ops,
+                                                    uint32_t                   vcn_seg0_base,
+                                                    uint32_t                  *out_status) {
+    if (!mmio_ops_valid(ops) || !vcn_seg_base_valid(vcn_seg0_base)) {
+        return GAPU_VCN_RBC_ERR_INVALID_ARG;
+    }
+    uint32_t st = 0u;
+    if (!ops->read32(ops->ctx, vcn_seg0_base + GAPU_VCN3_MMUVD_STATUS, &st)) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+    if (out_status != NULL) {
+        *out_status = st;
+    }
+    /* VCPU halted/unbooted or MMIO unpowered reads 0x0 or 0xFFFFFFFF. */
+    if (st == 0u || st == 0xFFFFFFFFu ||
+        (st & (GAPU_VCN3_UVD_STATUS_IDLE | GAPU_VCN3_UVD_STATUS_BUSY)) == 0u) {
+        return GAPU_VCN_RBC_ERR_VCPU_HALTED;
+    }
+    return GAPU_VCN_RBC_OK;
+}
+
+gapu_vcn_rbc_status_t gapu_vcn_rbc_wait_idle(const gapu_vcn_mmio_ops_t *ops,
+                                             uint32_t                   vcn_seg0_base,
+                                             uint32_t                   timeout_ms) {
+    if (!mmio_ops_valid(ops) || !vcn_seg_base_valid(vcn_seg0_base)) {
+        return GAPU_VCN_RBC_ERR_INVALID_ARG;
+    }
+    if (timeout_ms > GAPU_VCN3_RBC_IDLE_TIMEOUT_MAX_MS) {
+        timeout_ms = GAPU_VCN3_RBC_IDLE_TIMEOUT_MAX_MS;
+    }
+    const uint32_t max_polls = (timeout_ms == 0u) ? 1u : (timeout_ms * 4u + 1u);
+
+    for (uint32_t i = 0u; i < max_polls; ++i) {
+        uint32_t status = 0u, cntl = 0u, rptr = 0u, wptr = 0u;
+        if (!rbc_read(ops, vcn_seg0_base + GAPU_VCN3_MMUVD_STATUS, &status) ||
+            !rbc_read(ops, vcn_seg0_base + GAPU_VCN3_MMUVD_RBC_RB_CNTL, &cntl) ||
+            !rbc_read(ops, vcn_seg0_base + GAPU_VCN3_MMUVD_RBC_RB_RPTR, &rptr) ||
+            !rbc_read(ops, vcn_seg0_base + GAPU_VCN3_MMUVD_RBC_RB_WPTR, &wptr)) {
+            return GAPU_VCN_RBC_ERR_MMIO;
+        }
+        if (status == 0u ||
+            (status & (GAPU_VCN3_UVD_STATUS_IDLE | GAPU_VCN3_UVD_STATUS_BUSY)) == 0u) {
+            return GAPU_VCN_RBC_ERR_VCPU_HALTED;
+        }
+        const bool ring_idle   = (rptr == wptr) || ((cntl & GAPU_VCN3_RBC_CNTL_NO_FETCH) != 0u);
+        const bool engine_idle = (status & GAPU_VCN3_UVD_STATUS_BUSY) == 0u;
+        if (ring_idle && engine_idle) {
+            return GAPU_VCN_RBC_OK;
+        }
+        if (i + 1u < max_polls && ops->delay_us != NULL) {
+            ops->delay_us(ops->ctx, 250u);
+        }
+    }
+    return GAPU_VCN_RBC_ERR_BUSY;
+}
+
+gapu_vcn_rbc_status_t gapu_vcn_rbc_snapshot(const gapu_vcn_mmio_ops_t *ops,
+                                            const gapu_vcn_rbc_plan_t *plan,
+                                            gapu_vcn_rbc_snapshot_t   *out_snap) {
+    if (!mmio_ops_valid(ops) || plan == NULL || out_snap == NULL ||
+        !vcn_seg_base_valid(plan->vcn_seg0_base)) {
+        return GAPU_VCN_RBC_ERR_INVALID_ARG;
+    }
+    memset(out_snap, 0, sizeof(*out_snap));
+    const uint32_t b = plan->vcn_seg0_base;
+
+    if (!rbc_read(ops, b + GAPU_VCN3_MMUVD_STATUS, &out_snap->uvd_status) ||
+        !rbc_read(ops, b + GAPU_VCN3_MMUVD_RBC_RB_CNTL, &out_snap->rbc_rb_cntl) ||
+        !rbc_read(ops, b + GAPU_VCN3_MMUVD_RBC_RB_RPTR, &out_snap->rbc_rb_rptr) ||
+        !rbc_read(ops, b + GAPU_VCN3_MMUVD_RBC_RB_WPTR, &out_snap->rbc_rb_wptr) ||
+        !rbc_read(ops, b + GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR, &out_snap->rbc_rb_rptr_addr_lo) ||
+        !rbc_read(ops, b + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO, &out_snap->lmi_rbc_bar_lo) ||
+        !rbc_read(ops, b + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI, &out_snap->lmi_rbc_bar_hi) ||
+        !rbc_read(ops, b + GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID, &out_snap->lmi_rbc_rb_vmid)) {
+        memset(out_snap, 0, sizeof(*out_snap));
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+    if (plan->rptr_addr_hi_off != 0u) {
+        if (!rbc_read(ops, b + plan->rptr_addr_hi_off, &out_snap->rbc_rb_rptr_addr_hi)) {
+            memset(out_snap, 0, sizeof(*out_snap));
+            return GAPU_VCN_RBC_ERR_MMIO;
+        }
+    }
+
+    out_snap->valid = true;
+    return GAPU_VCN_RBC_OK;
+}
+
+gapu_vcn_rbc_status_t gapu_vcn_rbc_program_private(const gapu_vcn_mmio_ops_t     *ops,
+                                                   const gapu_vcn_rbc_plan_t     *plan,
+                                                   const gapu_vcn_rbc_snapshot_t *saved) {
+    uint32_t rb_bufsz = 0u;
+    if (!mmio_ops_valid(ops) || !gapu_vcn_rbc_plan_valid(plan, &rb_bufsz) ||
+        saved == NULL || !saved->valid) {
+        return GAPU_VCN_RBC_ERR_INVALID_ARG;
+    }
+
+    const uint32_t b = plan->vcn_seg0_base;
+
+    /* 1. Halt RBC fetch and suppress shadow RPTR writeback before touching BAR/RPTR/WPTR. */
+    const uint32_t halt_cntl = saved->rbc_rb_cntl |
+                               GAPU_VCN3_RBC_CNTL_NO_FETCH |
+                               GAPU_VCN3_RBC_CNTL_NO_UPDATE |
+                               GAPU_VCN3_RBC_CNTL_RPTR_WR_EN;
+    if (!ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_CNTL, halt_cntl)) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+
+    /* 2. Program VMID 0 and private GPU-MC ring base address. */
+    if (!ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID, 0u) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO,
+                      (uint32_t)(plan->ring_mc_addr & 0xFFFFFFFFULL)) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI,
+                      (uint32_t)(plan->ring_mc_addr >> 32))) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+
+    /* 3. Disable RPTR_ADDR shadow writeback address so Apple's RPTR page is never clobbered. */
+    if (!ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR, 0u)) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+    if (plan->rptr_addr_hi_off != 0u) {
+        if (!ops->write32(ops->ctx, b + plan->rptr_addr_hi_off, 0u)) {
+            return GAPU_VCN_RBC_ERR_MMIO;
+        }
+    }
+
+    /* 4. Configure ring size while halted, zero RPTR & WPTR, then clear RB_NO_FETCH. */
+    const uint32_t priv_halted = (rb_bufsz & GAPU_VCN3_RBC_CNTL_BUFSZ_MASK) |
+                                 (1u << GAPU_VCN3_RBC_CNTL_BLKSZ_SHIFT) |
+                                 GAPU_VCN3_RBC_CNTL_NO_FETCH |
+                                 GAPU_VCN3_RBC_CNTL_NO_UPDATE |
+                                 GAPU_VCN3_RBC_CNTL_RPTR_WR_EN;
+    const uint32_t priv_active = priv_halted & ~GAPU_VCN3_RBC_CNTL_NO_FETCH;
+
+    if (!ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_CNTL, priv_halted) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_RPTR, 0u) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_WPTR, 0u) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_CNTL, priv_active)) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+
+    return GAPU_VCN_RBC_OK;
+}
+
+gapu_vcn_rbc_status_t gapu_vcn_rbc_restore(const gapu_vcn_mmio_ops_t     *ops,
+                                           const gapu_vcn_rbc_plan_t     *plan,
+                                           const gapu_vcn_rbc_snapshot_t *saved) {
+    if (!mmio_ops_valid(ops) || plan == NULL || saved == NULL || !saved->valid ||
+        !vcn_seg_base_valid(plan->vcn_seg0_base)) {
+        return GAPU_VCN_RBC_ERR_INVALID_ARG;
+    }
+
+    const uint32_t b = plan->vcn_seg0_base;
+
+    /* 1. Halt fetch & enable SW RPTR write while restoring Apple's saved RBC state. */
+    const uint32_t halt_cntl = saved->rbc_rb_cntl |
+                               GAPU_VCN3_RBC_CNTL_NO_FETCH |
+                               GAPU_VCN3_RBC_CNTL_NO_UPDATE |
+                               GAPU_VCN3_RBC_CNTL_RPTR_WR_EN;
+    if (!ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_CNTL, halt_cntl)) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+
+    /* 2. Restore VMID, 64-bit BAR, RPTR_ADDR, RPTR, WPTR, then RBC_RB_CNTL verbatim. */
+    if (!ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID, saved->lmi_rbc_rb_vmid) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO, saved->lmi_rbc_bar_lo) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI, saved->lmi_rbc_bar_hi) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR, saved->rbc_rb_rptr_addr_lo)) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+    if (plan->rptr_addr_hi_off != 0u) {
+        if (!ops->write32(ops->ctx, b + plan->rptr_addr_hi_off, saved->rbc_rb_rptr_addr_hi)) {
+            return GAPU_VCN_RBC_ERR_MMIO;
+        }
+    }
+    if (!ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_RPTR, saved->rbc_rb_rptr) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_WPTR, saved->rbc_rb_wptr) ||
+        !ops->write32(ops->ctx, b + GAPU_VCN3_MMUVD_RBC_RB_CNTL, saved->rbc_rb_cntl)) {
+        return GAPU_VCN_RBC_ERR_MMIO;
+    }
+
+    return GAPU_VCN_RBC_OK;
+}
+
+gapu_vcn_rbc_status_t gapu_vcn_rbc_begin_switch(const gapu_vcn_mmio_ops_t *ops,
+                                                const gapu_vcn_rbc_plan_t *plan,
+                                                gapu_vcn_rbc_snapshot_t   *out_snap) {
+    if (!mmio_ops_valid(ops) || !gapu_vcn_rbc_plan_valid(plan, NULL) || out_snap == NULL) {
+        return GAPU_VCN_RBC_ERR_INVALID_ARG;
+    }
+
+    gapu_vcn_rbc_status_t st = gapu_vcn_rbc_check_vcpu_alive(ops, plan->vcn_seg0_base, NULL);
+    if (st != GAPU_VCN_RBC_OK) {
+        return st;
+    }
+
+    st = gapu_vcn_rbc_wait_idle(ops, plan->vcn_seg0_base, plan->idle_timeout_ms);
+    if (st != GAPU_VCN_RBC_OK) {
+        return st;
+    }
+
+    st = gapu_vcn_rbc_snapshot(ops, plan, out_snap);
+    if (st != GAPU_VCN_RBC_OK) {
+        return st;
+    }
+
+    st = gapu_vcn_rbc_program_private(ops, plan, out_snap);
+    if (st != GAPU_VCN_RBC_OK) {
+        (void)gapu_vcn_rbc_restore(ops, plan, out_snap);
+        out_snap->valid = false;
+        return st;
+    }
+
+    return GAPU_VCN_RBC_OK;
+}
+
+gapu_vcn_rbc_status_t gapu_vcn_rbc_end_switch(const gapu_vcn_mmio_ops_t     *ops,
+                                              const gapu_vcn_rbc_plan_t     *plan,
+                                              const gapu_vcn_rbc_snapshot_t *saved) {
+    return gapu_vcn_rbc_restore(ops, plan, saved);
 }

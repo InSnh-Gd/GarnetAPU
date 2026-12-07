@@ -56,16 +56,29 @@ extern "C" {
 #define RDECODE_IB_PARAM_FEEDBACK              0x00000003u
 #define RDECODE_IB_PARAM_END                   0x0000000Fu
 
-/* VCN 3.x GPCOM packet encoding macros (MIT amdgpu_vcn.h) */
-#define RDECODE_PKT_TYPE_S(x)                  (((uint32_t)(x) & 0x7u) << 12)
-#define RDECODE_PKT_TYPE_NORMAL                0u
-#define RDECODE_PKT_TYPE_COND_EXEC             1u
-#define RDECODE_PKT_TYPE_NOP                   2u
-#define RDECODE_PKT_REG_J(reg)                 ((uint32_t)(reg) & 0x0FFFu)
-#define RDECODE_PKT0(reg, mode) \
-    (RDECODE_PKT_TYPE_S(RDECODE_PKT_TYPE_NORMAL) | (((uint32_t)(mode) & 1u) << 15) | RDECODE_PKT_REG_J(reg))
-#define RDECODE_PKT2() \
-    (RDECODE_PKT_TYPE_S(RDECODE_PKT_TYPE_NOP))
+/* VCN 3.x MIT vcn_v3_0 PACKET0 / PACKET2 ring & IB wire encoding macros */
+#define GAPU_VCN3_PACKET_TYPE0                 0u
+#define GAPU_VCN3_PACKET0(reg_soc15, n) \
+    (((uint32_t)GAPU_VCN3_PACKET_TYPE0 << 28) | \
+     (((uint32_t)(n) & 0x3FFFu) << 18) | \
+     ((uint32_t)(reg_soc15) & 0x3FFFFu))
+#define GAPU_VCN3_PACKET2_NOP                  0x80000000u
+
+/* Compatibility aliases backed by real MIT vcn_v3_0 wire encoding */
+#define RDECODE_PKT0(reg_soc15, n)             GAPU_VCN3_PACKET0((reg_soc15), (n))
+#define RDECODE_PKT2()                         GAPU_VCN3_PACKET2_NOP
+
+/* VCN 3.x GPCOM_VCPU_CMD decode ring opcodes (MIT amdgpu_vcn.h) */
+#define GAPU_VCN3_DEC_CMD_FENCE                0x00000000u
+#define GAPU_VCN3_DEC_CMD_TRAP                 0x00000001u
+#define GAPU_VCN3_DEC_CMD_WRITE_REG            0x00000004u
+#define GAPU_VCN3_DEC_CMD_REG_READ_COND_WAIT   0x00000006u
+#define GAPU_VCN3_DEC_CMD_PACKET_START         0x0000000Au
+#define GAPU_VCN3_DEC_CMD_PACKET_END           0x0000000Bu
+
+/* 48-bit MMHUB VMID 0 GPU MC address space ceiling (AGP / GART / VRAM) */
+#define GAPU_VCN_GPU_MC_ADDR_BITS              48u
+#define GAPU_VCN_GPU_MC_ADDR_MASK              ((1ULL << GAPU_VCN_GPU_MC_ADDR_BITS) - 1ULL)
 
 /* VCN 3.x decode buffer valid-mask bits */
 #define RDECODE_CMDBUF_FLAGS_MSG_BUFFER        (1u << 0)
@@ -86,29 +99,53 @@ extern "C" {
 #define RDECODE_OUT_FORMAT_P010                1u
 #define RDECODE_FEEDBACK_PROFILING             0x00000001u
 
-/* MIT VCN 3.0/3.1 MMIO dword offsets relative to IP Discovery VCN seg0 base */
-#define GAPU_VCN3_MMUVD_RBC_RB_RPTR            0x0269u
-#define GAPU_VCN3_MMUVD_RBC_RB_WPTR            0x026Au
-#define GAPU_VCN3_MMUVD_RBC_RB_CNTL            0x026Bu
-#define GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR       0x026Cu
-#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO   0x02A4u
-#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI   0x02A5u
-#define GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD         0x03C3u
-#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0       0x03C4u
-#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1       0x03C5u
-#define GAPU_VCN3_MMUVD_ENGINE_CNTL            0x03C6u
-#define GAPU_VCN3_MMUVD_SCRATCH9               0x03DDu
-#define GAPU_VCN3_MMUVD_NO_OP                  0x03FFu
-#define GAPU_VCN3_MMUVD_STATUS                 0x0589u
+/*
+ * Real MIT VCN 3.0 / 3.1.1 / 3.1.2 MMIO dword offsets (vcn_3_0_0_offset.h,
+ * verified against Tahoe 25G332 AMDRadeonX6000HWLibs _queue_decode_3_0_*).
+ * All offsets are relative to the VCN UVD base segment (IP Discovery bases[1]
+ * on VCN 3.x, BASE_IDX = 1).
+ */
+#define GAPU_VCN3_MMUVD_POWER_STATUS           0x0004u
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD         0x000Fu
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0       0x0010u
+#define GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA1       0x0011u
+#define GAPU_VCN3_MMUVD_ENGINE_CNTL            0x0012u
+#define GAPU_VCN3_MMUVD_CONTEXT_ID             0x0027u
+#define GAPU_VCN3_MMUVD_NO_OP                  0x0029u
+#define GAPU_VCN3_MMUVD_STATUS                 0x0080u
+#define GAPU_VCN3_MMUVD_RBC_IB_SIZE            0x025Cu
+#define GAPU_VCN3_MMUVD_RBC_RB_CNTL            0x02DEu
+#define GAPU_VCN3_MMUVD_RBC_RB_RPTR_ADDR       0x02DFu
+#define GAPU_VCN3_MMUVD_RBC_RB_RPTR            0x02E0u
+#define GAPU_VCN3_MMUVD_RBC_RB_WPTR            0x02E1u
+#define GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_LO 0x03B4u
+#define GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_HI 0x03B5u
+#define GAPU_VCN3_MMUVD_LMI_RBC_IB_VMID        0x0431u
+#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO   0x0432u
+#define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI   0x0433u
+#define GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID        0x04B0u
 
-/* VCN 3.x ring buffer indirect-buffer & fence opcodes (MIT vcn_v3_0.c) */
-#define GAPU_VCN3_RB_CMD_IB_BASE_LO            0x00000014u
-#define GAPU_VCN3_RB_CMD_IB_BASE_HI            0x00000015u
-#define GAPU_VCN3_RB_CMD_IB_SIZE               0x00000016u
-#define GAPU_VCN3_RB_CMD_FENCE_ADDR_LO         0x00000018u
-#define GAPU_VCN3_RB_CMD_FENCE_ADDR_HI         0x00000019u
-#define GAPU_VCN3_RB_CMD_FENCE_VALUE           0x0000001Au
-#define GAPU_VCN3_RB_CMD_TRAP                  0x0000001Cu
+/* VCN 3.x UVD_RBC_RB_CNTL bit definitions (MIT vcn_3_0_0_sh_mask.h) */
+#define GAPU_VCN3_RBC_CNTL_BUFSZ_MASK          0x0000001Fu
+#define GAPU_VCN3_RBC_CNTL_BLKSZ_SHIFT         8u
+#define GAPU_VCN3_RBC_CNTL_BLKSZ_MASK          0x00001F00u
+#define GAPU_VCN3_RBC_CNTL_NO_FETCH            (1u << 16)
+#define GAPU_VCN3_RBC_CNTL_WPTR_POLL_EN        (1u << 20)
+#define GAPU_VCN3_RBC_CNTL_NO_UPDATE           (1u << 24)
+#define GAPU_VCN3_RBC_CNTL_RPTR_WR_EN          (1u << 28)
+
+/* VCN 3.x UVD_STATUS bit definitions */
+#define GAPU_VCN3_UVD_STATUS_BUSY              0x00000001u
+#define GAPU_VCN3_UVD_STATUS_IDLE              0x00000002u
+
+/* Bounded RBC idle wait limit (ms) and valid SOC15 PACKET0 base ceiling */
+#define GAPU_VCN3_RBC_IDLE_TIMEOUT_MAX_MS      25u
+#define GAPU_VCN3_MAX_SEG_BASE                 (0x3FFFFu - GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID)
+
+/* MMHUB 2.3/2.4 AGP aperture register offsets relative to mmhubSeg1Base (dwords) */
+#define GAPU_MMHUB23_MMMC_VM_AGP_TOP           0x08EEu
+#define GAPU_MMHUB23_MMMC_VM_AGP_BOT           0x08EFu
+#define GAPU_MMHUB23_MMMC_VM_AGP_BASE          0x08F0u
 
 #define RDECODE_MAX_HEADER_INDICES             8u
 #define RDECODE_MSG_HEADER_STATICS             0x00010000u
@@ -510,18 +547,119 @@ size_t gapu_vcn_build_vp9_decode_msg(uint8_t                        *out_buf,
                                      const gapu_vcn_dpb_t           *dpb,
                                      const gapu_vcn_decode_params_t *params);
 
+/* ===================== MMHUB AGP Translation & RBC State Helpers ===================== */
+
+typedef struct {
+    uint32_t agp_base; /* MMMC_VM_AGP_BASE (bits [23:0] -> addr >> 24) */
+    uint32_t agp_bot;  /* MMMC_VM_AGP_BOT  (bits [23:0] -> addr >> 24) */
+    uint32_t agp_top;  /* MMMC_VM_AGP_TOP  (bits [23:0], inclusive 16 MiB block) */
+} gapu_vcn_agp_aperture_t;
+
+typedef enum {
+    GAPU_VCN_RBC_OK              = 0,
+    GAPU_VCN_RBC_ERR_INVALID_ARG = 1,
+    GAPU_VCN_RBC_ERR_MMIO        = 2,
+    GAPU_VCN_RBC_ERR_VCPU_HALTED = 3,
+    GAPU_VCN_RBC_ERR_BUSY        = 4,
+    GAPU_VCN_RBC_ERR_TIMEOUT     = 5,
+} gapu_vcn_rbc_status_t;
+
+typedef struct {
+    bool (*read32)(void *ctx, uint32_t reg_dword_off, uint32_t *out_val);
+    bool (*write32)(void *ctx, uint32_t reg_dword_off, uint32_t val);
+    void (*delay_us)(void *ctx, uint32_t us);
+    void *ctx;
+} gapu_vcn_mmio_ops_t;
+
+typedef struct {
+    uint32_t vcn_seg0_base;     /* VCN UVD base segment in dwords (IP Discovery bases[1] on VCN 3.x) */
+    uint64_t ring_mc_addr;      /* Private GPU-MC ring base address (256-byte aligned, <= 48-bit) */
+    uint32_t ring_size_bytes;   /* Power-of-two ring size in bytes (256 .. 1 MiB) */
+    uint32_t idle_timeout_ms;   /* Bounded idle wait before switching (clamped <= 25 ms) */
+    uint32_t rptr_addr_hi_off;  /* Optional dword offset for RPTR_ADDR_HI (0 = skip on VCN 3.0/3.1) */
+} gapu_vcn_rbc_plan_t;
+
+typedef struct {
+    bool     valid;
+    uint32_t uvd_status;
+    uint32_t rbc_rb_cntl;
+    uint32_t rbc_rb_rptr;
+    uint32_t rbc_rb_wptr;
+    uint32_t rbc_rb_rptr_addr_lo;
+    uint32_t rbc_rb_rptr_addr_hi;
+    uint32_t lmi_rbc_bar_lo;
+    uint32_t lmi_rbc_bar_hi;
+    uint32_t lmi_rbc_rb_vmid;
+} gapu_vcn_rbc_snapshot_t;
+
+/*
+ * Validate MMHUB MMMC_VM_AGP_BASE/BOT/TOP and translate a 44-bit host physical
+ * DMA range into MMHUB VMID 0 GPU MC space:
+ *   gpuMcAddr = (agp_bot << 24) + (host_phys_addr - (agp_base << 24))
+ * Fails closed (returns false, *out_gpu_mc_addr = 0) if AGP is disabled
+ * (agp_bot > agp_top), malformed, or does not cover [host_phys_addr, +byte_size).
+ */
+bool gapu_vcn_agp_translate(const gapu_vcn_agp_aperture_t *agp,
+                            uint64_t                       host_phys_addr,
+                            uint64_t                       byte_size,
+                            uint64_t                      *out_gpu_mc_addr);
+
 /* Deterministic VCN 3.1.x IB command-buffer dword emitter (returns dwords written, or 0 on error). */
 size_t gapu_vcn_build_decode_ib(uint32_t                  *out_dwords,
                                 size_t                     max_dwords,
+                                uint32_t                   vcn_seg0_base,
                                 const gapu_vcn_ib_addrs_t *addrs);
 
-/* Emit VCN 3.1.x RB indirect-buffer exec + fence commands (returns dwords written, or 0 on error). */
+/*
+ * Emit real MIT vcn_v3_0 PACKET0 RB indirect-buffer exec + VCN_DEC_CMD_FENCE
+ * memory writeback to a private GPU-MC fence address (returns dwords written,
+ * or 0 on error). Never touches Apple's MMUVD_SCRATCH9.
+ */
 size_t gapu_vcn_build_rb_submit(uint32_t *out_dwords,
                                 size_t    max_dwords,
-                                uint64_t  ib_dma_addr,
+                                uint32_t  vcn_seg0_base,
+                                uint64_t  ib_mc_addr,
                                 uint32_t  ib_size_dwords,
-                                uint64_t  fence_dma_addr,
+                                uint64_t  fence_mc_addr,
                                 uint32_t  fence_value);
+
+/* Validate RBC switch plan and compute 5-bit UVD_RBC_RB_CNTL.RB_BUFSZ. */
+bool gapu_vcn_rbc_plan_valid(const gapu_vcn_rbc_plan_t *plan, uint32_t *out_rb_bufsz);
+
+/* Verify VCPU is booted and responsive via MMUVD_STATUS (fail closed if halted). */
+gapu_vcn_rbc_status_t gapu_vcn_rbc_check_vcpu_alive(const gapu_vcn_mmio_ops_t *ops,
+                                                    uint32_t                   vcn_seg0_base,
+                                                    uint32_t                  *out_status);
+
+/* Bounded poll (<= 25 ms) for RBC idle (RPTR == WPTR and UVD_STATUS not busy). */
+gapu_vcn_rbc_status_t gapu_vcn_rbc_wait_idle(const gapu_vcn_mmio_ops_t *ops,
+                                             uint32_t                   vcn_seg0_base,
+                                             uint32_t                   timeout_ms);
+
+/* Snapshot Apple's live RBC registers verbatim without modifying hardware state. */
+gapu_vcn_rbc_status_t gapu_vcn_rbc_snapshot(const gapu_vcn_mmio_ops_t *ops,
+                                            const gapu_vcn_rbc_plan_t *plan,
+                                            gapu_vcn_rbc_snapshot_t   *out_snap);
+
+/* Halt fetch, switch RBC to private GPU-MC ring (disabling RPTR writeback), and clear RB_NO_FETCH. */
+gapu_vcn_rbc_status_t gapu_vcn_rbc_program_private(const gapu_vcn_mmio_ops_t     *ops,
+                                                   const gapu_vcn_rbc_plan_t     *plan,
+                                                   const gapu_vcn_rbc_snapshot_t *saved);
+
+/* Halt fetch and restore Apple's saved RBC registers verbatim. */
+gapu_vcn_rbc_status_t gapu_vcn_rbc_restore(const gapu_vcn_mmio_ops_t     *ops,
+                                           const gapu_vcn_rbc_plan_t     *plan,
+                                           const gapu_vcn_rbc_snapshot_t *saved);
+
+/* Full begin-switch sequence: VCPU alive -> bounded idle wait -> snapshot -> program private ring. */
+gapu_vcn_rbc_status_t gapu_vcn_rbc_begin_switch(const gapu_vcn_mmio_ops_t *ops,
+                                                const gapu_vcn_rbc_plan_t *plan,
+                                                gapu_vcn_rbc_snapshot_t   *out_snap);
+
+/* Full end-switch sequence: halt fetch and restore saved Apple RBC registers verbatim. */
+gapu_vcn_rbc_status_t gapu_vcn_rbc_end_switch(const gapu_vcn_mmio_ops_t     *ops,
+                                              const gapu_vcn_rbc_plan_t     *plan,
+                                              const gapu_vcn_rbc_snapshot_t *saved);
 
 #ifdef __cplusplus
 }

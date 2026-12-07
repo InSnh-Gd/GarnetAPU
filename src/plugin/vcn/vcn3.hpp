@@ -5,6 +5,7 @@
 #include "pci_owner.hpp"
 
 #include <Headers/kern_patcher.hpp>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <stdint.h>
 
 namespace GapuVcn3 {
@@ -14,14 +15,16 @@ bool init();
 // Install _Phw_SwSmu_PowerGateVcn hook in AMDRadeonX6000HWLibs (Optional tier).
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex);
 
-// Install MMHUB 2.3/2.4 VM remap + waitForStamp poller in AMDRadeonX6000 (Optional tier).
+// Install MMHUB 2.3/2.4 VM remap, VCN commit serialization, waitForStamp, and
+// AMDHWGart resolver in AMDRadeonX6000 (Optional tier).
 bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index);
 
 // Runtime VCN clock boost mode (debug.gapu_vcnboost: 0=off, 1=auto 3s idle decay, 2=always).
 bool setVcnBoostMode(int mode);
 int  getVcnBoostMode();
 
-// D17 shared VCN serialization lock (shared between AppleGVA and AMDGarnetAPUVcnUserClient).
+// D17 shared VCN serialization lock (shared between AppleGVA/AMDRadeonX6000 and
+// AMDGarnetAPUVcnUserClient).
 void lockVcn();
 void unlockVcn();
 
@@ -29,6 +32,16 @@ void unlockVcn();
 // Caller MUST hold lockVcn() around prepareHardwareForDecode() .. releaseHardwareAfterDecode().
 bool prepareHardwareForDecode(GapuDeviceRecord &rec);
 void releaseHardwareAfterDecode(GapuDeviceRecord &rec);
+
+// Map/unmap a prepared IOMemoryDescriptor into Apple's live MMHUB VMID 0 GART
+// when MMMC_VM_AGP is disabled/unconfigured. Caller must NOT hold lockVcn().
+bool mapBufferToVmid0Gart(GapuDeviceRecord   &rec,
+                          IOMemoryDescriptor *desc,
+                          bool                readOnly,
+                          uint64_t           *outGpuMcAddr);
+void unmapBufferFromVmid0Gart(GapuDeviceRecord   &rec,
+                              IOMemoryDescriptor *desc,
+                              uint64_t            gpuMcAddr);
 
 } // namespace GapuVcn3
 

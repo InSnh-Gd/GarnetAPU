@@ -60,7 +60,9 @@ private:
     struct KernelDmaBuffer {
         IOBufferMemoryDescriptor *mem;
         IODMACommand             *dmaCmd;
-        uint64_t                  dmaAddr;
+        uint64_t                  dmaAddr;       // 44-bit host physical DMA address
+        uint64_t                  gpuMcAddr;     // MMHUB VMID 0 GPU MC address (AGP or GART)
+        bool                      mappedViaGart;
         uint8_t                  *cpuPtr;
         size_t                    byteSize;
     };
@@ -77,7 +79,9 @@ private:
         uint32_t            chromaOffset;
         uint32_t            mappedSegments;
         uint64_t            byteSize;
-        uint64_t            dmaAddr;
+        uint64_t            dmaAddr;       // 44-bit host physical DMA address
+        uint64_t            gpuMcAddr;     // MMHUB VMID 0 GPU MC address (AGP or GART)
+        bool                mappedViaGart;
         IODirection         direction;
         IOMemoryDescriptor *memDesc;
         IODMACommand       *dmaCmd;
@@ -129,14 +133,20 @@ private:
 
     bool allocKernelDmaBuffer(size_t byteSize, KernelDmaBuffer *outBuf);
     void freeKernelDmaBuffer(KernelDmaBuffer *buf);
+    bool mapBufferToGpuMc(IOMemoryDescriptor *desc,
+                          uint64_t            hostPhysAddr,
+                          uint64_t            byteSize,
+                          bool                readOnly,
+                          uint64_t           *outGpuMcAddr,
+                          bool               *outMappedViaGart);
+    bool ensureKernelBuffersMappedLocked();
     void releaseBufferSlotLocked(ClientBufferSlot &slot);
     void teardownResourcesLocked();
     void teardownAllResources();
 
-    bool discoverVcnSeg0Base();
-    bool verifyHardwareRingOwnedLocked();
-    bool submitIbLocked(uint32_t ibDwords, uint32_t fenceVal);
-    bool readHwFenceValueLocked(uint32_t *outFence);
+    bool     discoverVcnSeg0Base();
+    IOReturn submitIbLocked(uint32_t ibDwords, uint32_t fenceVal, uint32_t pollTimeoutMs);
+    bool     readPrivateFenceValueLocked(uint32_t *outFence);
 
     DecodeSession    *findSessionLocked(uint32_t sessionId);
     ClientBufferSlot *findBufferLocked(uint32_t sessionId, uint32_t handle);
@@ -149,7 +159,7 @@ private:
     bool              vcnSeg0Ready_   = false;
     bool              ringReady_      = false;
     uint32_t          vcnSeg0Base_    = 0u;
-    uint32_t          ringWptrDw_     = 0u;
+    uint32_t          mmhubSeg1Base_  = 0u;
     uint32_t          nextSessionId_  = 1u;
     uint32_t          nextBufHandle_  = 1u;
     uint64_t          nextFenceVal_   = 1u;

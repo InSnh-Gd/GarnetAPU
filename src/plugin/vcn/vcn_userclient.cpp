@@ -19,10 +19,14 @@ constexpr size_t   kMsgBufBytes         = 16u * 1024u;
 constexpr size_t   kIbBufBytes          = 4u * 1024u;
 constexpr size_t   kFeedbackBufBytes    = 4u * 1024u;
 constexpr size_t   kSessionCtxBufBytes  = 128u * 1024u;
-constexpr size_t   kRingBufBytes        = 16u * 1024u;
+constexpr size_t   kRingBufRingBytes    = 16u * 1024u; // 16 KiB power-of-two RBC ring
+constexpr size_t   kRingBufFenceBytes   = 4u * 1024u;  // Dedicated 4 KiB private fence slot
+constexpr size_t   kRingBufTotalBytes   = kRingBufRingBytes + kRingBufFenceBytes;
 constexpr size_t   kBsStagingBufBytes   = 2u * 1024u * 1024u;
-constexpr uint32_t kRingSizeDwords      = static_cast<uint32_t>(kRingBufBytes / sizeof(uint32_t));
+constexpr uint32_t kRingSizeDwords      = static_cast<uint32_t>(kRingBufRingBytes / sizeof(uint32_t));
 constexpr uint32_t kMaxDmaSegments      = 64u;
+constexpr uint32_t kCtrlSubmitTimeoutMs = 50u;
+constexpr uint32_t kFrameSubmitTimeoutMs = 100u;
 
 constexpr size_t   kIpDiscTmrTailOffset = 64u * 1024u;
 constexpr size_t   kIpDiscTmrSize       = 10u * 1024u;
@@ -30,6 +34,43 @@ constexpr uint32_t kRegMmIndexByte      = 0x0000u;
 constexpr uint32_t kRegMmDataByte       = 0x0004u;
 constexpr uint32_t kRegMmIndexHiByte    = 0x0018u;
 constexpr uint32_t kMmIndexVramMask     = 0x80000000u;
+
+bool vcnMmioRead32(void *ctx, uint32_t regDwordOff, uint32_t *outVal) {
+    auto *rec = static_cast<GapuDeviceRecord *>(ctx);
+    if (!rec || !outVal || regDwordOff > (UINT32_MAX / 4u)) {
+        return false;
+    }
+    return GapuPciOwner::readMmio32(*rec, regDwordOff * 4u, outVal);
+}
+
+bool vcnMmioWrite32(void *ctx, uint32_t regDwordOff, uint32_t val) {
+    auto *rec = static_cast<GapuDeviceRecord *>(ctx);
+    if (!rec || regDwordOff > (UINT32_MAX / 4u)) {
+        return false;
+    }
+    return GapuPciOwner::writeMmio32(*rec, regDwordOff * 4u, val);
+}
+
+void vcnMmioDelayUs(void * /*ctx*/, uint32_t us) {
+    if (us > 0u) {
+        IODelay(us);
+    }
+}
+
+bool readMmhubAgpAperture(GapuDeviceRecord        &rec,
+                          uint32_t                 mmhubSeg1Base,
+                          gapu_vcn_agp_aperture_t *outAgp) {
+    if (!outAgp || mmhubSeg1Base == 0u || !GapuPciOwner::ensureMmioMapped(rec)) {
+        return false;
+    }
+    memset(outAgp, 0, sizeof(*outAgp));
+    return GapuPciOwner::readMmio32(rec, (mmhubSeg1Base + GAPU_MMHUB23_MMMC_VM_AGP_BASE) * 4u,
+                                    &outAgp->agp_base) &&
+           GapuPciOwner::readMmio32(rec, (mmhubSeg1Base + GAPU_MMHUB23_MMMC_VM_AGP_BOT) * 4u,
+                                    &outAgp->agp_bot) &&
+           GapuPciOwner::readMmio32(rec, (mmhubSeg1Base + GAPU_MMHUB23_MMMC_VM_AGP_TOP) * 4u,
+                                    &outAgp->agp_top);
+}
 
 bool isValid44BitRange(uint64_t addr, uint64_t len) {
     if (addr == 0u || len == 0u) {
@@ -271,7 +312,7 @@ bool AMDGarnetAPUVcnUserClient::start(IOService *provider) {
         !allocKernelDmaBuffer(kIbBufBytes, &ibBuf_) ||
         !allocKernelDmaBuffer(kFeedbackBufBytes, &feedbackBuf_) ||
         !allocKernelDmaBuffer(kSessionCtxBufBytes, &sessionCtxBuf_) ||
-        !allocKernelDmaBuffer(kRingBufBytes, &ringBuf_) ||
+        !allocKernelDmaBuffer(kRingBufTotalBytes, &ringBuf_) ||
         !allocKernelDmaBuffer(kBsStagingBufBytes, &bsStagingBuf_)) {
         SYSLOG("gapu", "[vcn-uc] failed to allocate 44-bit DMA command buffers");
         teardownAllResources();
@@ -281,20 +322,16 @@ bool AMDGarnetAPUVcnUserClient::start(IOService *provider) {
     vcnSeg0Ready_ = discoverVcnSeg0Base();
     ringReady_    = false;
     if (vcnSeg0Ready_ && rec_) {
-        GapuVcn3::lockVcn();
-        ringReady_ = verifyHardwareRingOwnedLocked();
-        if (ringReady_) {
-            uint32_t wptr = 0u;
-            const uint32_t wptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_WPTR) * 4u;
-            if (GapuPciOwner::readMmio32(*rec_, wptrOff, &wptr) && wptr < kRingSizeDwords) {
-                ringWptrDw_ = wptr;
-            }
-        }
-        GapuVcn3::unlockVcn();
+        IOLockLock(clientLock_);
+        (void)ensureKernelBuffersMappedLocked();
+        IOLockUnlock(clientLock_);
     }
 
-    SYSLOG("gapu", "[vcn-uc] started (vcnSeg0=0x%x ringReady=%u)",
-           vcnSeg0Base_, ringReady_ ? 1u : 0u);
+    SYSLOG("gapu", "[vcn-uc] started (vcnSeg=0x%x mmhubSeg1=0x%x ringMc=0x%llx gart=%u ringReady=%u)",
+           vcnSeg0Base_, mmhubSeg1Base_,
+           static_cast<unsigned long long>(ringBuf_.gpuMcAddr),
+           ringBuf_.mappedViaGart ? 1u : 0u,
+           ringReady_ ? 1u : 0u);
     return true;
 }
 
@@ -406,6 +443,9 @@ void AMDGarnetAPUVcnUserClient::freeKernelDmaBuffer(KernelDmaBuffer *buf) {
     if (!buf) {
         return;
     }
+    if (buf->mappedViaGart && rec_ && buf->mem && buf->gpuMcAddr != 0u) {
+        GapuVcn3::unmapBufferFromVmid0Gart(*rec_, buf->mem, buf->gpuMcAddr);
+    }
     if (buf->dmaCmd) {
         buf->dmaCmd->clearMemoryDescriptor(true);
         buf->dmaCmd->release();
@@ -416,14 +456,98 @@ void AMDGarnetAPUVcnUserClient::freeKernelDmaBuffer(KernelDmaBuffer *buf) {
         buf->mem->release();
         buf->mem = nullptr;
     }
-    buf->dmaAddr  = 0u;
-    buf->cpuPtr   = nullptr;
-    buf->byteSize = 0u;
+    buf->dmaAddr       = 0u;
+    buf->gpuMcAddr     = 0u;
+    buf->mappedViaGart = false;
+    buf->cpuPtr        = nullptr;
+    buf->byteSize      = 0u;
+}
+
+bool AMDGarnetAPUVcnUserClient::mapBufferToGpuMc(IOMemoryDescriptor *desc,
+                                                 uint64_t            hostPhysAddr,
+                                                 uint64_t            byteSize,
+                                                 bool                readOnly,
+                                                 uint64_t           *outGpuMcAddr,
+                                                 bool               *outMappedViaGart) {
+    if (outGpuMcAddr) {
+        *outGpuMcAddr = 0u;
+    }
+    if (outMappedViaGart) {
+        *outMappedViaGart = false;
+    }
+    if (!rec_ || !outGpuMcAddr || !outMappedViaGart || byteSize == 0u) {
+        return false;
+    }
+
+    // 1. Prefer validated MMHUB MMMC_VM_AGP_BASE/BOT/TOP translation when active.
+    const uint32_t mmhubSeg1 = (rec_->ipDiscReady && rec_->mmhubSeg1Base != 0u)
+                                   ? rec_->mmhubSeg1Base
+                                   : mmhubSeg1Base_;
+    gapu_vcn_agp_aperture_t agp {};
+    if (hostPhysAddr != 0u &&
+        mmhubSeg1 != 0u &&
+        readMmhubAgpAperture(*rec_, mmhubSeg1, &agp)) {
+        uint64_t mcAddr = 0u;
+        if (gapu_vcn_agp_translate(&agp, hostPhysAddr, byteSize, &mcAddr)) {
+            *outGpuMcAddr     = mcAddr;
+            *outMappedViaGart = false;
+            return true;
+        }
+    }
+
+    // 2. Fallback when AGP is unconfigured/disabled (e.g. Tahoe 25G332 default BOT=0xFFFFFF, TOP=0):
+    //    map into Apple's live MMHUB VMID 0 GART via AMDRadeonX6000_AMDHWGart::add.
+    if (desc) {
+        uint64_t mcAddr = 0u;
+        if (GapuVcn3::mapBufferToVmid0Gart(*rec_, desc, readOnly, &mcAddr)) {
+            *outGpuMcAddr     = mcAddr;
+            *outMappedViaGart = true;
+            return true;
+        }
+    }
+
+    // Fail closed: NEVER program raw untranslated host PAs into MMHUB VMID 0 engines.
+    return false;
+}
+
+bool AMDGarnetAPUVcnUserClient::ensureKernelBuffersMappedLocked() {
+    // Caller must hold clientLock_ and MUST NOT hold GapuVcn3::lockVcn().
+    if (closed_ || !rec_ || !vcnSeg0Ready_ || !rec_->vcnHealthy) {
+        ringReady_ = false;
+        return false;
+    }
+
+    KernelDmaBuffer *bufs[] = {
+        &msgBuf_, &ibBuf_, &feedbackBuf_, &sessionCtxBuf_, &ringBuf_, &bsStagingBuf_,
+    };
+    for (size_t i = 0; i < arrsize(bufs); ++i) {
+        KernelDmaBuffer *b = bufs[i];
+        if (!b->mem || b->dmaAddr == 0u || b->byteSize == 0u) {
+            ringReady_ = false;
+            return false;
+        }
+        if (b->gpuMcAddr == 0u) {
+            uint64_t mcAddr = 0u;
+            bool     viaGart = false;
+            if (!mapBufferToGpuMc(b->mem, b->dmaAddr, b->byteSize, false, &mcAddr, &viaGart)) {
+                ringReady_ = false;
+                return false;
+            }
+            b->gpuMcAddr     = mcAddr;
+            b->mappedViaGart = viaGart;
+        }
+    }
+
+    ringReady_ = (vcnSeg0Ready_ && rec_->vcnHealthy && ringBuf_.gpuMcAddr != 0u);
+    return ringReady_;
 }
 
 void AMDGarnetAPUVcnUserClient::releaseBufferSlotLocked(ClientBufferSlot &slot) {
     if (!slot.active) {
         return;
+    }
+    if (slot.mappedViaGart && rec_ && slot.memDesc && slot.gpuMcAddr != 0u) {
+        GapuVcn3::unmapBufferFromVmid0Gart(*rec_, slot.memDesc, slot.gpuMcAddr);
     }
     if (slot.dmaCmd) {
         slot.dmaCmd->clearMemoryDescriptor(true);
@@ -521,11 +645,21 @@ bool AMDGarnetAPUVcnUserClient::discoverVcnSeg0Base() {
     if (haveRaw) {
         gapu_ipdisc_view_t view {};
         gapu_ip_entry_t    vcnIp {};
-        if (gapu_ipdisc_parse(tmrBuf, kIpDiscTmrSize, &view) == GAPU_IPDISC_OK &&
-            gapu_ipdisc_find_ip(tmrBuf, kIpDiscTmrSize, &view, GAPU_HWID_VCN, 0u, &vcnIp) == GAPU_IPDISC_OK &&
-            vcnIp.num_bases > 0u) {
-            vcnSeg0Base_ = vcnIp.bases[0];
-            found        = true;
+        if (gapu_ipdisc_parse(tmrBuf, kIpDiscTmrSize, &view) == GAPU_IPDISC_OK) {
+            if (gapu_ipdisc_find_ip(tmrBuf, kIpDiscTmrSize, &view, GAPU_HWID_VCN, 0u, &vcnIp) == GAPU_IPDISC_OK &&
+                vcnIp.num_bases > 0u) {
+                // VCN 3.0 / 3.1.x mmUVD_RBC_* registers live in IP Discovery segment 1 (BASE_IDX = 1);
+                // fall back to bases[0] only if a single segment is reported.
+                vcnSeg0Base_ = (vcnIp.num_bases >= 2u && vcnIp.bases[1] != 0u)
+                                   ? vcnIp.bases[1]
+                                   : vcnIp.bases[0];
+                found        = (vcnSeg0Base_ <= GAPU_VCN3_MAX_SEG_BASE);
+            }
+            gapu_ip_entry_t mmhubIp {};
+            if (gapu_ipdisc_find_ip(tmrBuf, kIpDiscTmrSize, &view, GAPU_HWID_MMHUB, 0u, &mmhubIp) == GAPU_IPDISC_OK &&
+                mmhubIp.num_bases >= 2u && mmhubIp.bases[1] != 0u) {
+                mmhubSeg1Base_ = mmhubIp.bases[1];
+            }
         }
     }
 
@@ -533,90 +667,103 @@ bool AMDGarnetAPUVcnUserClient::discoverVcnSeg0Base() {
     return found;
 }
 
-bool AMDGarnetAPUVcnUserClient::verifyHardwareRingOwnedLocked() {
-    // Caller must hold GapuVcn3::lockVcn().
-    // Never advance hardware MMUVD_RBC_RB_WPTR unless hardware LMI_RBC_64BIT_BAR
-    // actually matches our private 44-bit ringBuf_.dmaAddr and RB_NO_FETCH is clear.
-    if (!rec_ || !vcnSeg0Ready_ || ringBuf_.dmaAddr == 0u || !GapuPciOwner::ensureMmioMapped(*rec_)) {
-        return false;
+IOReturn AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords,
+                                                   uint32_t fenceVal,
+                                                   uint32_t pollTimeoutMs) {
+    // Caller must hold clientLock_ and GapuVcn3::lockVcn(), with VCN ungated via
+    // GapuVcn3::prepareHardwareForDecode(*rec_).
+    if (!rec_ || !vcnSeg0Ready_ || !ringReady_ || !ringBuf_.cpuPtr ||
+        ringBuf_.gpuMcAddr == 0u || ibBuf_.gpuMcAddr == 0u || ibDwords == 0u ||
+        !GapuPciOwner::ensureMmioMapped(*rec_)) {
+        return kIOReturnNotReady;
     }
 
-    const uint32_t cntlOff   = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_CNTL) * 4u;
-    const uint32_t baseLoOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_LO) * 4u;
-    const uint32_t baseHiOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI) * 4u;
-
-    uint32_t cntl = 0u, baseLo = 0u, baseHi = 0u;
-    if (!GapuPciOwner::readMmio32(*rec_, cntlOff, &cntl) ||
-        !GapuPciOwner::readMmio32(*rec_, baseLoOff, &baseLo) ||
-        !GapuPciOwner::readMmio32(*rec_, baseHiOff, &baseHi)) {
-        return false;
-    }
-    if (cntl == 0xFFFFFFFFu || baseLo == 0xFFFFFFFFu || baseHi == 0xFFFFFFFFu) {
-        return false;
-    }
-    if ((cntl & 1u) != 0u) {
-        // Bit 0 (RB_NO_FETCH) set -> RBC ring is halted/disabled.
-        return false;
-    }
-
-    const uint64_t hwRingBase = (static_cast<uint64_t>(baseHi) << 32) | static_cast<uint64_t>(baseLo);
-    return hwRingBase == ringBuf_.dmaAddr;
-}
-
-bool AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords, uint32_t fenceVal) {
-    // Caller must hold clientLock_ and GapuVcn3::lockVcn().
-    if (!rec_ || !vcnSeg0Ready_ || !ringReady_ || !ringBuf_.cpuPtr || ibDwords == 0u) {
-        return false;
-    }
-    if (!verifyHardwareRingOwnedLocked()) {
-        ringReady_ = false;
-        return false;
-    }
+    const uint64_t fenceMcAddr = ringBuf_.gpuMcAddr + static_cast<uint64_t>(kRingBufRingBytes);
+    auto *fenceCpuPtr = reinterpret_cast<volatile uint32_t *>(ringBuf_.cpuPtr + kRingBufRingBytes);
 
     uint32_t rbPkt[24];
     size_t pktDw = gapu_vcn_build_rb_submit(
-        rbPkt, arrsize(rbPkt), ibBuf_.dmaAddr, ibDwords, feedbackBuf_.dmaAddr, fenceVal);
+        rbPkt, arrsize(rbPkt), vcnSeg0Base_, ibBuf_.gpuMcAddr, ibDwords, fenceMcAddr, fenceVal);
     if (pktDw == 0u || pktDw >= kRingSizeDwords) {
-        return false;
+        return kIOReturnDMAError;
     }
 
-    const uint32_t rptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_RPTR) * 4u;
-    const uint32_t wptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_WPTR) * 4u;
+    gapu_vcn_mmio_ops_t mmioOps {};
+    mmioOps.read32   = vcnMmioRead32;
+    mmioOps.write32  = vcnMmioWrite32;
+    mmioOps.delay_us = vcnMmioDelayUs;
+    mmioOps.ctx      = rec_;
 
-    uint32_t rptr = 0u;
-    if (!GapuPciOwner::readMmio32(*rec_, rptrOff, &rptr)) {
-        return false;
+    gapu_vcn_rbc_plan_t plan {};
+    plan.vcn_seg0_base    = vcnSeg0Base_;
+    plan.ring_mc_addr     = ringBuf_.gpuMcAddr;
+    plan.ring_size_bytes  = static_cast<uint32_t>(kRingBufRingBytes);
+    plan.idle_timeout_ms  = GAPU_VCN3_RBC_IDLE_TIMEOUT_MAX_MS;
+    plan.rptr_addr_hi_off = 0u;
+
+    gapu_vcn_rbc_snapshot_t saved {};
+    gapu_vcn_rbc_status_t st = gapu_vcn_rbc_begin_switch(&mmioOps, &plan, &saved);
+    if (st == GAPU_VCN_RBC_ERR_VCPU_HALTED) {
+        return kIOReturnNotReady;
     }
-    rptr %= kRingSizeDwords;
-    uint32_t freeDw = (rptr > ringWptrDw_) ? (rptr - ringWptrDw_ - 1u)
-                                           : (kRingSizeDwords - (ringWptrDw_ - rptr) - 1u);
-    if (freeDw < static_cast<uint32_t>(pktDw)) {
-        return false;
+    if (st == GAPU_VCN_RBC_ERR_BUSY) {
+        return kIOReturnBusy;
+    }
+    if (st != GAPU_VCN_RBC_OK) {
+        return kIOReturnIOError;
     }
 
+    // Write MIT vcn_v3_0 PACKET0 IB + VCN_DEC_CMD_FENCE starting at dword 0 (RPTR = WPTR = 0).
     auto *ringDw = reinterpret_cast<volatile uint32_t *>(ringBuf_.cpuPtr);
     for (size_t i = 0u; i < pktDw; ++i) {
-        ringDw[ringWptrDw_] = rbPkt[i];
-        ringWptrDw_         = (ringWptrDw_ + 1u) % kRingSizeDwords;
+        ringDw[i] = rbPkt[i];
+    }
+    __sync_synchronize();
+
+    const uint32_t wptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_WPTR) * 4u;
+    IOReturn rc = kIOReturnTimeout;
+    if (!GapuPciOwner::writeMmio32(*rec_, wptrOff, static_cast<uint32_t>(pktDw))) {
+        rc = kIOReturnIOError;
+    } else {
+        uint32_t limitMs = (pollTimeoutMs == 0u) ? 1u : pollTimeoutMs;
+        if (limitMs > kFrameSubmitTimeoutMs) {
+            limitMs = kFrameSubmitTimeoutMs;
+        }
+        const uint32_t maxPolls = limitMs * 10u; // 100 us steps
+        for (uint32_t p = 0u; p <= maxPolls; ++p) {
+            __sync_synchronize();
+            uint32_t observed = *fenceCpuPtr;
+            if (static_cast<int32_t>(observed - fenceVal) >= 0) {
+                rc = kIOReturnSuccess;
+                break;
+            }
+            if (p < maxPolls) {
+                IODelay(100u);
+            }
+        }
     }
 
-    __sync_synchronize();
-    if (!GapuPciOwner::writeMmio32(*rec_, wptrOff, ringWptrDw_)) {
-        return false;
+    // Always halt fetch and restore Apple's saved RBC registers verbatim before releasing lockVcn().
+    gapu_vcn_rbc_status_t restoreSt = gapu_vcn_rbc_end_switch(&mmioOps, &plan, &saved);
+    if (restoreSt != GAPU_VCN_RBC_OK) {
+        SYSLOG("gapu", "[vcn-uc] failed to restore Apple RBC registers (st=%d)",
+               static_cast<int>(restoreSt));
+        if (rc == kIOReturnSuccess) {
+            rc = kIOReturnIOError;
+        }
     }
-    return true;
+
+    return rc;
 }
 
-bool AMDGarnetAPUVcnUserClient::readHwFenceValueLocked(uint32_t *outFence) {
-    if (!outFence || closed_ || !rec_ || !vcnSeg0Ready_ || !GapuPciOwner::ensureMmioMapped(*rec_)) {
+bool AMDGarnetAPUVcnUserClient::readPrivateFenceValueLocked(uint32_t *outFence) {
+    if (!outFence || closed_ || !ringBuf_.cpuPtr || ringBuf_.byteSize < kRingBufTotalBytes) {
         return false;
     }
-    const uint32_t scratch9Off = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_SCRATCH9) * 4u;
-    uint32_t val = 0u;
-    if (!GapuPciOwner::readMmio32(*rec_, scratch9Off, &val) || val == 0xFFFFFFFFu) {
-        return false;
-    }
-    *outFence = val;
+    __sync_synchronize();
+    const auto *fenceCpuPtr =
+        reinterpret_cast<const volatile uint32_t *>(ringBuf_.cpuPtr + kRingBufRingBytes);
+    *outFence = *fenceCpuPtr;
     return true;
 }
 
@@ -760,14 +907,26 @@ IOReturn AMDGarnetAPUVcnUserClient::handleGetCaps(gapu_vcn_caps_out_t *out) {
     out->dma_addr_bits = GAPU_VCN_DMA_ADDR_BITS;
 
     if (isMediaExtEnabled(rec_) && !closed_) {
+        bool ready = false;
+        if (clientLock_) {
+            IOLockLock(clientLock_);
+            if (!closed_) {
+                if (!ringReady_ && vcnSeg0Ready_) {
+                    (void)ensureKernelBuffersMappedLocked();
+                }
+                ready = (vcnSeg0Ready_ && rec_ && rec_->vcnHealthy &&
+                         ringBuf_.gpuMcAddr != 0u && ringReady_);
+            }
+            IOLockUnlock(clientLock_);
+        }
         out->codec_mask = GAPU_VCN_CAP_CODEC_AV1 | GAPU_VCN_CAP_CODEC_VP9;
         out->flags      = GAPU_VCN_CAP_FLAG_DYNAMIC_DPB_T2 |
                           GAPU_VCN_CAP_FLAG_10BIT_P010 |
                           GAPU_VCN_CAP_FLAG_FILM_GRAIN;
-        if (ringReady_) {
+        if (ready) {
             out->flags |= GAPU_VCN_CAP_FLAG_RING_READY;
         }
-        out->hw_ready = ringReady_ ? 1u : 0u;
+        out->hw_ready = ready ? 1u : 0u;
     } else {
         out->hw_ready   = 0u;
         out->codec_mask = 0u;
@@ -831,6 +990,9 @@ IOReturn AMDGarnetAPUVcnUserClient::handleCreateSession(const gapu_vcn_create_se
 
     // Prepare RDECODE_MSG_CREATE command if hardware ring is live.
     bool needSyncGva = false;
+    if (!ringReady_ && vcnSeg0Ready_) {
+        (void)ensureKernelBuffersMappedLocked();
+    }
     if (ringReady_) {
         GapuVcn3::lockVcn();
         if (GapuVcn3::prepareHardwareForDecode(*rec_)) {
@@ -843,16 +1005,21 @@ IOReturn AMDGarnetAPUVcnUserClient::handleCreateSession(const gapu_vcn_create_se
                 addrs.valid_mask           = RDECODE_CMDBUF_FLAGS_MSG_BUFFER |
                                              RDECODE_CMDBUF_FLAGS_SESSION_CONTEXT |
                                              RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER;
-                addrs.msg_buffer_addr      = msgBuf_.dmaAddr;
-                addrs.session_context_addr = sessionCtxBuf_.dmaAddr;
-                addrs.feedback_buffer_addr = feedbackBuf_.dmaAddr;
+                addrs.msg_buffer_addr      = msgBuf_.gpuMcAddr;
+                addrs.session_context_addr = sessionCtxBuf_.gpuMcAddr;
+                addrs.feedback_buffer_addr = feedbackBuf_.gpuMcAddr;
 
                 size_t ibDw = gapu_vcn_build_decode_ib(
                     reinterpret_cast<uint32_t *>(ibBuf_.cpuPtr),
-                    ibBuf_.byteSize / sizeof(uint32_t), &addrs);
+                    ibBuf_.byteSize / sizeof(uint32_t), vcnSeg0Base_, &addrs);
                 if (ibDw > 0u) {
-                    (void)submitIbLocked(static_cast<uint32_t>(ibDw),
-                                         static_cast<uint32_t>(nextFenceVal_++));
+                    const uint64_t fence = nextFenceVal_++;
+                    if (submitIbLocked(static_cast<uint32_t>(ibDw),
+                                       static_cast<uint32_t>(fence),
+                                       kCtrlSubmitTimeoutMs) == kIOReturnSuccess &&
+                        fence > completedFence_) {
+                        completedFence_ = fence;
+                    }
                 }
             }
             GapuVcn3::releaseHardwareAfterDecode(*rec_);
@@ -898,15 +1065,20 @@ IOReturn AMDGarnetAPUVcnUserClient::handleDestroySession(const gapu_vcn_destroy_
                 addrs.valid_mask           = RDECODE_CMDBUF_FLAGS_MSG_BUFFER |
                                              RDECODE_CMDBUF_FLAGS_SESSION_CONTEXT |
                                              RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER;
-                addrs.msg_buffer_addr      = msgBuf_.dmaAddr;
-                addrs.session_context_addr = sessionCtxBuf_.dmaAddr;
-                addrs.feedback_buffer_addr = feedbackBuf_.dmaAddr;
+                addrs.msg_buffer_addr      = msgBuf_.gpuMcAddr;
+                addrs.session_context_addr = sessionCtxBuf_.gpuMcAddr;
+                addrs.feedback_buffer_addr = feedbackBuf_.gpuMcAddr;
                 size_t ibDw = gapu_vcn_build_decode_ib(
                     reinterpret_cast<uint32_t *>(ibBuf_.cpuPtr),
-                    ibBuf_.byteSize / sizeof(uint32_t), &addrs);
+                    ibBuf_.byteSize / sizeof(uint32_t), vcnSeg0Base_, &addrs);
                 if (ibDw > 0u) {
-                    (void)submitIbLocked(static_cast<uint32_t>(ibDw),
-                                         static_cast<uint32_t>(nextFenceVal_++));
+                    const uint64_t fence = nextFenceVal_++;
+                    if (submitIbLocked(static_cast<uint32_t>(ibDw),
+                                       static_cast<uint32_t>(fence),
+                                       kCtrlSubmitTimeoutMs) == kIOReturnSuccess &&
+                        fence > completedFence_) {
+                        completedFence_ = fence;
+                    }
                 }
             }
             GapuVcn3::releaseHardwareAfterDecode(*rec_);
@@ -1031,16 +1203,33 @@ IOReturn AMDGarnetAPUVcnUserClient::handleRegisterBuffer(const gapu_vcn_register
         }
     }
 
-    // OUTPUT and DPB targets are programmed into VCN as flat contiguous physical addresses;
-    // reject scatter-gather discontiguous buffers so hardware never corrupts adjacent RAM.
-    const bool needContiguous = (in->kind == GAPU_VCN_BUF_OUTPUT || in->kind == GAPU_VCN_BUF_DPB);
-    if (!dmaValid || totalSegs == 0u || baseDma == 0u || mappedBytes < in->byte_size ||
-        (needContiguous && (totalSegs != 1u || firstSegLen < in->byte_size))) {
+    if (!dmaValid || totalSegs == 0u || baseDma == 0u || mappedBytes < in->byte_size) {
         dma->clearMemoryDescriptor(true);
         dma->release();
         md->complete(dir);
         md->release();
         return kIOReturnDMAError;
+    }
+
+    // Translate into MMHUB VMID 0 GPU MC space via validated AGP (contiguous only) or
+    // Apple's live AMDHWGart (supports contiguous or scatter-gather pages). Never bind
+    // raw untranslated host PAs to VCN hardware.
+    uint64_t gpuMcAddr     = 0u;
+    bool     mappedViaGart = false;
+    const bool isContiguous = (totalSegs == 1u && firstSegLen >= in->byte_size);
+    const bool isReadOnly   = (dir == kIODirectionOut);
+    const bool needGpuMc    = (in->kind == GAPU_VCN_BUF_OUTPUT || in->kind == GAPU_VCN_BUF_DPB ||
+                               in->byte_size > kBsStagingBufBytes);
+    if (needGpuMc) {
+        if (!mapBufferToGpuMc(md, isContiguous ? baseDma : 0u, in->byte_size,
+                              isReadOnly, &gpuMcAddr, &mappedViaGart) ||
+            gpuMcAddr == 0u) {
+            dma->clearMemoryDescriptor(true);
+            dma->release();
+            md->complete(dir);
+            md->release();
+            return kIOReturnDMAError;
+        }
     }
 
     IOLockLock(clientLock_);
@@ -1056,6 +1245,9 @@ IOReturn AMDGarnetAPUVcnUserClient::handleRegisterBuffer(const gapu_vcn_register
     }
     if (!sess || !slot) {
         IOLockUnlock(clientLock_);
+        if (mappedViaGart && rec_ && gpuMcAddr != 0u) {
+            GapuVcn3::unmapBufferFromVmid0Gart(*rec_, md, gpuMcAddr);
+        }
         dma->clearMemoryDescriptor(true);
         dma->release();
         md->complete(dir);
@@ -1078,6 +1270,8 @@ IOReturn AMDGarnetAPUVcnUserClient::handleRegisterBuffer(const gapu_vcn_register
     slot->mappedSegments = totalSegs;
     slot->byteSize       = in->byte_size;
     slot->dmaAddr        = baseDma;
+    slot->gpuMcAddr      = gpuMcAddr;
+    slot->mappedViaGart  = mappedViaGart;
     slot->direction      = dir;
     slot->memDesc        = md;
     slot->dmaCmd         = dma;
@@ -1086,7 +1280,7 @@ IOReturn AMDGarnetAPUVcnUserClient::handleRegisterBuffer(const gapu_vcn_register
         if (!gapu_vcn_dpb_bind_surface(&sess->dpb,
                                        static_cast<uint8_t>(in->dpb_slot),
                                        handle,
-                                       baseDma,
+                                       gpuMcAddr,
                                        in->stride_bytes,
                                        in->chroma_offset,
                                        static_cast<uint32_t>(in->byte_size))) {
@@ -1160,15 +1354,26 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
         IOLockUnlock(clientLock_);
         return kIOReturnBadArgument;
     }
-    if (outBuf->mappedSegments != 1u || !isValid44BitRange(outBuf->dmaAddr, outBuf->byteSize)) {
+    if (outBuf->gpuMcAddr == 0u ||
+        (outBuf->gpuMcAddr & ~GAPU_VCN_GPU_MC_ADDR_MASK) != 0u) {
         IOLockUnlock(clientLock_);
         return kIOReturnDMAError;
     }
 
+    if (!ringReady_ && vcnSeg0Ready_) {
+        (void)ensureKernelBuffersMappedLocked();
+    }
+    if (!ringReady_) {
+        IOLockUnlock(clientLock_);
+        return kIOReturnNotReady;
+    }
+
     const bool useStaging = (bsStagingBuf_.cpuPtr != nullptr &&
+                             bsStagingBuf_.gpuMcAddr != 0u &&
                              in->bitstream_size <= bsStagingBuf_.byteSize);
-    if (!useStaging && bsBuf->mappedSegments != 1u) {
-        // Oversized (> 2 MiB) discontiguous bitstream cannot be staged into bsStagingBuf_.
+    if (!useStaging && (bsBuf->gpuMcAddr == 0u ||
+                        (bsBuf->gpuMcAddr & ~GAPU_VCN_GPU_MC_ADDR_MASK) != 0u)) {
+        // Oversized (> 2 MiB) bitstream without GPU-MC mapping cannot be submitted safely.
         IOLockUnlock(clientLock_);
         return kIOReturnDMAError;
     }
@@ -1189,15 +1394,16 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
         sess   = (!closed_) ? findSessionLocked(in->session_id) : nullptr;
         bsBuf  = sess ? findBufferLocked(in->session_id, in->bitstream_handle) : nullptr;
         outBuf = sess ? findBufferLocked(in->session_id, in->output_handle) : nullptr;
-        if (!sess || !bsBuf || !outBuf || !scratch_ ||
+        if (!sess || !bsBuf || !outBuf || !scratch_ || !ringReady_ ||
             bsBuf->kind != GAPU_VCN_BUF_BITSTREAM ||
             (outBuf->kind != GAPU_VCN_BUF_OUTPUT && outBuf->kind != GAPU_VCN_BUF_DPB) ||
             static_cast<uint64_t>(in->bitstream_offset) > bsBuf->byteSize ||
             static_cast<uint64_t>(in->bitstream_size) > (bsBuf->byteSize - in->bitstream_offset) ||
             in->codec != static_cast<uint32_t>(sess->codec) ||
-            bsBuf->mappedSegments != 1u ||
-            outBuf->mappedSegments != 1u ||
-            !isValid44BitRange(outBuf->dmaAddr, outBuf->byteSize)) {
+            bsBuf->gpuMcAddr == 0u ||
+            outBuf->gpuMcAddr == 0u ||
+            (bsBuf->gpuMcAddr & ~GAPU_VCN_GPU_MC_ADDR_MASK) != 0u ||
+            (outBuf->gpuMcAddr & ~GAPU_VCN_GPU_MC_ADDR_MASK) != 0u) {
             IOLockUnlock(clientLock_);
             IOFree(bsAlloc, in->bitstream_size);
             return kIOReturnBadArgument;
@@ -1232,7 +1438,7 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
         decParams.output_luma_pitch    = in->output_stride ? in->output_stride : outBuf->strideBytes;
         decParams.output_chroma_offset = in->output_chroma_offset ? in->output_chroma_offset : outBuf->chromaOffset;
         decParams.output_total_size    = static_cast<uint32_t>(outBuf->byteSize);
-        decParams.output_dma_addr      = outBuf->dmaAddr;
+        decParams.output_dma_addr      = outBuf->gpuMcAddr;
         decParams.curr_pic_idx         = (targetSurfIdx < GAPU_VCN_DPB_MAX_SURFACES) ? targetSurfIdx : 0u;
         decParams.output_p010          = (sess->pixfmt == GAPU_VCN_PIXFMT_P010);
 
@@ -1280,14 +1486,19 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
         }
 
         if (result == kIOReturnSuccess) {
-            uint64_t bsDma = 0u;
+            uint64_t bsMc = 0u;
             if (useStaging) {
-                // Already copied into contiguous 44-bit bsStagingBuf_.
-                bsDma = bsStagingBuf_.dmaAddr;
+                // Already copied into contiguous GPU-MC-mapped bsStagingBuf_.
+                bsMc = bsStagingBuf_.gpuMcAddr;
             } else {
-                bsDma = bsBuf->dmaAddr + static_cast<uint64_t>(in->bitstream_offset);
-                if (!isValid44BitRange(bsDma, in->bitstream_size)) {
+                const uint64_t off64 = static_cast<uint64_t>(in->bitstream_offset);
+                if (off64 > (GAPU_VCN_GPU_MC_ADDR_MASK - bsBuf->gpuMcAddr)) {
                     result = kIOReturnDMAError;
+                } else {
+                    bsMc = bsBuf->gpuMcAddr + off64;
+                    if (in->bitstream_size > (GAPU_VCN_GPU_MC_ADDR_MASK - bsMc) + 1ULL) {
+                        result = kIOReturnDMAError;
+                    }
                 }
             }
             if (result == kIOReturnSuccess) {
@@ -1297,15 +1508,15 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
                                               RDECODE_CMDBUF_FLAGS_DECODING_TARGET |
                                               RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER |
                                               RDECODE_CMDBUF_FLAGS_SESSION_CONTEXT;
-                addrs.msg_buffer_addr       = msgBuf_.dmaAddr;
-                addrs.bitstream_buffer_addr = bsDma;
-                addrs.target_buffer_addr    = outBuf->dmaAddr;
-                addrs.feedback_buffer_addr  = feedbackBuf_.dmaAddr;
-                addrs.session_context_addr  = sessionCtxBuf_.dmaAddr;
+                addrs.msg_buffer_addr       = msgBuf_.gpuMcAddr;
+                addrs.bitstream_buffer_addr = bsMc;
+                addrs.target_buffer_addr    = outBuf->gpuMcAddr;
+                addrs.feedback_buffer_addr  = feedbackBuf_.gpuMcAddr;
+                addrs.session_context_addr  = sessionCtxBuf_.gpuMcAddr;
 
                 size_t ibDw = gapu_vcn_build_decode_ib(
                     reinterpret_cast<uint32_t *>(ibBuf_.cpuPtr),
-                    ibBuf_.byteSize / sizeof(uint32_t), &addrs);
+                    ibBuf_.byteSize / sizeof(uint32_t), vcnSeg0Base_, &addrs);
                 if (ibDw == 0u) {
                     result = kIOReturnDMAError;
                 } else {
@@ -1315,8 +1526,14 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
                         result      = kIOReturnNotReady;
                     } else {
                         uint64_t fence = nextFenceVal_++;
-                        if (submitIbLocked(static_cast<uint32_t>(ibDw), static_cast<uint32_t>(fence))) {
+                        IOReturn subRc = submitIbLocked(static_cast<uint32_t>(ibDw),
+                                                        static_cast<uint32_t>(fence),
+                                                        kFrameSubmitTimeoutMs);
+                        if (subRc == kIOReturnSuccess) {
                             sess->lastSubmittedFence = fence;
+                            if (fence > completedFence_) {
+                                completedFence_ = fence;
+                            }
                             if (targetSurfIdx < GAPU_VCN_DPB_MAX_SURFACES) {
                                 gapu_vcn_dpb_apply_refresh(&sess->dpb,
                                                            targetSurfIdx,
@@ -1330,8 +1547,8 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
                             out->dpb_slot_used = targetSurfIdx;
                             out->status        = 0u;
                         } else {
-                            // Fail closed cleanly if VCN RBC ring is unavailable at runtime.
-                            result = kIOReturnNotReady;
+                            // Fail closed cleanly (kIOReturnNotReady / kIOReturnBusy / kIOReturnTimeout).
+                            result = subRc;
                         }
                         GapuVcn3::releaseHardwareAfterDecode(*rec_);
                     }
@@ -1388,7 +1605,7 @@ IOReturn AMDGarnetAPUVcnUserClient::handleWaitFence(const gapu_vcn_wait_fence_in
             return kIOReturnAborted;
         }
         uint32_t hwFence = 0u;
-        bool reached = readHwFenceValueLocked(&hwFence) &&
+        bool reached = readPrivateFenceValueLocked(&hwFence) &&
                        (static_cast<int32_t>(hwFence - targetLo) >= 0);
         if (reached) {
             if (in->fence_value > completedFence_) {
