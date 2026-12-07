@@ -174,7 +174,20 @@ gapu_boot_env_t buildBootEnv(const GapuDeviceRecord &rec) {
     env.boot_arg_garnet_off      = gCfg.garnetOff;
     env.boot_arg_garnet_gva_off  = gCfg.garnetGvaOff;
     env.nvidia_pci_present       = GapuPciOwner::hasNvidiaGpu();
-    env.boot_arg_nv_off          = gCfg.nvOff;
+    bool liveNvOff               = gCfg.nvOff;
+    // Live-check NullMoth v3.2 per-boot registry root latch even if NullMoth published it
+    // after GarnetAPU's initial checkAndAdvanceWatchdogOnStart() pass.
+    if (env.nvidia_pci_present) {
+        if (IORegistryEntry *root = IORegistryEntry::getRegistryRoot()) {
+            if (OSObject *latch = root->copyProperty(GAPU_NM_GUARD_BOOT_KEY)) {
+                if (latch == kOSBooleanTrue) {
+                    liveNvOff = true;
+                }
+                latch->release();
+            }
+        }
+    }
+    env.boot_arg_nv_off          = liveNvOff;
     env.nmhybrid_gopfb_active    = gCfg.nmHybridActive;
     env.other_display_gpu_active = GapuPciOwner::hasOtherDisplayGpu();
     env.vcn_healthy              = rec.vcnHealthy;

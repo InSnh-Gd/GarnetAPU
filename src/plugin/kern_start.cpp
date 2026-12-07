@@ -154,6 +154,15 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
         return;
     }
 
+    // Re-check NVRAM boot watchdog once IODTNVRAM comes up, BEFORE installing Apple GPU/FB hooks.
+    if (GapuModePolicy::checkAndAdvanceWatchdogOnStart()) {
+        GapuPciOwner::setGlobalCoreFailed();
+        GapuFbLateBind::signalUnavailable();
+        GapuModePolicy::signalHWLibsReady(false);
+        SYSLOG("gapu", "Boot watchdog parked before GPU kext hooks — disarmed fail-closed");
+        return;
+    }
+
     if (index == gKexts[kIdxIOGraphics].loadIndex && !gPatched[kIdxIOGraphics]) {
         gPatched[kIdxIOGraphics] = true;
         if (GapuModePolicy::config().noBootKcFb) {

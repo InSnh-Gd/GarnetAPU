@@ -242,7 +242,7 @@ uint32_t gLastErrStatus = 0;
 uint32_t gLastTmrSize   = 0;
 
 NativePspState *getNativeState(void *pspCtx) {
-    if (!pspCtx || !gNativeModeActive) {
+    if (!pspCtx || !gNativeModeActive || GapuPciOwner::findByPspCtx(pspCtx) == nullptr) {
         return nullptr;
     }
     auto *st = reinterpret_cast<NativePspState *>(static_cast<uint8_t *>(pspCtx) + kNativePspStateOffset);
@@ -348,7 +348,8 @@ void initCarveoutBounds(NativePspState &st) {
         }
     }
     const uint64_t usableBytes = (umaBytes < st.rec->bar0Size) ? umaBytes : st.rec->bar0Size;
-    if (mcBase == 0u || usableBytes < 0x01000000ULL) {
+    // Require >= 32 MiB usable lower UMA so the top-8 MiB scratch window never overlaps low-UMA scanout.
+    if (mcBase == 0u || usableBytes < 0x02000000ULL) {
         return;
     }
     // Reserve an 8 MiB scratch window strictly inside lower BAR0-visible UMA, ending 2 MiB below
@@ -639,7 +640,7 @@ uint32_t nativeReloadAll(NativePspState &st) {
             loadedGfx = true;
         }
     }
-    if (loadedGfx) {
+    if (loadedGfx && st.core.fw_records[GAPU_APPLE_PSP_FW_RLC].loaded) {
         res = gapu_psp13_autoload_rlc(&st.core);
         syncDiagFromCore(st.core);
         if (res != GAPU_PSP13_OK) {
@@ -657,6 +658,40 @@ uint32_t nativePspStubOk(...) {
     return 0u;
 }
 
+bool isReadyForRlcAutoload(const gapu_psp13_ctx_t &core) {
+    if (!core.tmr_ready || core.rlc_autoloaded) {
+        return false;
+    }
+    // Never fire AUTOLOAD_RLC prematurely on the first GFX blob (e.g., CE alone); require RLC
+    // itself plus core GC front-end/shader microcode (CE/PFP/ME/MEC1) to be loaded first.
+    return core.fw_records[GAPU_APPLE_PSP_FW_RLC].loaded &&
+           core.fw_records[GAPU_APPLE_PSP_FW_CE].loaded &&
+           core.fw_records[GAPU_APPLE_PSP_FW_PFP].loaded &&
+           core.fw_records[GAPU_APPLE_PSP_FW_ME].loaded &&
+           core.fw_records[GAPU_APPLE_PSP_FW_MEC1].loaded;
+}
+
+void ensureRlcAutoloadedIfReady(GapuDeviceRecord *rec) {
+    if (!rec || !gNativeModeActive || !rec->pspCtx) {
+        return;
+    }
+    NativePspState *st = getNativeState(rec->pspCtx);
+    if (!st) {
+        return;
+    }
+    if (gPspLock) IOLockLock(gPspLock);
+    if (st->core.tmr_ready && !st->core.rlc_autoloaded &&
+        st->core.fw_records[GAPU_APPLE_PSP_FW_RLC].loaded) {
+        gapu_psp13_status_t res = gapu_psp13_autoload_rlc(&st->core);
+        syncDiagFromCore(st->core);
+        if (res != GAPU_PSP13_OK) {
+            IOLog("GarnetAPU: [psp13] deferred AUTOLOAD_RLC rc=%u tos=0x%x\n",
+                  static_cast<unsigned>(res), st->core.last_tos_status);
+        }
+    }
+    if (gPspLock) IOLockUnlock(gPspLock);
+}
+
 uint32_t nativePspLoadFirmware(void *pspCtx, const ApplePspLoadFwReq *req) {
     NativePspState *st = getNativeState(pspCtx);
     if (!st || !req) {
@@ -667,7 +702,7 @@ uint32_t nativePspLoadFirmware(void *pspCtx, const ApplePspLoadFwReq *req) {
                                     static_cast<const uint8_t *>(req->data),
                                     static_cast<size_t>(req->size),
                                     true);
-    if (rc == 0u && !st->core.rlc_autoloaded && isGfxAutoloadTriggerFw(req->appleFwType)) {
+    if (rc == 0u && isReadyForRlcAutoload(st->core)) {
         (void)gapu_psp13_autoload_rlc(&st->core);
         syncDiagFromCore(st->core);
     }
@@ -857,6 +892,7 @@ uint32_t hookPspSwInit(const void *initIn, void *initOut) {
     cfg.poll_max_iters = 5000u;
 
     (void)gapu_psp13_init(&st->core, &ops, &cfg);
+    GapuPciOwner::bindPspCtx(rec, pspCtx);
 
     auto *outBytes = static_cast<uint8_t *>(initOut);
     *reinterpret_cast<uint32_t *>(outBytes + 0x00) = gPspSwLayout.init_out_size;
@@ -978,8 +1014,12 @@ uint32_t hookPspHwExit(void *pspCtx) {
     if (gPspLock) IOLockLock(gPspLock);
     (void)gapu_psp13_hw_exit(&st->core);
     syncDiagFromCore(st->core);
+    GapuDeviceRecord *rec = st->rec;
     st->magic = 0u;
     if (gPspLock) IOLockUnlock(gPspLock);
+    if (rec && rec->pspCtx == pspCtx) {
+        GapuPciOwner::bindPspCtx(rec, nullptr);
+    }
     return 0u;
 }
 
@@ -1140,21 +1180,24 @@ void *hookGcCosAllocMemHandle(void *gcCtx, uint32_t fwSlot, const void *data, ui
 }
 
 bool hookGcAutoloadDone(void *gcCtx) {
-    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+    if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
+        ensureRlcAutoloadedIfReady(rec);
         return true;
     }
     return reinterpret_cast<GcAutoloadDoneFn>(gOrgGcAutoloadDone)(gcCtx);
 }
 
 uint32_t hookSdma521AutoloadDone(void *sdmaCtx) {
-    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+    if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
+        ensureRlcAutoloadedIfReady(rec);
         return 1u;
     }
     return reinterpret_cast<SdmaAutoloadDoneFn>(gOrgSdma521AutoloadDone)(sdmaCtx);
 }
 
 uint32_t hookSdma52AutoloadDone(void *sdmaCtx) {
-    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+    if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
+        ensureRlcAutoloadedIfReady(rec);
         return 1u;
     }
     return reinterpret_cast<SdmaAutoloadDoneFn>(gOrgSdma52AutoloadDone)(sdmaCtx);

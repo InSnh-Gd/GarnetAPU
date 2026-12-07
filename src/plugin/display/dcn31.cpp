@@ -88,6 +88,7 @@ GapuDcn31::UmaValidatorFn   gUmaValidator  = nullptr;
 DcnHeadRuntime              gHeads[GAPU_DCN_MAX_HEADS] {};
 gapu_dcn_gamma_lut_t        gGammaScratch {};
 gapu_dcn_edid_info_t        gHpdEdidScratch {};
+bool                        gDmcubDegraded = false;
 
 void ensureLocks() {
     if (__atomic_load_n(&gDcnLock, __ATOMIC_ACQUIRE) == nullptr) {
@@ -863,6 +864,7 @@ bool probeHeads(GapuDeviceRecord &rec,
 
     IOLockLock(gDcnLock);
     memset(gHeads, 0, sizeof(gHeads));
+    gDmcubDegraded = false;
 
     uint32_t found = 0u;
     for (uint32_t pipe = 0u; pipe < GAPU_DCN_MAX_HEADS; ++pipe) {
@@ -1168,10 +1170,11 @@ IOReturn setDisplayMode(GapuDeviceRecord            &rec,
 
         uint64_t umaBase = 0ULL;
         gapu_dmcub_inbox1_info_t inboxInfo {};
-        const bool inboxReady = pclkCmdBuilt && probeDmcubInbox1(rec, &umaBase, &inboxInfo);
+        const bool inboxReady = !gDmcubDegraded && pclkCmdBuilt &&
+                                probeDmcubInbox1(rec, &umaBase, &inboxInfo);
 
         if (!inboxReady) {
-            // CRITICAL PRE-OTG FALLBACK: GOP DMCUB Inbox1 is inactive or unmapped.
+            // CRITICAL PRE-OTG FALLBACK: GOP DMCUB Inbox1 is inactive, degraded, or unmapped.
             // Do NOT disable/blank live OTG; publish scratch metadata and fall back to HUBP/DPP scaling.
             writeDmcubScratchMetadata(rec, otg, mode.timing, bpcVal, encModeLegacy);
 
@@ -1189,8 +1192,9 @@ IOReturn setDisplayMode(GapuDeviceRecord            &rec,
                            (mode.timing.h_active & 0x3FFFu) | ((mode.timing.v_active & 0x3FFFu) << 16));
             (void)programDppScalerLocked(rec, hubp, fbScl);
             (void)writeReg(rec, rLock, 0u);
-            SYSLOG("gapu", "[dcn31] head%u DMCUB Inbox1 inactive — kept live %ux%u@%uHz OTG and fell back to HUBP/DPP scaling",
-                   headIdx, rt.otgTiming.h_active, rt.otgTiming.v_active, rt.otgTiming.refresh_hz);
+            SYSLOG("gapu", "[dcn31] head%u DMCUB Inbox1 %s — kept live %ux%u@%uHz OTG and fell back to HUBP/DPP scaling",
+                   headIdx, gDmcubDegraded ? "degraded" : "inactive",
+                   rt.otgTiming.h_active, rt.otgTiming.v_active, rt.otgTiming.refresh_hz);
         } else {
             const uint32_t rCtrl = gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_CONTROL);
             uint32_t ctrl = 0u;
@@ -1211,32 +1215,53 @@ IOReturn setDisplayMode(GapuDeviceRecord            &rec,
             const bool dmubOk = submitDmcubInbox1Cmd(rec, umaBase, inboxInfo, pclkCmd);
             writeDmcubScratchMetadata(rec, otg, mode.timing, bpcVal, encModeLegacy);
 
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_TOTAL), otgRegs.h_total_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_BLANK_START_END), otgRegs.h_blank_start_end_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A), otgRegs.h_sync_a_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A_CNTL), otgRegs.h_sync_a_cntl_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_TOTAL), otgRegs.v_total_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_BLANK_START_END), otgRegs.v_blank_start_end_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A), otgRegs.v_sync_a_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A_CNTL), otgRegs.v_sync_a_cntl_reg);
-            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_INT0_POSITION), otgRegs.v_int0_pos_reg);
+            if (!dmubOk) {
+                // SAFE BLACK-SCREEN PROTECTION: GOP DMCUB did not consume the pixel-clock packet.
+                // Do NOT overwrite OTG timing registers without a matching clock; restore live OTG
+                // with HUBP/DPP scaling and latch degraded mode so future modesets never blank.
+                gDmcubDegraded = true;
+                gapu_dcn_dpp_scaler_t fbScl {};
+                if (gapu_dcn_calc_dpp_scaler(mode.timing.h_active, mode.timing.v_active,
+                                             rt.otgTiming.h_active, rt.otgTiming.v_active,
+                                             true, &fbScl)) {
+                    (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_SURFACE_PITCH), pitchReg);
+                    (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_START), 0u);
+                    (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_DIM),
+                                   (mode.timing.h_active & 0x3FFFu) | ((mode.timing.v_active & 0x3FFFu) << 16));
+                    (void)programDppScalerLocked(rec, hubp, fbScl);
+                }
+                (void)writeReg(rec, rCtrl, ctrl | GAPU_DCN_OTG_CONTROL_MASTER_EN_MASK);
+                (void)writeReg(rec, rLock, 0u);
+                SYSLOG("gapu", "[dcn31] head%u DMCUB Inbox1 timed out — preserved %ux%u@%uHz OTG and fell back to HUBP/DPP scaling",
+                       headIdx, rt.otgTiming.h_active, rt.otgTiming.v_active, rt.otgTiming.refresh_hz);
+            } else {
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_TOTAL), otgRegs.h_total_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_BLANK_START_END), otgRegs.h_blank_start_end_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A), otgRegs.h_sync_a_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A_CNTL), otgRegs.h_sync_a_cntl_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_TOTAL), otgRegs.v_total_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_BLANK_START_END), otgRegs.v_blank_start_end_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A), otgRegs.v_sync_a_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A_CNTL), otgRegs.v_sync_a_cntl_reg);
+                (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_INT0_POSITION), otgRegs.v_int0_pos_reg);
 
-            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_SURFACE_PITCH), pitchReg);
-            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_START), 0u);
-            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_DIM),
-                           (mode.timing.h_active & 0x3FFFu) | ((mode.timing.v_active & 0x3FFFu) << 16));
-            (void)programDppScalerLocked(rec, hubp, bypassScl);
+                (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_SURFACE_PITCH), pitchReg);
+                (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_START), 0u);
+                (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_DIM),
+                               (mode.timing.h_active & 0x3FFFu) | ((mode.timing.v_active & 0x3FFFu) << 16));
+                (void)programDppScalerLocked(rec, hubp, bypassScl);
 
-            // Re-enable OTG and release master update lock.
-            (void)writeReg(rec, rCtrl, ctrl | GAPU_DCN_OTG_CONTROL_MASTER_EN_MASK);
-            (void)writeReg(rec, rLock, 0u);
-            rt.otgTiming = mode.timing;
+                // Re-enable OTG and release master update lock.
+                (void)writeReg(rec, rCtrl, ctrl | GAPU_DCN_OTG_CONTROL_MASTER_EN_MASK);
+                (void)writeReg(rec, rLock, 0u);
+                rt.otgTiming = mode.timing;
 
-            SYSLOG("gapu", "[dcn31] head%u full CRTC modeset %ux%u@%uHz pclk=%ukHz dmub_inbox1=%d(cw=%u mc=0x%llx)",
-                   headIdx, mode.timing.h_active, mode.timing.v_active,
-                   mode.timing.refresh_hz, mode.timing.pixel_clock_khz,
-                   dmubOk ? 1 : 0, inboxInfo.cw_index,
-                   static_cast<unsigned long long>(inboxInfo.inbox1_mc_base));
+                SYSLOG("gapu", "[dcn31] head%u full CRTC modeset %ux%u@%uHz pclk=%ukHz dmub_inbox1=1(cw=%u mc=0x%llx)",
+                       headIdx, mode.timing.h_active, mode.timing.v_active,
+                       mode.timing.refresh_hz, mode.timing.pixel_clock_khz,
+                       inboxInfo.cw_index,
+                       static_cast<unsigned long long>(inboxInfo.inbox1_mc_base));
+            }
         }
     }
 

@@ -55,12 +55,15 @@ uint32_t               gTtlIcmOffset = 0u;
 gapu_ipconfig_layout_t gIpCfgLayout {};
 
 bool isProviderOwnedByGarnetApu(IOService *provider) {
-    if (!provider) {
+    if (!provider || GapuPciOwner::isGlobalCoreFailed()) {
         return false;
     }
     if (auto *pci = OSDynamicCast(IOPCIDevice, provider)) {
-        if (GapuPciOwner::findByPci(pci) != nullptr) {
-            return true;
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByPci(pci)) {
+            if (!rec->coreFailed) {
+                return true;
+            }
+            return false;
         }
     }
     if (OSObject *prop = provider->copyProperty(GAPU_PROP_OWNER)) {

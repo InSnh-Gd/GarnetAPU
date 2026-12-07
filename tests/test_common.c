@@ -83,7 +83,13 @@ static void test_asic_and_multigpu_isolation(void) {
     assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x7360u)); /* Navi 12 Pro 5600M */
     assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x73BFu)); /* Navi 21 RX 6800/6900 */
     assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x73FFu)); /* Navi 23 RX 6600 */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x743Fu)); /* Navi 24 RX 6500 XT */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x744Cu)); /* RDNA 3 RX 7900 */
+    assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x7480u)); /* RDNA 3 RX 7600 */
     assert(!gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x164Eu));
+    assert(!gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x13C0u));
+    assert(!gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x1506u));
+    assert(!gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x7550u));
     assert(!gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x7590u));
 }
 

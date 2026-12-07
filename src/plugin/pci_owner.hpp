@@ -56,6 +56,7 @@ struct GapuDeviceRecord {
     void                      *hwMemObj;
     void                      *ttlServicesObj;
     void                      *smuCtx;
+    void                      *pspCtx;
 };
 
 namespace GapuPciOwner {
@@ -80,6 +81,7 @@ GapuDeviceRecord *findByHw(void *hwObj);
 GapuDeviceRecord *findByHwMem(void *hwMemObj);
 GapuDeviceRecord *findByTtlServices(void *ttlServicesObj);
 GapuDeviceRecord *findBySmuCtx(void *smuCtx);
+GapuDeviceRecord *findByPspCtx(void *pspCtx);
 GapuDeviceRecord *getPrimaryDevice();
 size_t            getOwnedDeviceCount();
 
@@ -87,6 +89,7 @@ void bindAccel(IOPCIDevice *pci, void *accelObj);
 void bindHw(GapuDeviceRecord *rec, void *hwObj);
 void bindHwMem(GapuDeviceRecord *rec, void *hwMemObj);
 void bindTtlServices(GapuDeviceRecord *rec, void *ttlServicesObj);
+void bindPspCtx(GapuDeviceRecord *rec, void *pspCtx);
 
 // Enforce fail-closed IOGVA* codec property suppression on PCI & accelerator nodes.
 void syncGvaProperties(GapuDeviceRecord &rec);

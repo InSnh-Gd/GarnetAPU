@@ -492,16 +492,29 @@ bool onPciDevicePublished(void * /*target*/, void * /*refCon*/,
         return true;
     }
     GapuDeviceRecord *rec = inspectOrRegisterPci(pci);
-    if (rec && !rec->propertiesPublished && !rec->coreFailed) {
+    if (!rec) {
+        // Always classify late-published companion GPUs (Garnet RDNA 4, NullMoth NVIDIA RTX,
+        // or discrete AMD RX 5000/6000/7000) so multi-GPU ownership isolation never goes stale.
+        classifyCompanionEntry(pci);
+        if (hasAnyCompanionDisplay()) {
+            GapuDeviceRecord *pending = GapuPciOwner::getPrimaryDevice();
+            if (pending && !pending->propertiesPublished && !pending->coreFailed) {
+                GapuPciOwner::finalizeMatchedDevice(*pending);
+            }
+        }
+        return true;
+    }
+    if (!rec->propertiesPublished && !rec->coreFailed) {
         scanCompanionPciDevices();
         // When auto-mode or nmhybrid yield hasn't seen a dGPU yet (e.g. VGA@0 behind 1 bridge
-        // published ahead of a dGPU behind 2+ PCIe bridges), let PCI enumeration settle for 400ms.
+        // published ahead of a dGPU behind 2+ PCIe bridges), let PCI enumeration settle.
         if ((GapuModePolicy::config().reqMode == GAPU_REQ_MODE_AUTO ||
              GapuModePolicy::shouldDeferEarlyPciSpoof()) &&
             !hasAnyCompanionDisplay() && gSettleCall &&
             !__atomic_exchange_n(&gSettleScheduled, true, __ATOMIC_ACQ_REL)) {
+            const uint32_t settleMs = GapuModePolicy::shouldDeferEarlyPciSpoof() ? 600u : 400u;
             uint64_t deadline = 0;
-            clock_interval_to_deadline(400u, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(settleMs, kMillisecondScale, &deadline);
             thread_call_enter_delayed(gSettleCall, deadline);
             return true;
         }
@@ -685,12 +698,28 @@ GapuDeviceRecord *findByTtlServices(void *ttlServicesObj) {
 }
 
 GapuDeviceRecord *findBySmuCtx(void *smuCtx) {
-    if (!smuCtx || !gLock) {
+    if (!smuCtx || !gLock || gGlobalCoreFailed) {
         return nullptr;
     }
     IOLockLock(gLock);
     for (size_t i = 0; i < gDeviceCount; ++i) {
-        if (gDevices[i].smuCtx == smuCtx) {
+        if (!gDevices[i].coreFailed && gDevices[i].smuCtx == smuCtx) {
+            GapuDeviceRecord *hit = &gDevices[i];
+            IOLockUnlock(gLock);
+            return hit;
+        }
+    }
+    IOLockUnlock(gLock);
+    return nullptr;
+}
+
+GapuDeviceRecord *findByPspCtx(void *pspCtx) {
+    if (!pspCtx || !gLock || gGlobalCoreFailed) {
+        return nullptr;
+    }
+    IOLockLock(gLock);
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (!gDevices[i].coreFailed && gDevices[i].pspCtx == pspCtx) {
             GapuDeviceRecord *hit = &gDevices[i];
             IOLockUnlock(gLock);
             return hit;
@@ -701,11 +730,17 @@ GapuDeviceRecord *findBySmuCtx(void *smuCtx) {
 }
 
 GapuDeviceRecord *getPrimaryDevice() {
-    if (!gLock) {
+    if (!gLock || gGlobalCoreFailed) {
         return nullptr;
     }
     IOLockLock(gLock);
-    GapuDeviceRecord *hit = gDeviceCount > 0 ? &gDevices[0] : nullptr;
+    GapuDeviceRecord *hit = nullptr;
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (!gDevices[i].coreFailed) {
+            hit = &gDevices[i];
+            break;
+        }
+    }
     IOLockUnlock(gLock);
     return hit;
 }
@@ -737,6 +772,15 @@ void bindTtlServices(GapuDeviceRecord *rec, void *ttlServicesObj) {
     if (rec) {
         rec->ttlServicesObj = ttlServicesObj;
     }
+}
+
+void bindPspCtx(GapuDeviceRecord *rec, void *pspCtx) {
+    if (!rec || !gLock) {
+        return;
+    }
+    IOLockLock(gLock);
+    rec->pspCtx = pspCtx;
+    IOLockUnlock(gLock);
 }
 
 void syncGvaProperties(GapuDeviceRecord &rec) {

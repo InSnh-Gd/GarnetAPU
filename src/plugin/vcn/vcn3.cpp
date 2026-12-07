@@ -193,21 +193,27 @@ int hookWaitForStamp(void *eventMachine, int ring, uint32_t stamp, uint32_t *out
 }
 
 bool isOwnedVcnChannel(void *channel) {
-    if (!channel) {
+    if (!channel || GapuPciOwner::isGlobalCoreFailed()) {
         return false;
     }
     auto *base = static_cast<uint8_t *>(channel);
     void *hwObj = *reinterpret_cast<void **>(base + kHwChannelHwObjOff);
-    if (hwObj && GapuPciOwner::findByHw(hwObj) != nullptr) {
-        return true;
+    if (hwObj) {
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByHw(hwObj)) {
+            return !rec->coreFailed;
+        }
     }
     void *accelObj = *reinterpret_cast<void **>(base + kHwChannelAccelOff);
-    if (accelObj && GapuPciOwner::findByAccel(accelObj) != nullptr) {
-        return true;
+    if (accelObj) {
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accelObj)) {
+            return !rec->coreFailed;
+        }
     }
     void *ttlObj = *reinterpret_cast<void **>(base + kVcnChannelTtlOff);
-    if (ttlObj && GapuPciOwner::findByTtlServices(ttlObj) != nullptr) {
-        return true;
+    if (ttlObj) {
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByTtlServices(ttlObj)) {
+            return !rec->coreFailed;
+        }
     }
     return false;
 }
@@ -396,7 +402,7 @@ bool prepareHardwareForDecode(GapuDeviceRecord &rec) {
         }
     }
 
-    gMediaExtActiveRefs++;
+    __atomic_add_fetch(&gMediaExtActiveRefs, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -405,10 +411,11 @@ void releaseHardwareAfterDecode(GapuDeviceRecord &rec) {
     if (!gVcnLock) {
         return;
     }
-    if (gMediaExtActiveRefs > 0u) {
-        gMediaExtActiveRefs--;
+    uint32_t cur = __atomic_load_n(&gMediaExtActiveRefs, __ATOMIC_ACQUIRE);
+    if (cur > 0u) {
+        __atomic_sub_fetch(&gMediaExtActiveRefs, 1u, __ATOMIC_RELEASE);
     }
-    if (gMediaExtActiveRefs == 0u && !gAppleGvaUngated) {
+    if (__atomic_load_n(&gMediaExtActiveRefs, __ATOMIC_ACQUIRE) == 0u && !gAppleGvaUngated) {
         if (gVcnUngated && rec.vcnHealthy && !GapuModePolicy::config().noVcn) {
             if (GapuSmu13::powerGateVcn(rec, true)) {
                 gVcnUngated = false;
@@ -421,6 +428,10 @@ void releaseHardwareAfterDecode(GapuDeviceRecord &rec) {
             armIdleDecayLocked();
         }
     }
+}
+
+bool isMediaExtActive() {
+    return __atomic_load_n(&gMediaExtActiveRefs, __ATOMIC_ACQUIRE) > 0u;
 }
 
 bool mapBufferToVmid0Gart(GapuDeviceRecord   &rec,

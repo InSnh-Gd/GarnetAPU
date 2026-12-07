@@ -7,6 +7,7 @@
 #include "ip_discovery.hpp"
 #include "mode_policy.hpp"
 #include "resolver.hpp"
+#include "vcn/vcn3.hpp"
 
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
@@ -149,7 +150,8 @@ void halInvalidateMem(void * /*ctx*/, const void *addr, size_t size) {
 }
 
 NativeSmuState *getStateFromSmuCtx(void *smuCtx) {
-    if (!smuCtx || gSmuSwLayout.ctx_size < kNativeSmuPtrOffset + sizeof(void *)) {
+    if (!smuCtx || gSmuSwLayout.ctx_size < kNativeSmuPtrOffset + sizeof(void *) ||
+        GapuPciOwner::findBySmuCtx(smuCtx) == nullptr) {
         return nullptr;
     }
     auto *st = *reinterpret_cast<NativeSmuState **>(
@@ -503,7 +505,7 @@ uint32_t cbSmuPowerControl(void *smuCtx, uint32_t cmd, const void *in, void *out
         }
         break;
     case 8u: { // enable_power_gating(in={u32 engine: 0=VCN0, 1=JPEG, 4=VCN1})
-        if (in != nullptr) {
+        if (in != nullptr && !GapuModePolicy::config().noVcn && !GapuVcn3::isMediaExtActive()) {
             const uint32_t engine = *static_cast<const uint32_t *>(in);
             if (engine == 0u) {
                 (void)gapu_smu13_power_gate_vcn(&st->core, true);
@@ -515,7 +517,7 @@ uint32_t cbSmuPowerControl(void *smuCtx, uint32_t cmd, const void *in, void *out
         break;
     }
     case 9u: { // disable_power_gating(in={u32 engine: 0=VCN0, 1=JPEG, 4=VCN1})
-        if (in != nullptr) {
+        if (in != nullptr && !GapuModePolicy::config().noVcn) {
             const uint32_t engine = *static_cast<const uint32_t *>(in);
             if (engine == 0u) {
                 (void)gapu_smu13_power_gate_vcn(&st->core, false);

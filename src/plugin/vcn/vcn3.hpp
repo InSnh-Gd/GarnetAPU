@@ -33,6 +33,10 @@ void unlockVcn();
 bool prepareHardwareForDecode(GapuDeviceRecord &rec);
 void releaseHardwareAfterDecode(GapuDeviceRecord &rec);
 
+// Lock-free query: true while AMDGarnetAPUVcnUserClient holds an active AV1/VP9 decode ref
+// (used by SMU _smu_power_control so Apple cannot power-gate VCN0 mid-frame without AB/BA locks).
+bool isMediaExtActive();
+
 // Map/unmap a prepared IOMemoryDescriptor into Apple's live MMHUB VMID 0 GART
 // when MMMC_VM_AGP is disabled/unconfigured. Caller must NOT hold lockVcn().
 bool mapBufferToVmid0Gart(GapuDeviceRecord   &rec,

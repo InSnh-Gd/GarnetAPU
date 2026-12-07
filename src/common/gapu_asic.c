@@ -101,6 +101,7 @@ bool gapu_is_apple_navi2x_dgpu_pci(uint16_t vendor_id, uint16_t device_id) {
     if (vendor_id != GAPU_PCI_VENDOR_AMD) {
         return false;
     }
-    /* Cover all discrete Navi 10/12/14/21/22/23/24 GPUs driven by Apple AMDRadeonX6000*. */
-    return device_id >= 0x7310u && device_id <= 0x73FFu;
+    /* Cover discrete Navi 10/12/14/21/22/23/24 and RDNA 3 dGPUs (0x7310..0x74FF) that may
+     * bind Apple AMDRadeonX6000* natively or via spoof; disjoint from 610M and Garnet RDNA 4. */
+    return device_id >= 0x7310u && device_id <= 0x74FFu;
 }

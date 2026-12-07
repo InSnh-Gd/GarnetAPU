@@ -2,6 +2,7 @@
 #include "vcn_userclient.hpp"
 
 #include "gapu_ipdisc.h"
+#include "hw_ip/gc_golden.hpp"
 #include "mode_policy.hpp"
 #include "vcn3.hpp"
 
@@ -85,17 +86,39 @@ bool isValid44BitRange(uint64_t addr, uint64_t len) {
     return true;
 }
 
+void flushCpuRange(const void *ptr, size_t bytes) {
+    if (!ptr || bytes == 0u) {
+        return;
+    }
+    const auto *p = static_cast<const uint8_t *>(ptr);
+    for (size_t off = 0u; off < bytes; off += 64u) {
+        GapuGcGolden::flushCacheLine(p + off);
+    }
+    __asm__ __volatile__("sfence" : : : "memory");
+}
+
+void invalidateCpuLine(const void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    GapuGcGolden::flushCacheLine(ptr);
+    __asm__ __volatile__("lfence" : : : "memory");
+}
+
 GapuDeviceRecord *resolveOwnedDevice(IOService *provider) {
+    if (GapuPciOwner::isGlobalCoreFailed()) {
+        return nullptr;
+    }
     if (provider) {
         if (auto *pci = OSDynamicCast(IOPCIDevice, provider)) {
             if (GapuDeviceRecord *rec = GapuPciOwner::findByPci(pci)) {
-                return rec;
+                return rec->coreFailed ? nullptr : rec;
             }
         }
         if (IORegistryEntry *parent = provider->getParentEntry(gIOServicePlane)) {
             if (auto *pci = OSDynamicCast(IOPCIDevice, parent)) {
                 if (GapuDeviceRecord *rec = GapuPciOwner::findByPci(pci)) {
-                    return rec;
+                    return rec->coreFailed ? nullptr : rec;
                 }
             }
         }
@@ -713,12 +736,23 @@ IOReturn AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords,
         return kIOReturnIOError;
     }
 
+    // Pre-initialize private fence slot below target fenceVal and flush APU cache lines
+    // so stale CPU caches never false-trigger or hide VCN DMA writes.
+    *fenceCpuPtr = fenceVal - 1u;
+    flushCpuRange(const_cast<const uint32_t *>(fenceCpuPtr), sizeof(uint32_t));
+
     // Write MIT vcn_v3_0 PACKET0 IB + VCN_DEC_CMD_FENCE starting at dword 0 (RPTR = WPTR = 0).
     auto *ringDw = reinterpret_cast<volatile uint32_t *>(ringBuf_.cpuPtr);
     for (size_t i = 0u; i < pktDw; ++i) {
         ringDw[i] = rbPkt[i];
     }
-    __sync_synchronize();
+    flushCpuRange(ringBuf_.cpuPtr, pktDw * sizeof(uint32_t));
+    if (ibBuf_.cpuPtr) {
+        flushCpuRange(ibBuf_.cpuPtr, static_cast<size_t>(ibDwords) * sizeof(uint32_t));
+    }
+    if (msgBuf_.cpuPtr) {
+        flushCpuRange(msgBuf_.cpuPtr, msgBuf_.byteSize);
+    }
 
     const uint32_t wptrOff = (vcnSeg0Base_ + GAPU_VCN3_MMUVD_RBC_RB_WPTR) * 4u;
     IOReturn rc = kIOReturnTimeout;
@@ -731,7 +765,7 @@ IOReturn AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords,
         }
         const uint32_t maxPolls = limitMs * 10u; // 100 us steps
         for (uint32_t p = 0u; p <= maxPolls; ++p) {
-            __sync_synchronize();
+            invalidateCpuLine(const_cast<const uint32_t *>(fenceCpuPtr));
             uint32_t observed = *fenceCpuPtr;
             if (static_cast<int32_t>(observed - fenceVal) >= 0) {
                 rc = kIOReturnSuccess;
@@ -760,9 +794,9 @@ bool AMDGarnetAPUVcnUserClient::readPrivateFenceValueLocked(uint32_t *outFence) 
     if (!outFence || closed_ || !ringBuf_.cpuPtr || ringBuf_.byteSize < kRingBufTotalBytes) {
         return false;
     }
-    __sync_synchronize();
     const auto *fenceCpuPtr =
         reinterpret_cast<const volatile uint32_t *>(ringBuf_.cpuPtr + kRingBufRingBytes);
+    invalidateCpuLine(const_cast<const uint32_t *>(fenceCpuPtr));
     *outFence = *fenceCpuPtr;
     return true;
 }
@@ -1488,7 +1522,8 @@ IOReturn AMDGarnetAPUVcnUserClient::handleSubmitFrame(const gapu_vcn_submit_fram
         if (result == kIOReturnSuccess) {
             uint64_t bsMc = 0u;
             if (useStaging) {
-                // Already copied into contiguous GPU-MC-mapped bsStagingBuf_.
+                // Already copied into contiguous GPU-MC-mapped bsStagingBuf_; flush APU caches for VCN DMA.
+                flushCpuRange(bsStagingBuf_.cpuPtr, in->bitstream_size);
                 bsMc = bsStagingBuf_.gpuMcAddr;
             } else {
                 const uint64_t off64 = static_cast<uint64_t>(in->bitstream_offset);

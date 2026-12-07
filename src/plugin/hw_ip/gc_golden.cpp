@@ -120,8 +120,34 @@ uint32_t hookPspFullAsicReset(void *pspCtx, void *arg1) {
     return rc;
 }
 
+GapuDeviceRecord *matchOwnedHwOrAccel(void *hw, void *accel) {
+    if (GapuPciOwner::isGlobalCoreFailed()) {
+        return nullptr;
+    }
+    if (hw != nullptr) {
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByHw(hw)) {
+            return rec->coreFailed ? nullptr : rec;
+        }
+    }
+    if (accel != nullptr) {
+        if (GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel)) {
+            return rec->coreFailed ? nullptr : rec;
+        }
+    }
+    // If caller supplied a concrete hw pointer and our primary 610M already bound a different hwObj,
+    // this call belongs to a companion discrete AMD GPU — never hijack it via currentOwnedDevice().
+    if (hw != nullptr) {
+        GapuDeviceRecord *primary = GapuPciOwner::getPrimaryDevice();
+        if (primary && primary->hwObj != nullptr && primary->hwObj != hw) {
+            return nullptr;
+        }
+    }
+    GapuDeviceRecord *scoped = GapuIpDiscovery::currentOwnedDevice();
+    return (scoped && !scoped->coreFailed) ? scoped : nullptr;
+}
+
 bool hookCollectStb(void *hw, void *stbInfo) {
-    if (GapuPciOwner::findByHw(hw) != nullptr || GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+    if (matchOwnedHwOrAccel(hw, nullptr) != nullptr) {
         // Prevent 40s WindowServer hang-recovery deadlock on APU without discrete STB FIFO.
         return false;
     }
@@ -137,7 +163,7 @@ uint32_t hookGetPreferredSwizzleMode2(void *alignMgr, const void *surfIn) {
 
     // Verified Tahoe 25G332 AMDHWAlignManager2::init stores IAMDHWInterface* at +0x10.
     void *hw = *reinterpret_cast<void **>(static_cast<uint8_t *>(alignMgr) + 0x10);
-    if (GapuPciOwner::findByHw(hw) == nullptr && GapuIpDiscovery::currentOwnedDevice() == nullptr) {
+    if (matchOwnedHwOrAccel(hw, nullptr) == nullptr) {
         return sw;
     }
 
@@ -157,13 +183,16 @@ uint32_t hookGetPreferredSwizzleMode2(void *alignMgr, const void *surfIn) {
 
 void *hookGetHwChannel(void *hw, uint32_t engine, uint32_t ring) {
     auto orig = reinterpret_cast<GetHwChannelFn>(gOrgGetHwChannel);
-    if (engine == kHwEngineSdma1 && hw != nullptr && GapuPciOwner::findByHw(hw) != nullptr) {
-        // 610M has a single SDMA 5.2.x instance (SDMA0); remap SDMA1 requests to SDMA0.
-        if (gSdmaRemapLogCount < 4u) {
-            gSdmaRemapLogCount++;
-            SYSLOG("gapu", "[gc] remapped SDMA1 (engine=2) -> SDMA0 (engine=1) ring=%u", ring);
+    if (engine == kHwEngineSdma1 && hw != nullptr) {
+        GapuDeviceRecord *rec = GapuPciOwner::findByHw(hw);
+        if (rec && !rec->coreFailed && !GapuPciOwner::isGlobalCoreFailed()) {
+            // 610M has a single SDMA 5.2.x instance (SDMA0); remap SDMA1 requests to SDMA0.
+            if (gSdmaRemapLogCount < 4u) {
+                gSdmaRemapLogCount++;
+                SYSLOG("gapu", "[gc] remapped SDMA1 (engine=2) -> SDMA0 (engine=1) ring=%u", ring);
+            }
+            engine = kHwEngineSdma0;
         }
-        engine = kHwEngineSdma0;
     }
     return orig(hw, engine, ring);
 }
@@ -177,14 +206,7 @@ void hookSetGpuRestart(void *cpCtx) {
     void *hw    = *reinterpret_cast<void **>(bytes + kCpCtxHwOffset);
     void *accel = *reinterpret_cast<void **>(bytes + kCpCtxAccelOffset);
 
-    GapuDeviceRecord *rec = GapuPciOwner::findByHw(hw);
-    if (!rec) {
-        rec = GapuPciOwner::findByAccel(accel);
-    }
-    if (!rec) {
-        rec = GapuIpDiscovery::currentOwnedDevice();
-    }
-    if (rec) {
+    if (GapuDeviceRecord *rec = matchOwnedHwOrAccel(hw, accel)) {
         IOLog("GarnetAPU: [gc] setGPURestart — replaying 610M golden state + MMHUB ADM\n");
         GapuGcGolden::replayPostResetState(*rec);
     }
