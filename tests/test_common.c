@@ -476,6 +476,44 @@ static void test_fw_slicer_synthetic_and_bounds(void) {
     /* OOB dram slice rejected. */
     wr32(rlc + 164u, 256u);
     assert(gapu_fw_parse_rlc_v2(rlc, sizeof(rlc), &rlc_out) == GAPU_FW_ERR_TRUNCATED);
+
+    /* Synthetic GFX v1.0 (MEC with code + jump table). */
+    uint8_t gfx[512];
+    memset(gfx, 0, sizeof(gfx));
+    wr32(gfx + 0u, 512u);   /* size_bytes */
+    wr32(gfx + 4u, 44u);    /* header_size_bytes */
+    wr16(gfx + 8u, 1u);     /* v1.0 */
+    wr16(gfx + 10u, 0u);
+    wr16(gfx + 12u, 10u);
+    wr16(gfx + 14u, 3u);
+    wr32(gfx + 20u, 256u);  /* payload = 256B = 64 dwords */
+    wr32(gfx + 24u, 256u);
+    wr32(gfx + 32u, 7u);    /* feature_version */
+    wr32(gfx + 36u, 48u);   /* jt_offset = 48 dwords = 192B */
+    wr32(gfx + 40u, 16u);   /* jt_size   = 16 dwords = 64B */
+
+    gapu_fw_gfx_t gfx_out;
+    assert(gapu_fw_parse_gfx_v1(gfx, sizeof(gfx), &gfx_out) == GAPU_FW_OK);
+    assert(gfx_out.feature_version == 7u);
+    assert(gfx_out.code.offset == 256u && gfx_out.code.size == 192u);
+    assert(gfx_out.jt.offset == 256u + 192u && gfx_out.jt.size == 64u);
+
+    /* No jump table (jt_off=0, jt_sz=0) -> full payload is code, jt.size == 0. */
+    wr32(gfx + 36u, 0u);
+    wr32(gfx + 40u, 0u);
+    assert(gapu_fw_parse_gfx_v1(gfx, sizeof(gfx), &gfx_out) == GAPU_FW_OK);
+    assert(gfx_out.code.offset == 256u && gfx_out.code.size == 256u && gfx_out.jt.size == 0u);
+
+    /* OOB jump table offset / size rejected without overflow. */
+    wr32(gfx + 36u, 65u);
+    wr32(gfx + 40u, 1u);
+    assert(gapu_fw_parse_gfx_v1(gfx, sizeof(gfx), &gfx_out) == GAPU_FW_ERR_TRUNCATED);
+    wr32(gfx + 36u, 48u);
+    wr32(gfx + 40u, 17u);
+    assert(gapu_fw_parse_gfx_v1(gfx, sizeof(gfx), &gfx_out) == GAPU_FW_ERR_TRUNCATED);
+    wr32(gfx + 36u, 0x40000000u);
+    wr32(gfx + 40u, 0x40000000u);
+    assert(gapu_fw_parse_gfx_v1(gfx, sizeof(gfx), &gfx_out) == GAPU_FW_ERR_TRUNCATED);
 }
 
 static uint8_t *load_optional_file(const char *path, size_t *out_len) {
@@ -537,6 +575,17 @@ static void test_fw_slicer_real_blobs_if_staged(void) {
         gapu_fw_common_t com;
         assert(gapu_fw_parse_common(buf, len, &com) == GAPU_FW_OK);
         assert(com.payload.offset == 256u && com.payload.offset + com.payload.size == len);
+        if (strstr(kCommonBlobs[i], "_mec") != NULL) {
+            gapu_fw_gfx_t gfx;
+            assert(gapu_fw_parse_gfx_v1(buf, len, &gfx) == GAPU_FW_OK);
+            assert(gfx.code.size > 0x200u && gfx.jt.size > 0x200u);
+            assert(gfx.code.offset == 256u);
+            assert(gfx.jt.offset == gfx.code.offset + gfx.code.size);
+            assert(gfx.jt.offset + gfx.jt.size == len);
+            /* Both MEC code and MEC jump-table sub-images must carry valid $PS1 headers. */
+            assert(memcmp(buf + gfx.code.offset + 0x10u, "$PS1", 4u) == 0);
+            assert(memcmp(buf + gfx.jt.offset + 0x10u, "$PS1", 4u) == 0);
+        }
         free(buf);
         ++probed;
     }
@@ -926,6 +975,37 @@ static void test_abi_probes(void) {
         0x5d, 0xc3
     };
     assert(gapu_probe_psp_asic_offset(psp_double_rex, sizeof(psp_double_rex), &off) && off == 0x8100u);
+
+    /* 2b. _psp_allocate_private_mem staging buffer offsets (mc +0xb38, cpu +0xb48 on 25G332). */
+    const uint8_t psp_stage_25g[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x89, 0xfb,
+        0x4c, 0x8d, 0x83, 0x38, 0x0b, 0x00, 0x00, /* lea 0xb38(%rbx), %r8 */
+        0x4c, 0x8d, 0x8b, 0x48, 0x0b, 0x00, 0x00, /* lea 0xb48(%rbx), %r9 */
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x5b, 0x5d, 0xc3
+    };
+    uint32_t mc_off = 0u, cpu_off = 0u;
+    assert(gapu_probe_psp_staging_offsets(psp_stage_25g, sizeof(psp_stage_25g), &mc_off, &cpu_off));
+    assert(mc_off == 0xb38u && cpu_off == 0xb48u);
+
+    const uint8_t psp_stage_future[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x54, 0x90, 0x90,
+        0x4d, 0x8d, 0x8c, 0x10, 0x0d, 0x00, 0x00, /* (invalid SIB rm=4, skipped) */
+        0x4d, 0x8d, 0x86, 0x00, 0x0d, 0x00, 0x00, /* lea 0xd00(%r14), %r8 */
+        0x4d, 0x8d, 0x8e, 0x10, 0x0d, 0x00, 0x00, /* lea 0xd10(%r14), %r9 */
+        0x90, 0x90, 0x5d, 0xc3
+    };
+    assert(gapu_probe_psp_staging_offsets(psp_stage_future, sizeof(psp_stage_future), &mc_off, &cpu_off));
+    assert(mc_off == 0xd00u && cpu_off == 0xd10u);
+
+    /* Reject mismatched base register, reversed offsets, or truncated input. */
+    const uint8_t psp_stage_mismatch[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x90, 0x90, 0x90, 0x90,
+        0x4c, 0x8d, 0x83, 0x38, 0x0b, 0x00, 0x00, /* lea 0xb38(%rbx), %r8 */
+        0x4d, 0x8d, 0x8e, 0x48, 0x0b, 0x00, 0x00, /* lea 0xb48(%r14), %r9 (different base) */
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x5d, 0xc3
+    };
+    assert(!gapu_probe_psp_staging_offsets(psp_stage_mismatch, sizeof(psp_stage_mismatch), &mc_off, &cpu_off));
+    assert(!gapu_probe_psp_staging_offsets(psp_stage_25g, 16u, &mc_off, &cpu_off));
 
     /* 3. _smu_sw_init layout (25G332 imm8 out_size AND future imm32 out_size >= 0x80). */
     const uint8_t smu_sw_25g[80] = {

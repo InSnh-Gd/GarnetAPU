@@ -249,11 +249,13 @@ int main(int argc, char **argv) {
             gapu_fw_common_t com;
             gapu_fw_rlc_t rlc;
             gapu_fw_ta_entry_t ta;
+            gapu_fw_gfx_t gfx;
             gapu_fw_dmcub_t dm;
             (void)gapu_fw_parse_common(buf, len, &com);
             (void)gapu_fw_parse_rlc_v2(buf, len, &rlc);
             (void)gapu_fw_ta_v2_count(buf, len);
             (void)gapu_fw_find_ta_v2(buf, len, 1u, &ta);
+            (void)gapu_fw_parse_gfx_v1(buf, len, &gfx);
             (void)gapu_fw_parse_dmcub(buf, len, &dm);
             break;
         }
@@ -273,6 +275,7 @@ int main(int argc, char **argv) {
             gapu_vidmem_layout_t vidmem;
             (void)gapu_probe_ttl_icm_offset(buf, len, buf, len, &off);
             (void)gapu_probe_psp_asic_offset(buf, len, &off);
+            (void)gapu_probe_psp_staging_offsets(buf, len, &a, &b);
             (void)gapu_probe_smu_sw_layout(buf, len, &smu_sw);
             (void)gapu_probe_smu_hw_table(buf, len, &a, &b, &c);
             (void)gapu_probe_ipconfig_layout(buf, len, &ipcfg);

@@ -54,6 +54,13 @@ typedef struct {
 
 typedef struct {
     gapu_fw_common_t common;
+    uint32_t         feature_version;
+    gapu_fw_slice_t  code;
+    gapu_fw_slice_t  jt;
+} gapu_fw_gfx_t;
+
+typedef struct {
+    gapu_fw_common_t common;
     uint32_t         inst_const_bytes;
     uint32_t         bss_data_bytes;
 } gapu_fw_dmcub_t;
@@ -85,6 +92,11 @@ gapu_fw_status_t gapu_fw_find_ta_v2(const uint8_t      *buf,
 
 /* Count valid entries in a ta_firmware_header_v2_0 bundle (returns 0 on error). */
 uint32_t gapu_fw_ta_v2_count(const uint8_t *buf, size_t buf_len);
+
+/* Parse gfx_firmware_header_v1_0 and split signed code vs optional MEC jump table. */
+gapu_fw_status_t gapu_fw_parse_gfx_v1(const uint8_t *buf,
+                                      size_t         buf_len,
+                                      gapu_fw_gfx_t *out);
 
 /* Parse dmcub_firmware_header_v1_0 and validate inst_const_bytes within payload. */
 gapu_fw_status_t gapu_fw_parse_dmcub(const uint8_t   *buf,

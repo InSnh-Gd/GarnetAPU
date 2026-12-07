@@ -128,6 +128,60 @@ bool gapu_probe_psp_asic_offset(const uint8_t *code,
     return false;
 }
 
+bool gapu_probe_psp_staging_offsets(const uint8_t *code,
+                                    size_t         len,
+                                    uint32_t      *out_mc_off,
+                                    uint32_t      *out_cpu_off) {
+    if (!code || !out_mc_off || !out_cpu_off || len < 32u) {
+        return false;
+    }
+    uint32_t mc_off  = 0u;
+    uint32_t cpu_off = 0u;
+    uint8_t  mc_base = 0xFFu;
+    uint8_t  cpu_base = 0xFFu;
+
+    /* Match `lea disp32(base), %r8` (arg5: &mcAddr) and `lea disp32(base), %r9` (arg6: &cpuPtr). */
+    for (size_t i = 0; i + 7u <= len; ++i) {
+        if (is_next_fn_prologue(code, i, len)) {
+            break;
+        }
+        if ((code[i] != 0x4cu && code[i] != 0x4du) || code[i + 1] != 0x8du) {
+            continue;
+        }
+        uint8_t modrm = code[i + 2];
+        uint8_t mod   = (uint8_t)(modrm >> 6);
+        uint8_t reg   = (uint8_t)((modrm >> 3) & 7u);
+        uint8_t rm    = (uint8_t)(modrm & 7u);
+        if (mod != 2u || rm == 4u || rm == 5u) {
+            continue;
+        }
+        uint32_t disp = rd_le32(code + i + 3);
+        if (disp < 0x200u || disp > 0x4000u || (disp & 7u) != 0u) {
+            continue;
+        }
+        uint8_t base_id = (uint8_t)(((code[i] & 1u) << 3) | rm);
+        if (reg == 0u && mc_off == 0u) {
+            mc_off  = disp;
+            mc_base = base_id;
+            i += 6u;
+        } else if (reg == 1u && cpu_off == 0u) {
+            cpu_off  = disp;
+            cpu_base = base_id;
+            i += 6u;
+        }
+        if (mc_off != 0u && cpu_off != 0u) {
+            break;
+        }
+    }
+
+    if (mc_off == 0u || cpu_off <= mc_off || cpu_off - mc_off > 0x20u || mc_base != cpu_base) {
+        return false;
+    }
+    *out_mc_off  = mc_off;
+    *out_cpu_off = cpu_off;
+    return true;
+}
+
 bool gapu_probe_smu_sw_layout(const uint8_t        *code,
                               size_t                len,
                               gapu_smu_sw_layout_t *out) {

@@ -53,6 +53,12 @@ bool gapu_probe_psp_asic_offset(const uint8_t *code,
                                 size_t         len,
                                 uint32_t      *out_offset);
 
+/* Extract pspCtx staging buffer (mc_addr, cpu_ptr) offsets from _psp_allocate_private_mem. */
+bool gapu_probe_psp_staging_offsets(const uint8_t *code,
+                                    size_t         len,
+                                    uint32_t      *out_mc_off,
+                                    uint32_t      *out_cpu_off);
+
 /* Extract smuCtx allocation size and initIn/initOut struct sizes from _smu_sw_init. */
 bool gapu_probe_smu_sw_layout(const uint8_t        *code,
                               size_t                len,

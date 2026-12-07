@@ -5,6 +5,7 @@
 
 #define FW_COMMON_HDR_SIZE    32u
 #define FW_DMCUB_HDR_SIZE     40u
+#define FW_GFX_V1_HDR_SIZE    44u
 #define FW_TA_V2_HDR_MIN_SIZE 36u
 #define FW_TA_V2_ENTRY_SIZE   16u
 #define FW_TA_V2_MAX_ENTRIES  16u
@@ -212,6 +213,48 @@ gapu_fw_status_t gapu_fw_find_ta_v2(const uint8_t      *buf,
         }
     }
     return GAPU_FW_ERR_NOT_FOUND;
+}
+
+gapu_fw_status_t gapu_fw_parse_gfx_v1(const uint8_t *buf,
+                                      size_t         buf_len,
+                                      gapu_fw_gfx_t *out) {
+    if (buf == NULL || out == NULL) {
+        return GAPU_FW_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+
+    gapu_fw_status_t st = gapu_fw_parse_common(buf, buf_len, &out->common);
+    if (st != GAPU_FW_OK) {
+        return st;
+    }
+    if (out->common.header_ver_major != 1u) {
+        return GAPU_FW_ERR_UNSUPPORTED_VER;
+    }
+    if (out->common.header_size_bytes < FW_GFX_V1_HDR_SIZE) {
+        return GAPU_FW_ERR_BAD_HEADER;
+    }
+
+    uint32_t feat   = rd32(buf + 32u);
+    uint32_t jt_off = rd32(buf + 36u); /* dwords from payload start */
+    uint32_t jt_sz  = rd32(buf + 40u); /* dwords */
+
+    if (jt_off > (uint32_t)(out->common.payload.size / 4u)) {
+        return GAPU_FW_ERR_TRUNCATED;
+    }
+    size_t jt_off_bytes = (size_t)jt_off * 4u;
+    if (jt_sz > (uint32_t)((out->common.payload.size - jt_off_bytes) / 4u)) {
+        return GAPU_FW_ERR_TRUNCATED;
+    }
+    size_t jt_sz_bytes = (size_t)jt_sz * 4u;
+
+    out->feature_version = feat;
+    out->code.offset     = out->common.payload.offset;
+    out->code.size       = (jt_off_bytes != 0u) ? jt_off_bytes : out->common.payload.size;
+    if (jt_sz_bytes != 0u) {
+        out->jt.offset = out->common.payload.offset + jt_off_bytes;
+        out->jt.size   = jt_sz_bytes;
+    }
+    return GAPU_FW_OK;
 }
 
 gapu_fw_status_t gapu_fw_parse_dmcub(const uint8_t   *buf,
