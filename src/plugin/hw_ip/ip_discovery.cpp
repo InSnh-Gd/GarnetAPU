@@ -29,21 +29,24 @@ constexpr size_t kMaxScopeSlots = 8;
 IOLock          *gScopeLock = nullptr;
 ThreadScopeSlot  gScopes[kMaxScopeSlots];
 
-using GcGetHwVersionFn    = uint32_t (*)(const uint32_t *ver3);
-using CreateDiscTblFn     = uint32_t (*)(void *ipConfig);
-using TtlInitializeFn     = IOReturn (*)(void *ttlServices, void *input);
-using CreateTtlIfaceFn    = void *(*)(void *self, IOPCIDevice *pci);
-using GetMatchPropertyFn  = const char *(*)(void *self);
-using WranglerProbeFn     = IOService *(*)(IOService *self, IOService *provider, SInt32 *score);
-using AppleFbStartFn      = bool (*)(IOService *self, IOService *provider);
+using GcGetHwVersionFn         = uint32_t (*)(const uint32_t *ver3);
+using CreateDiscTblFn          = uint32_t (*)(void *ipConfig);
+using TtlInitializeFn          = IOReturn (*)(void *ttlServices, void *input);
+using TtlSetRevIdFn            = bool (*)(void *ttl, uint32_t revId);
+using TtlSetDeviceCapabilityFn = bool (*)(void *ttl, uint64_t devId, uint64_t intRev, uint64_t extRev);
+using CreateTtlIfaceFn         = void *(*)(void *self, IOPCIDevice *pci);
+using WranglerProbeFn          = IOService *(*)(IOService *self, IOService *provider, SInt32 *score);
+using AppleFbStartFn           = bool (*)(IOService *self, IOService *provider);
 
-mach_vm_address_t gOrgGcGetHwVersion   = 0;
-mach_vm_address_t gOrgCreateDiscTbl    = 0;
-mach_vm_address_t gOrgTtlInitialize    = 0;
-mach_vm_address_t gOrgCreateTtlIface   = 0;
-mach_vm_address_t gOrgGetMatchProperty = 0;
-mach_vm_address_t gOrgWranglerProbe    = 0;
-mach_vm_address_t gOrgAppleFbStart     = 0;
+mach_vm_address_t gOrgGcGetHwVersion         = 0;
+mach_vm_address_t gOrgCreateDiscTbl          = 0;
+mach_vm_address_t gOrgTtlInitialize          = 0;
+mach_vm_address_t gOrgTtlSetIntRevId         = 0;
+mach_vm_address_t gOrgTtlSetExtRevId         = 0;
+mach_vm_address_t gOrgTtlSetDeviceCapability = 0;
+mach_vm_address_t gOrgCreateTtlIface         = 0;
+mach_vm_address_t gOrgWranglerProbe          = 0;
+mach_vm_address_t gOrgAppleFbStart           = 0;
 
 // Verified Tahoe 25G332 AMDRadeonX6000HWLibs AmdTtlServices::icmRegisterInterrupt /
 // icmUnregisterInterrupt callback table at AmdTtlServices + probed offset (+0x578 on 25G332).
@@ -148,6 +151,44 @@ uint32_t hookCreateDiscoveryTbl(void *ipConfig) {
     return rc;
 }
 
+bool hookTtlSetInternalRevisionId(void *ttl, uint32_t intRev) {
+    auto orig = reinterpret_cast<TtlSetRevIdFn>(gOrgTtlSetIntRevId);
+    if (GapuIpDiscovery::currentOwnedDevice() != nullptr) {
+        // Navi 23 _DeviceCapabilityTbl requires internal revision ID 0 (A0 silicon).
+        return orig(ttl, 0u);
+    }
+    return orig(ttl, intRev);
+}
+
+bool hookTtlSetExternalRevisionId(void *ttl, uint32_t extRev) {
+    auto orig = reinterpret_cast<TtlSetRevIdFn>(gOrgTtlSetExtRevId);
+    if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
+        if (rec->profile) {
+            return orig(ttl, rec->profile->spoof_rev_id);
+        }
+    }
+    return orig(ttl, extRev);
+}
+
+bool hookTtlSetDeviceCapabilityEntry(void *ttl, uint64_t devId, uint64_t intRev, uint64_t extRev) {
+    auto orig = reinterpret_cast<TtlSetDeviceCapabilityFn>(gOrgTtlSetDeviceCapability);
+    if (GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice()) {
+        if (rec->profile) {
+            IOLog("GarnetAPU: ttlSetDeviceCapabilityEntry raw=(0x%llx,0x%llx,0x%llx) -> (0x%x,0x0,0x%x)\n",
+                  static_cast<unsigned long long>(devId),
+                  static_cast<unsigned long long>(intRev),
+                  static_cast<unsigned long long>(extRev),
+                  static_cast<unsigned>(rec->profile->spoof_device_id),
+                  static_cast<unsigned>(rec->profile->spoof_rev_id));
+            return orig(ttl,
+                        static_cast<uint64_t>(rec->profile->spoof_device_id),
+                        0ULL,
+                        static_cast<uint64_t>(rec->profile->spoof_rev_id));
+        }
+    }
+    return orig(ttl, devId, intRev, extRev);
+}
+
 IOReturn hookTtlInitialize(void *ttlServices, void *input) {
     auto orig = reinterpret_cast<TtlInitializeFn>(gOrgTtlInitialize);
     GapuDeviceRecord *rec = GapuPciOwner::findByTtlServices(ttlServices);
@@ -169,7 +210,10 @@ IOReturn hookTtlInitialize(void *ttlServices, void *input) {
         }
     }
 
+    GapuIpDiscovery::enterOwnedScope(rec);
     IOReturn rc = orig(ttlServices, input);
+    GapuIpDiscovery::leaveOwnedScope();
+    rec->ttlInitRc = static_cast<uint32_t>(rc);
     IOLog("GarnetAPU: ttl initialize rc=0x%x\n", static_cast<unsigned>(rc));
     return rc;
 }
@@ -195,18 +239,17 @@ void *hookCreateTtlInterface(void *self, IOPCIDevice *pci) {
     return res;
 }
 
-const char *hookGetMatchProperty(void *self) {
-    auto orig = reinterpret_cast<GetMatchPropertyFn>(gOrgGetMatchProperty);
-    return orig(self);
-}
-
 IOService *hookWranglerProbe(IOService *self, IOService *provider, SInt32 *score) {
+    auto orig = reinterpret_cast<WranglerProbeFn>(gOrgWranglerProbe);
     if (auto *pci = OSDynamicCast(IOPCIDevice, provider)) {
         if (GapuDeviceRecord *rec = GapuPciOwner::findByPci(pci)) {
             // Ensure LoadAccelerator / LoadHWServices / AAPL,iokit-ignore-ndrv are published
             // before declining Apple's AmdGpuWrangler, preventing matching deadlock.
             if (!rec->propertiesPublished) {
                 GapuPciOwner::finalizeMatchedDevice(*rec);
+            }
+            if (rec->coreFailed) {
+                return orig(self, provider, score);
             }
             SYSLOG("gapu", "[fb-decline] declining Apple AmdGpuWrangler on owned 610M device");
             return nullptr;
@@ -216,7 +259,6 @@ IOService *hookWranglerProbe(IOService *self, IOService *provider, SInt32 *score
         SYSLOG("gapu", "[fb-decline] declining Apple AmdGpuWrangler on owned 610M device");
         return nullptr;
     }
-    auto orig = reinterpret_cast<WranglerProbeFn>(gOrgWranglerProbe);
     return orig(self, provider, score);
 }
 
@@ -348,6 +390,21 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
             reinterpret_cast<mach_vm_address_t>(hookTtlInitialize),
             &gOrgTtlInitialize, nullptr, nullptr, 0, GapuHookTier::Core, "ttl-icm"
         },
+        {
+            "_ttlSetInternalRevisionId",
+            reinterpret_cast<mach_vm_address_t>(hookTtlSetInternalRevisionId),
+            &gOrgTtlSetIntRevId, nullptr, nullptr, 0, GapuHookTier::Core, "ttl-dev"
+        },
+        {
+            "_ttlSetExternalRevisionId",
+            reinterpret_cast<mach_vm_address_t>(hookTtlSetExternalRevisionId),
+            &gOrgTtlSetExtRevId, nullptr, nullptr, 0, GapuHookTier::Core, "ttl-dev"
+        },
+        {
+            "_ttlSetDeviceCapabilityEntry",
+            reinterpret_cast<mach_vm_address_t>(hookTtlSetDeviceCapabilityEntry),
+            &gOrgTtlSetDeviceCapability, nullptr, nullptr, 0, GapuHookTier::Core, "ttl-dev"
+        },
     };
     GapuResolveSummary summary {};
     return GapuResolver::applyHooks(patcher, hwLibsIndex, specs, arrsize(specs), &summary);
@@ -359,11 +416,6 @@ bool installHWServicesHooks(KernelPatcher &patcher, size_t hwServicesIndex) {
             "__ZN38AMDRadeonX6000_AMDRadeonHWServicesSWIP18createTtlInterfaceEP11IOPCIDevice",
             reinterpret_cast<mach_vm_address_t>(hookCreateTtlInterface),
             &gOrgCreateTtlIface, nullptr, nullptr, 0, GapuHookTier::Core, "hwservices"
-        },
-        {
-            "__ZN38AMDRadeonX6000_AMDRadeonHWServicesNavi16getMatchPropertyEv",
-            reinterpret_cast<mach_vm_address_t>(hookGetMatchProperty),
-            &gOrgGetMatchProperty, nullptr, nullptr, 0, GapuHookTier::Optional, "hwservices"
         },
     };
     GapuResolveSummary summary {};

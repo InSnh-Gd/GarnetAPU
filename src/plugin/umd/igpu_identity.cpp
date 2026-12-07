@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "igpu_identity.hpp"
 
+#include "display/fb_latebind.hpp"
 #include "gapu_contract.h"
 #include "hw_ip/ip_discovery.hpp"
+#include "hw_ip/psp13.hpp"
 #include "mem/shared_ram.hpp"
 #include "mem/vtrim.hpp"
 #include "mode_policy.hpp"
@@ -44,7 +46,7 @@ void *hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
 
     // Bounded 2-second barrier ensuring AMDRadeonX6000HWLibs hooks finished routing first.
     if (!GapuModePolicy::waitForHWLibsReady(2000u)) {
-        rec->coreFailed = true;
+        GapuPciOwner::markDeviceCoreFailed(*rec);
         if (rec->pci) {
             rec->pci->setProperty(GAPU_PROP_STATUS, "hwlibs-barrier-failed");
         }
@@ -67,11 +69,17 @@ void *hookCreateHwInterface(void *accel, IOPCIDevice *pci) {
 }
 
 void hookPopulateAccelConfig(void *accel, void *ioAccelConfig) {
+    // Verified Tahoe 25G332 populateAccelConfig prologue begins with `test %rsi,%rsi; je ret`.
+    // Lilu copies that relative je verbatim into its trampoline without relocation; guard NULL
+    // here so the broken trampoline branch is never taken (matches original `ret` behavior).
+    if (!ioAccelConfig) {
+        return;
+    }
     auto orig = reinterpret_cast<PopulateAccelConfigFn>(gOrgPopulateAccelConfig);
     orig(accel, ioAccelConfig);
 
     GapuDeviceRecord *rec = GapuPciOwner::findByAccel(accel);
-    if (!ioAccelConfig || !rec) {
+    if (!rec) {
         return;
     }
 
@@ -99,18 +107,25 @@ int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
     (void)oidp;
     (void)arg1;
     (void)arg2;
-    char buf[160];
+    char buf[256];
+    char pspDiag[96];
+    GapuPsp13::formatDiag(pspDiag, sizeof(pspDiag));
     GapuDeviceRecord *rec = GapuPciOwner::getPrimaryDevice();
     snprintf(buf, sizeof(buf),
-             "owned=%zu failed=%d mode=%d vcn=%d boost=%d wired_mb=%llu objs=%zu umd_pages=%llu",
+             "owned=%zu failed=%d mode=%d hwlibs=%d fblb=%d hw=%d ttl=0x%x vcn=%d boost=%d wired_mb=%llu objs=%zu umd_pages=%llu %s",
              GapuPciOwner::getOwnedDeviceCount(),
              GapuPciOwner::isGlobalCoreFailed() ? 1 : 0,
              rec ? static_cast<int>(rec->mode) : 0,
+             GapuModePolicy::getHWLibsState(),
+             GapuFbLateBind::getDiagState(),
+             (rec && rec->hwObj != nullptr) ? 1 : 0,
+             rec ? rec->ttlInitRc : 0u,
              rec ? (rec->vcnHealthy ? 1 : 0) : 0,
              GapuVcn3::getVcnBoostMode(),
              static_cast<unsigned long long>(GapuSharedRam::getWiredSysmemBytes() >> 20),
              GapuSharedRam::getWiredObjectCount(),
-             static_cast<unsigned long long>(GapuCsPatch::getPatchedPageCount()));
+             static_cast<unsigned long long>(GapuCsPatch::getPatchedPageCount()),
+             pspDiag);
     return sysctl_handle_string(oidp, buf, sizeof(buf), req);
 }
 
