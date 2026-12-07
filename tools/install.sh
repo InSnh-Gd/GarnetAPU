@@ -136,7 +136,7 @@ plist_ensure_kext_entry() {
                 lilu_found=1
                 must_follow_max="$idx"
                 ;;
-            AMFIAnchor.kext|GarnetAnchorInjector.kext|AMFIPass.kext|GarnetPCIBarCompat.kext|Garnet.kext|GarnetAccel.kext|NullMoth*.kext|NMGopFB.kext|NVBridge*.kext)
+            AMFIAnchor.kext|GarnetAnchorInjector.kext|AMFIPass.kext|GarnetPCIBarCompat.kext|Garnet.kext|GarnetAccel.kext|NullMoth*.kext|NMGopFB.kext|NVRM*.kext|NVAccel.kext|NVPrimarySelector.kext|NMDRM.kext|NMSMN.kext|NMXAudio.kext|NVBridge*.kext)
                 must_follow_max="$idx"
                 ;;
             "$bundle_name")
@@ -281,8 +281,12 @@ verify_full_sip() {
     local has_garnet=0
     local has_amfianchor=0
     local has_nullmoth=0
+    local has_nmgopfb=0
+    local has_nmxgpu=0
     local has_legacy_le=0
     local has_gapu_loaded=0
+    local nm_hybrid_active=0
+    local nm_guard_off=0
 
     local sip_str="unknown"
     local ssv_str="unknown"
@@ -311,6 +315,26 @@ verify_full_sip() {
         case " $boot_args " in
             *" amfi=0x80 "*|*" amfi_get_out_of_my_way"*) stock_amfi=0 ;;
         esac
+        case " $boot_args " in
+            *" nmhybrid=1 "*|*" nmhybrid=2 "*|*" nmhybrid=3 "*|*" nmhybrid=4 "*)
+                case " $boot_args " in
+                    *" -nmgopfboff "*) ;;
+                    *) nm_hybrid_active=1 ;;
+                esac
+                ;;
+        esac
+        case " $boot_args " in
+            *" -nvoff "*) nm_guard_off=1 ;;
+        esac
+        if nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-remove >/dev/null 2>&1; then
+            nm_guard_off=1
+        else
+            local nm_starts=""
+            nm_starts=$(nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-starts 2>/dev/null | awk '{print $2}' || true)
+            case "$nm_starts" in
+                %0[2-9a-fA-F]|%[1-9a-fA-F]?) nm_guard_off=1 ;;
+            esac
+        fi
     fi
 
     if command -v kmutil >/dev/null 2>&1; then
@@ -320,9 +344,17 @@ verify_full_sip() {
         printf '%s\n' "$loaded" | grep 'org\.garnet\.driver'        >/dev/null 2>&1 && has_garnet=1      || true
         printf '%s\n' "$loaded" | grep 'AMFIAnchor'                 >/dev/null 2>&1 && has_amfianchor=1  || true
         printf '%s\n' "$loaded" | grep 'com\.nullmoth\.NVRM'        >/dev/null 2>&1 && has_nullmoth=1    || true
+        printf '%s\n' "$loaded" | grep 'com\.nullmoth\.NMGopFB'     >/dev/null 2>&1 && has_nmgopfb=1     || true
+        printf '%s\n' "$loaded" | grep 'com\.nullmoth\.NMXGPU'      >/dev/null 2>&1 && has_nmxgpu=1      || true
     fi
     if [ -d "/Library/NullMoth" ]; then
         has_nullmoth=1
+    fi
+    if [ -d "/Library/Extensions/NMGopFB.kext" ]; then
+        has_nmgopfb=1
+    fi
+    if [ -d "/Library/Extensions/NMXGPU.kext" ]; then
+        has_nmxgpu=1
     fi
     if [ -d "$FB_DST" ]; then
         has_legacy_le=1
@@ -338,12 +370,25 @@ verify_full_sip() {
     printf '  Garnet RDNA 4      : %s (AMFIAnchor=%s)\n' \
         "$([ "$has_garnet" -eq 1 ] && printf present || printf absent)" \
         "$([ "$has_amfianchor" -eq 1 ] && printf yes || printf no)"
-    printf '  NullMoth RTX       : %s\n' "$([ "$has_nullmoth" -eq 1 ] && printf present || printf absent)"
+    printf '  NullMoth RTX       : %s (NMGopFB=%s nmhybrid=%s guard_off=%s)\n' \
+        "$([ "$has_nullmoth" -eq 1 ] && printf present || printf absent)" \
+        "$([ "$has_nmgopfb" -eq 1 ] && printf present || printf absent)" \
+        "$([ "$nm_hybrid_active" -eq 1 ] && printf active || printf off)" \
+        "$([ "$nm_guard_off" -eq 1 ] && printf yes || printf no)"
     printf '  Legacy /L/E FBKext : %s\n' "$([ "$has_legacy_le" -eq 1 ] && printf 'present (breaks Full-SIP)' || printf absent)"
+
+    if [ "$has_nmxgpu" -eq 1 ]; then
+        printf 'WARN: com.nullmoth.NMXGPU (/Library/Extensions/NMXGPU.kext) is a competing AMD GPU driver — do not run it alongside GarnetAPU on 610M.\n' >&2
+    fi
 
     if [ "$has_nullmoth" -eq 1 ]; then
         printf 'POSTURE: relaxed-sip-with-nullmoth\n'
         printf 'NOTE: NullMoth v3.2 requires relaxed SIP (0x0A43) + amfi=0x80; GarnetAPU remains BootKC-only.\n'
+        if [ "$nm_hybrid_active" -eq 1 ] && [ "$nm_guard_off" -eq 0 ]; then
+            printf 'NOTE: nmhybrid=1..4 active without -nmgopfboff — GarnetAPU yields 610M unspoofed to NMGopFB (pass -nmgopfboff to reclaim 610M for GarnetAPU + nvmtl-gpu-policy.txt).\n'
+        elif [ "$nm_guard_off" -eq 1 ]; then
+            printf 'NOTE: NullMoth disabled/boot-guard tripped — GarnetAPU fails over cleanly to 610M Mode 2/3.\n'
+        fi
         if [ "$has_legacy_le" -eq 1 ]; then
             printf 'WARN: legacy %s is present; reinstall with --install-efi to stay pure BootKC.\n' "$FB_DST" >&2
         fi

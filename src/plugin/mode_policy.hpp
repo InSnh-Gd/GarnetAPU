@@ -31,8 +31,9 @@ struct GapuBootConfig {
     bool            watchdogParked;  // GarnetAPUBootWatchdog >= 2
     bool            garnetOff;       // -garnetoff, garnet=0, or GarnetBootWatchdog >= 2
     bool            garnetGvaOff;    // garnet-gva=0 / garnet-vcn=0 / garnet-vt=0
-    bool            nvOff;           // -nvoff, nv_disable=1, -wegnoegpu, nvfb=0, nullmoth-remove
-    bool            nmHybridActive;  // nmhybrid>=1 without -nmgopfboff (NMGopFB owns panel)
+    bool            nvOff;           // -nvoff, nv_disable=1, -wegnoegpu, nvfb=0, nullmoth-remove, or boot guard >= 2
+    int32_t         nmHybridLevel;   // parsed nmhybrid=<1..4>, 0 if absent/invalid
+    bool            nmHybridActive;  // nmhybrid=1..4 without -nmgopfboff (NMGopFB claims 610M GOP)
     bool            recoveryOrInstaller;
 };
 
@@ -45,9 +46,14 @@ const GapuBootConfig &config();
 // Returns true if GarnetAPU is parked and must stay inert fail-closed.
 bool checkAndAdvanceWatchdogOnStart();
 
-// Compute effective mode, GVA state, and GOP quiesce decision via pure C11 gapu_mode rules.
+// True when nmhybrid=1..4 (without -nmgopfboff or -nvoff) requires deferring early PCI ID
+// spoofing until companion GPU discovery confirms whether NMGopFB claims 610M.
+bool shouldDeferEarlyPciSpoof();
+
+// Compute effective mode, GVA state, NMGopFB yield, and GOP quiesce via pure C11 gapu_mode rules.
 gapu_mode_t      resolveForDevice(const GapuDeviceRecord &rec);
 gapu_gva_state_t resolveGvaForDevice(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode);
+bool             shouldYieldToNullMothGopFb(const GapuDeviceRecord &rec);
 bool             shouldQuiesceGop(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode);
 
 // Mode 1: cleanly quiesce dangling UEFI GOP OTG master enable when present.

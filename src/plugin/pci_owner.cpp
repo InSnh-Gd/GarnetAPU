@@ -248,12 +248,19 @@ GapuDeviceRecord *inspectOrRegisterPci(IOPCIDevice *pci) {
     rec.bus          = static_cast<uint8_t>(pci->getBusNumber());
     rec.dev          = static_cast<uint8_t>(pci->getDeviceNumber());
     rec.func         = static_cast<uint8_t>(pci->getFunctionNumber());
+    rec.spoofArmed   = !GapuModePolicy::shouldDeferEarlyPciSpoof();
     rec.vcnHealthy   = !GapuModePolicy::config().noVcn;
     IOLockUnlock(gLock);
 
-    SYSLOG("gapu", "[pci] claimed %s (%04x:%04x rev=%02x @ %02x:%02x.%u) -> spoof %04x rev %02x",
-           prof->name, vendorId, deviceId, revId, rec.bus, rec.dev, rec.func,
-           prof->spoof_device_id, prof->spoof_rev_id);
+    if (rec.spoofArmed) {
+        SYSLOG("gapu", "[pci] claimed %s (%04x:%04x rev=%02x @ %02x:%02x.%u) -> spoof %04x rev %02x",
+               prof->name, vendorId, deviceId, revId, rec.bus, rec.dev, rec.func,
+               prof->spoof_device_id, prof->spoof_rev_id);
+    } else {
+        SYSLOG("gapu", "[pci] discovered %s (%04x:%04x rev=%02x @ %02x:%02x.%u) — spoof deferred (nmhybrid=%d)",
+               prof->name, vendorId, deviceId, revId, rec.bus, rec.dev, rec.func,
+               static_cast<int>(GapuModePolicy::config().nmHybridLevel));
+    }
     return &rec;
 }
 
@@ -265,7 +272,7 @@ uint8_t hookExtRead8(IOPCIDevice *self, IOByteCount offset) {
     }
     if (offset == kIOPCIConfigRevisionID) {
         if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
-            if (!rec->coreFailed && rec->profile) {
+            if (!rec->coreFailed && rec->spoofArmed && rec->profile) {
                 return rec->profile->spoof_rev_id;
             }
         }
@@ -281,7 +288,7 @@ uint16_t hookExtRead16(IOPCIDevice *self, IOByteCount offset) {
     }
     if (offset == kIOPCIConfigDeviceID) {
         if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
-            if (!rec->coreFailed && rec->profile) {
+            if (!rec->coreFailed && rec->spoofArmed && rec->profile) {
                 return rec->profile->spoof_device_id;
             }
         }
@@ -297,7 +304,7 @@ uint32_t hookExtRead32(IOPCIDevice *self, IOByteCount offset) {
     }
     if (offset == kIOPCIConfigVendorID || offset == kIOPCIConfigRevisionID) {
         if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
-            if (!rec->coreFailed && rec->profile) {
+            if (!rec->coreFailed && rec->spoofArmed && rec->profile) {
                 if (offset == kIOPCIConfigVendorID) {
                     return (static_cast<uint32_t>(rec->profile->spoof_device_id) << 16) |
                            static_cast<uint32_t>(rec->realVendorId);
@@ -319,7 +326,7 @@ uint8_t hookCfgRead8(IOPCIDevice *self, uint8_t offset) {
     }
     if (offset == kIOPCIConfigRevisionID) {
         if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
-            if (!rec->coreFailed && rec->profile) {
+            if (!rec->coreFailed && rec->spoofArmed && rec->profile) {
                 return rec->profile->spoof_rev_id;
             }
         }
@@ -335,7 +342,7 @@ uint16_t hookCfgRead16(IOPCIDevice *self, uint8_t offset) {
     }
     if (offset == kIOPCIConfigDeviceID) {
         if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
-            if (!rec->coreFailed && rec->profile) {
+            if (!rec->coreFailed && rec->spoofArmed && rec->profile) {
                 return rec->profile->spoof_device_id;
             }
         }
@@ -351,7 +358,7 @@ uint32_t hookCfgRead32(IOPCIDevice *self, uint8_t offset) {
     }
     if (offset == kIOPCIConfigVendorID || offset == kIOPCIConfigRevisionID) {
         if (GapuDeviceRecord *rec = inspectOrRegisterPci(self)) {
-            if (!rec->coreFailed && rec->profile) {
+            if (!rec->coreFailed && rec->spoofArmed && rec->profile) {
                 if (offset == kIOPCIConfigVendorID) {
                     return (static_cast<uint32_t>(rec->profile->spoof_device_id) << 16) |
                            static_cast<uint32_t>(rec->realVendorId);
@@ -479,9 +486,10 @@ bool onPciDevicePublished(void * /*target*/, void * /*refCon*/,
     GapuDeviceRecord *rec = inspectOrRegisterPci(pci);
     if (rec && !rec->propertiesPublished && !rec->coreFailed) {
         scanCompanionPciDevices();
-        // When auto-mode hasn't seen a dGPU yet (e.g. VGA@0 behind 1 bridge published 100ms
-        // ahead of a dGPU behind 2+ PCIe bridges), let PCI enumeration settle for 400ms first.
-        if (GapuModePolicy::config().reqMode == GAPU_REQ_MODE_AUTO &&
+        // When auto-mode or nmhybrid yield hasn't seen a dGPU yet (e.g. VGA@0 behind 1 bridge
+        // published ahead of a dGPU behind 2+ PCIe bridges), let PCI enumeration settle for 400ms.
+        if ((GapuModePolicy::config().reqMode == GAPU_REQ_MODE_AUTO ||
+             GapuModePolicy::shouldDeferEarlyPciSpoof()) &&
             !hasAnyCompanionDisplay() && gSettleCall &&
             !__atomic_exchange_n(&gSettleScheduled, true, __ATOMIC_ACQ_REL)) {
             uint64_t deadline = 0;
@@ -677,7 +685,18 @@ GapuDeviceRecord *getPrimaryDevice() {
 }
 
 size_t getOwnedDeviceCount() {
-    return gDeviceCount;
+    if (!gLock) {
+        return 0;
+    }
+    IOLockLock(gLock);
+    size_t active = 0;
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (!gDevices[i].coreFailed) {
+            ++active;
+        }
+    }
+    IOLockUnlock(gLock);
+    return active;
 }
 
 void bindAccel(IOPCIDevice *pci, void *accelObj) {
@@ -831,8 +850,6 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
     IOLockUnlock(gLock);
 
     scanCompanionPciDevices();
-    ensureMmioMapped(rec);
-    readIpDiscoveryFromBar0(rec);
 
     gapu_mode_t mode = GapuModePolicy::resolveForDevice(rec);
     gapu_gva_state_t gva = GapuModePolicy::resolveGvaForDevice(rec, mode);
@@ -840,11 +857,26 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
     rec.gvaState = gva;
 
     if (mode == GAPU_MODE_OFF) {
+        rec.spoofArmed = false;
         rec.coreFailed = true;
         rec.pci->setProperty(GAPU_PROP_MODE, GAPU_MODE_STR_OFF);
-        rec.pci->setProperty(GAPU_PROP_STATUS, "disabled-by-policy");
+        if (GapuModePolicy::shouldYieldToNullMothGopFb(rec)) {
+            rec.pci->setProperty(GAPU_PROP_STATUS, GAPU_STATUS_YIELDED_NMGOPFB);
+            IOLog("GarnetAPU: yielding %04x:%04x to NullMoth NMGopFB (nmhybrid=%d; pass -nmgopfboff to reclaim 610M)\n",
+                  rec.realVendorId, rec.realDeviceId,
+                  static_cast<int>(GapuModePolicy::config().nmHybridLevel));
+            SYSLOG("gapu", "[pci] yielded %04x:%04x to NullMoth NMGopFB (nmhybrid=%d, unspoofed)",
+                   rec.realVendorId, rec.realDeviceId,
+                   static_cast<int>(GapuModePolicy::config().nmHybridLevel));
+        } else {
+            rec.pci->setProperty(GAPU_PROP_STATUS, "disabled-by-policy");
+        }
         return;
     }
+
+    rec.spoofArmed = true;
+    ensureMmioMapped(rec);
+    readIpDiscoveryFromBar0(rec);
 
     // Update IOPCIDevice::savedConfig[0]/[2] (read directly by IOPCIBridge::matchKeys for
     // IOPCIMatch=0x73FF1002) plus IORegistry device-id/revision-id/compatible so stock

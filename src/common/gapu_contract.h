@@ -21,11 +21,12 @@
 #define GAPU_PROP_REAL_REV_ID       "GarnetAPURealRevisionID"
 #define GAPU_PROP_VBIOS_SOURCE      "GarnetAPUVBIOSSource"
 
-/* Mode string values for GAPU_PROP_MODE */
+/* Mode string values for GAPU_PROP_MODE and status strings for GAPU_PROP_STATUS */
 #define GAPU_MODE_STR_OFF           "off"
 #define GAPU_MODE_STR_HEADLESS      "headless"
 #define GAPU_MODE_STR_VFB           "vfb"
 #define GAPU_MODE_STR_DISPLAY       "display"
+#define GAPU_STATUS_YIELDED_NMGOPFB "yielded-to-nmgopfb"
 
 /* Phase 0 read-only probe IORegistry keys (published under -gapuprobe) */
 #define GAPU_PROBE_PROP_ACTIVE      "GapuProbe,Active"
@@ -94,6 +95,8 @@
 #define GAPU_ARG_NM_HYBRID          "nmhybrid"
 #define GAPU_ARG_NM_GOPFB_OFF       "-nmgopfboff"
 #define GAPU_NM_REMOVE_NVRAM_KEY    "nullmoth-remove"
+#define GAPU_NM_STARTS_NVRAM_KEY    "nullmoth-nv-starts"
+#define GAPU_NM_GUARD_BOOT_KEY      "nullmoth-guard-off-this-boot"
 
 /* Framebuffer / AMDRadeonX6000 handshake properties */
 #define GAPU_PROP_ATY_FB_OFFSET     "ATY,fb_offset"

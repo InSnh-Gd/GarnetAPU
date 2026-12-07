@@ -6,8 +6,10 @@
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
@@ -113,12 +115,43 @@ void refreshCoexistenceNvramSignals(IOService *nvram) {
                garnetWd);
     }
 
-    // Read-only NullMothSafe.efi check (never mutates NullMoth's NVRAM variable).
-    uint32_t nmRemove = 0u;
-    if (readNvramCount(nvram, GAPU_NM_REMOVE_NVRAM_KEY, &nmRemove) && nmRemove != 0u) {
+    // Read-only NullMoth v3.2 boot-picker removal flag check (presence alone disables NullMoth,
+    // matching nvrm_off.h regardless of binary/ASCII payload; never mutates NullMoth NVRAM).
+    if (OSObject *nmRemoveObj = nvram->copyProperty(GAPU_NM_REMOVE_NVRAM_KEY)) {
+        nmRemoveObj->release();
         gCfg.nvOff = true;
-        SYSLOG("gapu", "[mode] detected NullMoth %s=%u — treating NullMoth as inactive",
-               GAPU_NM_REMOVE_NVRAM_KEY, nmRemove);
+        SYSLOG("gapu", "[mode] detected NullMoth %s — treating NullMoth as inactive",
+               GAPU_NM_REMOVE_NVRAM_KEY);
+    }
+
+    // Read-only NullMoth v3.2 boot guard check: honor registry root latch first (prevents
+    // misreading incremented nullmoth-nv-starts=2 during an active start 2), else check raw
+    // 1-byte nullmoth-nv-starts >= 2. Never mutates registry root or NullMoth NVRAM.
+    bool rootPropPresent = false;
+    bool rootGuardOff    = false;
+    if (IORegistryEntry *root = IORegistryEntry::getRegistryRoot()) {
+        if (OSObject *latch = root->copyProperty(GAPU_NM_GUARD_BOOT_KEY)) {
+            rootPropPresent = true;
+            rootGuardOff    = (latch == kOSBooleanTrue);
+            latch->release();
+        }
+    }
+    OSObject *startsObj = rootPropPresent ? nullptr : nvram->copyProperty(GAPU_NM_STARTS_NVRAM_KEY);
+    OSData *startsData  = OSDynamicCast(OSData, startsObj);
+    const uint8_t *startsBytes = (startsData && startsData->getLength() >= 1u)
+                                     ? static_cast<const uint8_t *>(startsData->getBytesNoCopy())
+                                     : nullptr;
+    const size_t startsLen     = startsData ? static_cast<size_t>(startsData->getLength()) : 0u;
+    const bool guardTripped    = gapu_nm_parse_guard_tripped(
+        rootPropPresent, rootGuardOff, startsBytes, startsLen);
+    if (guardTripped) {
+        gCfg.nvOff = true;
+        SYSLOG("gapu", "[mode] detected NullMoth boot guard off (rootLatch=%d starts=%u) — treating NullMoth as inactive",
+               rootPropPresent ? 1 : 0,
+               (startsBytes && startsLen >= 1u) ? static_cast<unsigned>(startsBytes[0]) : 0u);
+    }
+    if (startsObj) {
+        startsObj->release();
     }
 }
 
@@ -228,10 +261,12 @@ bool init() {
     if (PE_parse_boot_argn(GAPU_ARG_NV_DISABLE, &u32, sizeof(u32)) && u32 != 0u) {
         gCfg.nvOff = true;
     }
-    if (PE_parse_boot_argn(GAPU_ARG_NM_HYBRID, &u32, sizeof(u32)) && u32 != 0u &&
-        !checkKernelArgument(GAPU_ARG_NM_GOPFB_OFF)) {
-        gCfg.nmHybridActive = true;
-    }
+    int32_t nmHybridLv = 0;
+    const bool nmHybridPresent =
+        PE_parse_boot_argn(GAPU_ARG_NM_HYBRID, &nmHybridLv, sizeof(nmHybridLv)) != 0;
+    gCfg.nmHybridLevel  = nmHybridPresent ? nmHybridLv : 0;
+    gCfg.nmHybridActive = gapu_nm_is_hybrid_level_active(
+        nmHybridPresent, nmHybridLv, checkKernelArgument(GAPU_ARG_NM_GOPFB_OFF));
 
     if (parseZeroOrOffArg(GAPU_ARG_GARNET_GVA) ||
         parseZeroOrOffArg(GAPU_ARG_GARNET_VCN) ||
@@ -281,6 +316,10 @@ bool checkAndAdvanceWatchdogOnStart() {
     return false;
 }
 
+bool shouldDeferEarlyPciSpoof() {
+    return gCfg.nmHybridActive && !gCfg.nvOff;
+}
+
 gapu_mode_t resolveForDevice(const GapuDeviceRecord &rec) {
     (void)checkAndAdvanceWatchdogOnStart();
     gapu_boot_env_t env = buildBootEnv(rec);
@@ -290,6 +329,11 @@ gapu_mode_t resolveForDevice(const GapuDeviceRecord &rec) {
 gapu_gva_state_t resolveGvaForDevice(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode) {
     gapu_boot_env_t env = buildBootEnv(rec);
     return gapu_resolve_gva(&env, resolvedMode);
+}
+
+bool shouldYieldToNullMothGopFb(const GapuDeviceRecord &rec) {
+    gapu_boot_env_t env = buildBootEnv(rec);
+    return gapu_should_yield_to_nullmoth_gopfb(&env);
 }
 
 bool shouldQuiesceGop(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode) {

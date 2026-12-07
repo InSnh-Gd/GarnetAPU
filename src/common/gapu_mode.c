@@ -9,8 +9,28 @@ static bool has_active_companion_display_gpu(const gapu_boot_env_t *env) {
     return garnet_active || nvidia_active || env->other_display_gpu_active;
 }
 
-static bool is_nullmoth_gopfb_claiming_igpu(const gapu_boot_env_t *env) {
-    return env->nvidia_pci_present && !env->boot_arg_nv_off && env->nmhybrid_gopfb_active;
+bool gapu_should_yield_to_nullmoth_gopfb(const gapu_boot_env_t *env) {
+    return env != NULL &&
+           env->nvidia_pci_present &&
+           !env->boot_arg_nv_off &&
+           env->nmhybrid_gopfb_active;
+}
+
+bool gapu_nm_is_hybrid_level_active(bool present, int32_t level, bool gopfb_off) {
+    return present && !gopfb_off && level >= 1 && level <= GAPU_NM_HYBRID_MAX_LEVEL;
+}
+
+bool gapu_nm_parse_guard_tripped(bool root_prop_present,
+                                 bool root_guard_off,
+                                 const uint8_t *starts_bytes,
+                                 size_t starts_len) {
+    /* Match NullMoth v3.2 per-boot latch precedence: never override root latch on start 2. */
+    if (root_prop_present) {
+        return root_guard_off;
+    }
+    return starts_bytes != NULL &&
+           starts_len >= 1u &&
+           starts_bytes[0] >= GAPU_NM_GUARD_LIMIT;
 }
 
 gapu_mode_t gapu_resolve_mode(const gapu_boot_env_t *env) {
@@ -19,13 +39,17 @@ gapu_mode_t gapu_resolve_mode(const gapu_boot_env_t *env) {
         return GAPU_MODE_OFF;
     }
 
-    /* Without built-in BootKC runtime FB (e.g. -gapunobootkcfb), stay strictly Mode 1. */
-    if (!env->bootkc_fb_present) {
-        return GAPU_MODE_HEADLESS;
+    /*
+     * NullMoth v3.2 nmhybrid=1..4 (without -nmgopfboff): NMGopFB requires real unspoofed
+     * 1002:164E/13C0/1506 and owns BAR0 UEFI GOP scanout at IOProbeScore=60000. Yield 610M
+     * completely so NMGopFB probes cleanly and AMDRadeonX6000 never overwrites BAR0 GOP.
+     */
+    if (gapu_should_yield_to_nullmoth_gopfb(env)) {
+        return GAPU_MODE_OFF;
     }
 
-    /* NullMoth nmhybrid>=1 + NMGopFB owns the 610M GOP panel (IOProbeScore=60000); yield display. */
-    if (is_nullmoth_gopfb_claiming_igpu(env)) {
+    /* Without built-in BootKC runtime FB (e.g. -gapunobootkcfb), stay strictly Mode 1. */
+    if (!env->bootkc_fb_present) {
         return GAPU_MODE_HEADLESS;
     }
 
@@ -73,7 +97,7 @@ bool gapu_should_quiesce_gop(const gapu_boot_env_t *env, gapu_mode_t resolved_mo
         return false;
     }
     /* Never blank UEFI GOP OTG while NullMoth NMGopFB is actively scanning out BAR0. */
-    return !is_nullmoth_gopfb_claiming_igpu(env);
+    return !gapu_should_yield_to_nullmoth_gopfb(env);
 }
 
 static bool wd_is_space(uint8_t c) {

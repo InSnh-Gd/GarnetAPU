@@ -12,6 +12,8 @@ extern "C" {
 
 #define GAPU_WATCHDOG_PARK_THRESHOLD 2u
 #define GAPU_WATCHDOG_MAX_COUNT      99u
+#define GAPU_NM_GUARD_LIMIT          2u
+#define GAPU_NM_HYBRID_MAX_LEVEL     4
 
 typedef enum {
     GAPU_REQ_MODE_AUTO = 0,
@@ -51,8 +53,8 @@ typedef struct {
     bool            boot_arg_garnet_off;    /* -garnetoff, garnet=0, or Garnet watchdog parked */
     bool            boot_arg_garnet_gva_off;/* garnet-gva=0, garnet-vcn=0, or garnet-vt=0 */
     bool            nvidia_pci_present;     /* NullMoth RTX PCI present */
-    bool            boot_arg_nv_off;        /* -nvoff, nv_disable=1, -wegnoegpu, nvfb=0, nullmoth-remove */
-    bool            nmhybrid_gopfb_active;  /* NullMoth nmhybrid>=1 (without -nmgopfboff) */
+    bool            boot_arg_nv_off;        /* -nvoff, nv_disable=1, -wegnoegpu, nvfb=0, nullmoth-remove, or boot guard >= 2 */
+    bool            nmhybrid_gopfb_active;  /* NullMoth nmhybrid=1..4 (without -nmgopfboff) */
     bool            other_display_gpu_active;
     bool            vcn_healthy;
     bool            boot_arg_novcn;         /* -gapunovcn */
@@ -60,7 +62,15 @@ typedef struct {
 
 gapu_mode_t      gapu_resolve_mode(const gapu_boot_env_t *env);
 gapu_gva_state_t gapu_resolve_gva(const gapu_boot_env_t *env, gapu_mode_t resolved_mode);
+bool             gapu_should_yield_to_nullmoth_gopfb(const gapu_boot_env_t *env);
 bool             gapu_should_quiesce_gop(const gapu_boot_env_t *env, gapu_mode_t resolved_mode);
+
+/* NullMoth v3.2 coexistence parsers (pure C11, tested under ASan/UBSan). */
+bool gapu_nm_is_hybrid_level_active(bool present, int32_t level, bool gopfb_off);
+bool gapu_nm_parse_guard_tripped(bool root_prop_present,
+                                 bool root_guard_off,
+                                 const uint8_t *starts_bytes,
+                                 size_t starts_len);
 
 /* Zero-wear Full-SIP NVRAM watchdog helpers (pure C11, tested under ASan/UBSan). */
 uint32_t gapu_watchdog_parse_count(const uint8_t *bytes, size_t len);

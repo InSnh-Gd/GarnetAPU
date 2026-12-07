@@ -217,7 +217,7 @@ check_system_alive() {
         return 1
     fi
     if command -v ioreg >/dev/null 2>&1; then
-        if ! ioreg -r -c IOPCIDevice -d 3 2>/dev/null | grep -E '"GarnetAPUOwner" = Yes|"GapuProbe,Active" = Yes' >/dev/null 2>&1; then
+        if ! ioreg -r -c IOPCIDevice -d 3 2>/dev/null | grep -E '"GarnetAPUOwner" = Yes|"GapuProbe,Active" = Yes|"GarnetAPUStatus" = "yielded-to-nmgopfb"' >/dev/null 2>&1; then
             return 1
         fi
     fi

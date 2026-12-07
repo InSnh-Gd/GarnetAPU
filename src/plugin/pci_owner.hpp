@@ -43,6 +43,7 @@ struct GapuDeviceRecord {
     // Resolved policy & runtime state
     gapu_mode_t                mode;
     gapu_gva_state_t           gvaState;
+    bool                       spoofArmed;
     bool                       propertiesPublished;
     bool                       vcnHealthy;
     bool                       vcnBoost;

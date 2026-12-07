@@ -73,6 +73,7 @@ static void test_asic_and_multigpu_isolation(void) {
     assert(gapu_is_garnet_rdna4_pci(0x1002u, 0x7552u));
     assert(!gapu_is_garnet_rdna4_pci(0x1002u, 0x164Eu));
     assert(gapu_is_nullmoth_nvidia_pci(0x10DEu, vga));
+    assert(gapu_is_nullmoth_nvidia_pci(0x10DEu, 0x030200u)); /* 3D controller (laptop RTX dGPU) */
     assert(!gapu_is_nullmoth_nvidia_pci(0x10DEu, 0x040300u));
     /* All Apple AMDRadeonX6000 discrete Navi 10/12/14/21/22/23/24 GPUs must be recognized. */
     assert(gapu_is_apple_navi2x_dgpu_pci(0x1002u, 0x731Fu)); /* Navi 10 RX 5700 XT */
@@ -167,27 +168,75 @@ static void test_mode_and_gva_arbitration(void) {
     assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
     assert(!gapu_should_quiesce_gop(&env, GAPU_MODE_VFB));
 
-    /* NullMoth nmhybrid=1 (NMGopFB active): force Mode 1 headless and skip GOP quiesce! */
+    /* NullMoth v3.2 nmhybrid=1..4 (NMGopFB active): yield 610M completely (GAPU_MODE_OFF,
+     * unspoofed PCI IDs, zero BAR0/GOP touch, GVA off) even if -gapunobootkcfb or display req. */
     env.nvidia_pci_present = true;
     env.nmhybrid_gopfb_active = true;
     env.phase1b_display_enabled = true;
     env.physical_sink_present = true;
     env.requested_mode = GAPU_REQ_MODE_DISPLAY;
-    assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
-    assert(!gapu_should_quiesce_gop(&env, GAPU_MODE_HEADLESS));
+    assert(gapu_should_yield_to_nullmoth_gopfb(&env));
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_OFF);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_OFF) == GAPU_GVA_OFF);
+    assert(!gapu_should_quiesce_gop(&env, GAPU_MODE_OFF));
+    env.bootkc_fb_present = false;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_OFF);
+    env.bootkc_fb_present = true;
 
-    /* NullMoth disabled (-nvoff / nv_disable=1 / NullMothSafe.efi): fail over cleanly. */
+    /* Stale nmhybrid=1 with NO NVIDIA GPU present: never yield; normal Mode 2/3 works. */
+    env.nvidia_pci_present = false;
+    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    assert(!gapu_should_yield_to_nullmoth_gopfb(&env));
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
+    env.nvidia_pci_present = true;
+
+    /* NullMoth disabled (-nvoff / nullmoth-remove / nullmoth-nv-starts>=2 / root latch):
+     * reclaim 610M and fail over cleanly to Mode 3 (if requested) or Mode 2 vfb (auto). */
     env.boot_arg_nv_off = true;
     env.requested_mode = GAPU_REQ_MODE_DISPLAY;
+    assert(!gapu_should_yield_to_nullmoth_gopfb(&env));
     assert(gapu_resolve_mode(&env) == GAPU_MODE_DISPLAY);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_DISPLAY) == GAPU_GVA_ACTIVE);
     env.requested_mode = GAPU_REQ_MODE_AUTO;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
     env.phase1b_display_enabled = false;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
+
+    /* Desktop RTX + 610M (or nmhybrid=1 -nmgopfboff): Mode 1 headless + GVA active + GOP quiesce. */
     env.boot_arg_nv_off = false;
     env.nmhybrid_gopfb_active = false;
+    assert(!gapu_should_yield_to_nullmoth_gopfb(&env));
     assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_ACTIVE);
     assert(gapu_should_quiesce_gop(&env, GAPU_MODE_HEADLESS));
+
+    /* NullMoth v3.2 nmhybrid level parser (strictly 1..4 without -nmgopfboff). */
+    assert(!gapu_nm_is_hybrid_level_active(false, 1, false));
+    assert(!gapu_nm_is_hybrid_level_active(true, 0, false));
+    assert(!gapu_nm_is_hybrid_level_active(true, -1, false));
+    assert(!gapu_nm_is_hybrid_level_active(true, 5, false));
+    assert(gapu_nm_is_hybrid_level_active(true, 1, false));
+    assert(gapu_nm_is_hybrid_level_active(true, 2, false));
+    assert(gapu_nm_is_hybrid_level_active(true, 3, false));
+    assert(gapu_nm_is_hybrid_level_active(true, 4, false));
+    assert(!gapu_nm_is_hybrid_level_active(true, 1, true)); /* -nmgopfboff reclaims 610M */
+
+    /* NullMoth v3.2 boot guard parser (raw 1-byte nullmoth-nv-starts + root latch precedence). */
+    const uint8_t nm_s0[1] = {0u};
+    const uint8_t nm_s1[1] = {1u};
+    const uint8_t nm_s2[1] = {2u};
+    const uint8_t nm_s3[1] = {3u};
+    assert(!gapu_nm_parse_guard_tripped(false, false, NULL, 0u));
+    assert(!gapu_nm_parse_guard_tripped(false, false, nm_s0, 0u));
+    assert(!gapu_nm_parse_guard_tripped(false, false, nm_s0, 1u));
+    assert(!gapu_nm_parse_guard_tripped(false, false, nm_s1, 1u));
+    assert(gapu_nm_parse_guard_tripped(false, false, nm_s2, 1u));
+    assert(gapu_nm_parse_guard_tripped(false, false, nm_s3, 1u));
+    /* Root latch nullmoth-guard-off-this-boot=false MUST win even when starts was incremented to 2! */
+    assert(!gapu_nm_parse_guard_tripped(true, false, nm_s2, 1u));
+    /* Root latch nullmoth-guard-off-this-boot=true MUST win even when starts is absent/0! */
+    assert(gapu_nm_parse_guard_tripped(true, true, NULL, 0u));
+    assert(gapu_nm_parse_guard_tripped(true, true, nm_s0, 1u));
 
     /* Zero-wear Full-SIP NVRAM watchdog state machine (D22). */
     assert(gapu_watchdog_parse_count((const uint8_t *)" 1\n", 3u) == 1u);
