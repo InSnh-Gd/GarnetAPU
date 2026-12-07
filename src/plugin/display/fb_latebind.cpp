@@ -337,14 +337,17 @@ bool lateFbStart(void *self, IOService *provider) {
 void lateFbStop(void *self, IOService *provider) {
     GapuLateFbExtra *ex = extraOf(self);
     if (ex && isPhysicalHead(ex)) {
+        GapuDcn31::enableHwHpd(*ex->controller->getDeviceRecord(), ex->headIndex, false);
+        GapuDcn31::setFbHpdSink(ex->headIndex, nullptr, nullptr, nullptr);
         GapuDcn31::enableHwVbl(*ex->controller->getDeviceRecord(), ex->headIndex, false);
         GapuDcn31::setFbVblSink(ex->headIndex, nullptr, nullptr);
     }
     if (ex && ex->vblSpinLock) {
         IOSimpleLockLock(ex->vblSpinLock);
-        ex->stopping        = true;
-        ex->hwVblActive     = false;
-        ex->vblSlot.enabled = false;
+        ex->stopping            = true;
+        ex->hwVblActive         = false;
+        ex->vblSlot.enabled     = false;
+        ex->connectSlot.enabled = false;
         IOSimpleLockUnlock(ex->vblSpinLock);
     }
     if (ex && ex->vblTimer) {
@@ -360,6 +363,7 @@ void lateFbFree(void *self) {
     GapuLateFbExtra *ex = extraOf(self);
     if (ex) {
         if (ex->head && !ex->head->virtualHead) {
+            GapuDcn31::setFbHpdSink(ex->headIndex, nullptr, nullptr, nullptr);
             GapuDcn31::setFbVblSink(ex->headIndex, nullptr, nullptr);
         }
         if (ex->vblTimer) {
@@ -884,7 +888,7 @@ IOReturn lateFbSetAttrConn(void *self, IOIndex idx, IOSelect attr, uintptr_t val
 
 bool lateFbHasDDCConnect(void *self, IOIndex idx) {
     GapuLateFbExtra *ex = extraOf(self);
-    return idx == 0 && ex && ex->head && ex->head->active;
+    return idx == 0 && ex && ex->head && ex->head->active && ex->head->online;
 }
 
 IOReturn lateFbGetDDCBlock(void *self, IOIndex idx, UInt32 blockNumber, IOSelect blockType,
@@ -1440,6 +1444,44 @@ void deliverHwVbl(uint32_t /*headIndex*/, void *fbSelf) {
     if (proc) {
         proc(target, ref);
     }
+}
+
+void deliverHwHpd(uint32_t headIndex, bool connected, void *fbSelf) {
+    if (!fbSelf) {
+        return;
+    }
+    GapuLateFbExtra *ex = extraOf(fbSelf);
+    if (!ex || !ex->vblSpinLock) {
+        return;
+    }
+
+    // Refresh IORegistry EDID property on reconnect outside spinlock before notifying WindowServer.
+    if (connected && ex->head) {
+        auto *svc = static_cast<IOService *>(fbSelf);
+        if (OSData *edidData = OSData::withBytes(ex->head->edid, sizeof(ex->head->edid))) {
+            svc->setProperty(kIODisplayEDIDKey, edidData);
+            edidData->release();
+        }
+    }
+
+    IOFBInterruptProc proc   = nullptr;
+    OSObject         *target = nullptr;
+    void             *ref    = nullptr;
+
+    IOSimpleLockLock(ex->vblSpinLock);
+    if (!ex->stopping && ex->connectSlot.registered && ex->connectSlot.enabled && ex->connectSlot.proc) {
+        proc   = ex->connectSlot.proc;
+        target = ex->connectSlot.target;
+        ref    = ex->connectSlot.ref;
+    }
+    IOSimpleLockUnlock(ex->vblSpinLock);
+
+    if (proc) {
+        proc(target, ref);
+    }
+
+    SYSLOG("gapu", "[fb-latebind] head%u HPD %s delivered=%d",
+           headIndex, connected ? "connect" : "disconnect", proc ? 1 : 0);
 }
 
 IOService *createFramebufferForHead(AMDGarnetAPUBootDisplayController *controller,

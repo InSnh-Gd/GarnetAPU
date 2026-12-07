@@ -11,23 +11,31 @@
 
 namespace GapuDcn31 {
 
-// Injectable Track 1 IH 5.2 ICM VBL registrar callbacks (zero circular dependency).
+// Injectable Track 1 IH 5.2 ICM VBL & HPD registrar callbacks (zero circular dependency).
 using VblCallbackFn   = void (*)(uint32_t headIdx, void *ctx);
 using VblRegisterFn   = bool (*)(uint32_t headIdx, VblCallbackFn cb, void *ctx);
 using VblUnregisterFn = void (*)(uint32_t headIdx);
 
+using HpdCallbackFn   = void (*)(uint32_t hpdIdx, bool isRxPulse, void *ctx);
+using HpdRegisterFn   = bool (*)(uint32_t hpdIdx, HpdCallbackFn cb, void *ctx);
+using HpdUnregisterFn = void (*)(uint32_t hpdIdx);
+
 // Injectable Track 2 Shared-RAM lower-UMA validator callback (fallback uses configMemsizeMB/bar0).
 using UmaValidatorFn = bool (*)(GapuDeviceRecord *rec, uint64_t mcAddr, uint64_t sizeBytes);
 
-// Internal framebuffer VBL sink registered by fb_latebind for Mode 3 heads.
+// Internal framebuffer VBL & HPD sinks registered by fb_latebind / display_controller for Mode 3 heads.
 using FbVblSinkFn = void (*)(uint32_t headIdx, void *ctx);
+using FbHpdSinkFn = void (*)(uint32_t headIdx, bool connected, void *ctx);
 
 void setVblRegistrar(VblRegisterFn regFn, VblUnregisterFn unregFn);
+void setHpdRegistrar(HpdRegisterFn regFn, HpdUnregisterFn unregFn);
 void setUmaValidator(UmaValidatorFn fn);
 void setFbVblSink(uint32_t headIdx, FbVblSinkFn fn, void *ctx);
+void setFbHpdSink(uint32_t headIdx, GapuDisplayHead *headPtr, FbHpdSinkFn fn, void *ctx);
 
-// Hardware VBL interrupt entry point called by Track 1 IH 5.2 ICM (or VblCallbackFn adapter).
+// Hardware VBL & HPD interrupt entry points called by IH 5.2 ICM.
 void onHwVblInterrupt(uint32_t headIdx);
+void onHwHpdInterrupt(uint32_t hpdIdx, bool isRxPulse);
 
 // Probe DMU OTG0/1 + HPD0/1 + AUX/DDC EDID on an owned 610M record.
 // Returns true and *outCount in [1..2] when active physical heads are discovered;
@@ -75,6 +83,9 @@ IOReturn setBacklightLevel(GapuDeviceRecord &rec, uint32_t headIdx, uint32_t lev
 // Enable/disable HW VBL IRQ via IH 5.2 ICM; returns true if HW VBL is live,
 // or false if unhooked / -gapunoih (signaling caller to use safe timer fallback).
 bool enableHwVbl(GapuDeviceRecord &rec, uint32_t headIdx, bool enable);
+
+// Enable/disable HW HPD IRQ via IH 5.2 ICM for boot-probed heads only (0..headCount-1).
+bool enableHwHpd(GapuDeviceRecord &rec, uint32_t headIdx, bool enable);
 
 // S3 / Display-sleep save & restore (strictly scoped to DCN OTG/HUBP/PWM state; never touches IH 5.2).
 void saveDisplayState(GapuDeviceRecord &rec);

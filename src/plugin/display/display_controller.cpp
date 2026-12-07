@@ -3,6 +3,7 @@
 #include "display/dcn31.hpp"
 #include "display/dcn31_adv.hpp"
 #include "display/fb_latebind.hpp"
+#include "hw_ip/ih52_icm.hpp"
 
 #include "gapu_contract.h"
 #include "gapu_mem_policy.h"
@@ -309,6 +310,16 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
         setProperty(GAPU_PROP_MODE, modeStr_);
         setProperty("GarnetAPUHeads", headCount_, 32);
         setProperty("GarnetAPUPhysicalDisplay", kOSBooleanFalse);
+    } else if (physicalMode_ && devRec_ != nullptr) {
+        // Wire IH 5.2 HPD hotplug strictly for boot-probed physical heads (0..headCount_-1).
+        GapuDcn31::setHpdRegistrar(GapuIh52Icm::registerHpdListener,
+                                   GapuIh52Icm::unregisterHpdListener);
+        for (uint32_t i = 0u; i < headCount_; ++i) {
+            if (framebuffers_[i] != nullptr) {
+                GapuDcn31::setFbHpdSink(i, &heads_[i], &GapuFbLateBind::deliverHwHpd, framebuffers_[i]);
+                (void)GapuDcn31::enableHwHpd(*devRec_, i, true);
+            }
+        }
     }
 
     initPowerManagement(provider);
@@ -323,6 +334,12 @@ void AMDGarnetAPUBootDisplayController::stop(IOService *provider) {
     if (pmRegistered_) {
         PMstop();
         pmRegistered_ = false;
+    }
+    if (physicalMode_ && devRec_) {
+        for (uint32_t i = 0u; i < kGapuMaxDisplayHeads; ++i) {
+            (void)GapuDcn31::enableHwHpd(*devRec_, i, false);
+            GapuDcn31::setFbHpdSink(i, nullptr, nullptr, nullptr);
+        }
     }
     for (uint32_t i = 0u; i < kGapuMaxDisplayHeads; ++i) {
         if (framebuffers_[i]) {
@@ -346,6 +363,11 @@ void AMDGarnetAPUBootDisplayController::stop(IOService *provider) {
 }
 
 void AMDGarnetAPUBootDisplayController::free() {
+    if (physicalMode_ && devRec_) {
+        GapuDcn31::shutdownForDevice(*devRec_);
+        physicalMode_ = false;
+        devRec_       = nullptr;
+    }
     if (bar0Mem_) {
         bar0Mem_->release();
         bar0Mem_ = nullptr;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "ih52_icm.hpp"
 
+#include "gapu_dcn.h"
 #include "gapu_ih52.h"
 #include "gapu_ipdisc.h"
 #include "gc_golden.hpp"
@@ -48,6 +49,7 @@ constexpr uint32_t kMaxIvPerDrain    = GAPU_IH52_RING_ENTRIES_DEFAULT; // 2048 b
 constexpr size_t   kMaxIcmSlots      = 128u;
 constexpr size_t   kMaxDispatchBatch = 16u;
 constexpr size_t   kMaxVblHeads      = 4u;
+constexpr size_t   kMaxHpdPins       = GAPU_DCN_HPD_MAX_PINS;
 constexpr int      kMaxIrqScanIndex  = 64;
 
 // Indirect VRAM access registers (matching pci_owner.cpp for >BAR0 UMA IP Discovery TMR).
@@ -80,6 +82,11 @@ struct VblListener {
     void              *ctx;
 };
 
+struct HpdListener {
+    GapuIh52Icm::HpdCb cb;
+    void              *ctx;
+};
+
 struct DeviceIhState {
     GapuDeviceRecord               *rec;
     uint32_t                        osssysSeg0Base;
@@ -108,6 +115,7 @@ uint32_t                      gRegLogCount     = 0u;
 uint32_t                      gStubDummyToken  = 0x47415055u;
 DeviceIhState                 gDevStates[kGapuMaxDevices];
 VblListener                   gVblListeners[kMaxVblHeads];
+HpdListener                   gHpdListeners[kMaxHpdPins];
 GapuIh52Icm::TtlIcmCallbacks  gFallbackCallbacks {};
 
 bool ihRead32(DeviceIhState &st, uint32_t regDwordOff, uint32_t *outVal) {
@@ -327,6 +335,22 @@ void dispatchDecodedIv(DeviceIhState &st, const gapu_ih52_iv_t &iv) {
         IOLockUnlock(gSlotLock);
         if (vblCb != nullptr) {
             vblCb(vblHead, vblCtx);
+        }
+    }
+
+    // 1b. Dispatch DCN 3.1.5 / 3.1.6 HPD to Track 3 Mode 3 listener (snapshot under lock, invoke unlocked).
+    uint32_t hpdIdx = 0u;
+    bool isRxPulse = false;
+    if (gapu_dcn_hpd_decode_iv(iv.client_id, iv.src_id, iv.src_data[0], &hpdIdx, &isRxPulse) &&
+        hpdIdx < kMaxHpdPins && gSlotLock) {
+        GapuIh52Icm::HpdCb hpdCb = nullptr;
+        void *hpdCtx = nullptr;
+        IOLockLock(gSlotLock);
+        hpdCb  = gHpdListeners[hpdIdx].cb;
+        hpdCtx = gHpdListeners[hpdIdx].ctx;
+        IOLockUnlock(gSlotLock);
+        if (hpdCb != nullptr) {
+            hpdCb(hpdIdx, isRxPulse, hpdCtx);
         }
     }
 
@@ -609,6 +633,7 @@ bool init() {
     }
     memset(gDevStates, 0, sizeof(gDevStates));
     memset(gVblListeners, 0, sizeof(gVblListeners));
+    memset(gHpdListeners, 0, sizeof(gHpdListeners));
     initCallbackStructs();
 
     gStubMode = checkKernelArgument("-gapunoih");
@@ -843,6 +868,30 @@ void unregisterVblListener(uint32_t headIdx) {
     IOLockLock(gSlotLock);
     gVblListeners[headIdx].cb  = nullptr;
     gVblListeners[headIdx].ctx = nullptr;
+    IOLockUnlock(gSlotLock);
+}
+
+bool registerHpdListener(uint32_t hpdIdx, HpdCb cb, void *ctx) {
+    if (!gInitialized && !init()) {
+        return false;
+    }
+    if (hpdIdx >= kMaxHpdPins || !cb || !gSlotLock) {
+        return false;
+    }
+    IOLockLock(gSlotLock);
+    gHpdListeners[hpdIdx].cb  = cb;
+    gHpdListeners[hpdIdx].ctx = ctx;
+    IOLockUnlock(gSlotLock);
+    return true;
+}
+
+void unregisterHpdListener(uint32_t hpdIdx) {
+    if (!gInitialized || hpdIdx >= kMaxHpdPins || !gSlotLock) {
+        return;
+    }
+    IOLockLock(gSlotLock);
+    gHpdListeners[hpdIdx].cb  = nullptr;
+    gHpdListeners[hpdIdx].ctx = nullptr;
     IOLockUnlock(gSlotLock);
 }
 

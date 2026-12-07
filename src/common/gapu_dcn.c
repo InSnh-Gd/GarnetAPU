@@ -39,6 +39,30 @@ uint32_t gapu_dcn_hpd_reg(uint32_t head) {
     return GAPU_DCN_REG_HPD0_INT_STATUS + (head & 1u) * GAPU_DCN_HPD_STRIDE;
 }
 
+uint32_t gapu_dcn_hpd_ctrl_reg(uint32_t head) {
+    return GAPU_DCN_REG_HPD0_INT_CONTROL + (head & 1u) * GAPU_DCN_HPD_STRIDE;
+}
+
+uint32_t gapu_dcn_hpd_pin_ctrl_reg(uint32_t head) {
+    return GAPU_DCN_REG_HPD0_CONTROL + (head & 1u) * GAPU_DCN_HPD_STRIDE;
+}
+
+uint32_t gapu_dcn_dmcub_cw_base_reg(uint32_t cw) {
+    return GAPU_DCN_REG_DMCUB_REGION3_CW0_BASE + (cw & 7u);
+}
+
+uint32_t gapu_dcn_dmcub_cw_top_reg(uint32_t cw) {
+    return GAPU_DCN_REG_DMCUB_REGION3_CW0_TOP + (cw & 7u);
+}
+
+uint32_t gapu_dcn_dmcub_cw_offset_reg(uint32_t cw) {
+    return GAPU_DCN_REG_DMCUB_REGION3_CW0_OFFSET + ((cw & 7u) * 2u);
+}
+
+uint32_t gapu_dcn_dmcub_cw_offset_hi_reg(uint32_t cw) {
+    return GAPU_DCN_REG_DMCUB_REGION3_CW0_OFFSET_HI + ((cw & 7u) * 2u);
+}
+
 uint32_t gapu_dcn_bl_reg(uint32_t head, uint32_t bl0_off) {
     return bl0_off + (head & 1u) * GAPU_DCN_BL_STRIDE;
 }
@@ -321,12 +345,7 @@ bool gapu_dcn_decode_otg_timing(const gapu_dcn_otg_regs_t *regs,
     return true;
 }
 
-/* ---- DMCUB & AtomBIOS pixel-clock / CRTC descriptors ---- */
-
-static void write_le16(uint8_t *dst, uint16_t v) {
-    dst[0] = (uint8_t)(v & 0xFFu);
-    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
-}
+/* ---- Real MIT dmub_cmd.h VBIOS wire encoding, CW translation & HPD helpers ---- */
 
 static void write_le32(uint8_t *dst, uint32_t v) {
     dst[0] = (uint8_t)(v & 0xFFu);
@@ -335,77 +354,220 @@ static void write_le32(uint8_t *dst, uint32_t v) {
     dst[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-bool gapu_dcn_build_dmcub_pclk_cmd(uint8_t           otg_inst,
+static bool dmcub_is_valid_inbox_size(uint32_t sz) {
+    return (sz >= GAPU_DMUB_CMD_SIZE_BYTES) &&
+           (sz <= GAPU_DCN_DMCUB_INBOX1_MAX_SIZE) &&
+           ((sz & (sz - 1u)) == 0u);
+}
+
+static bool dmcub_addr_in_uma(uint64_t mc_base,
+                              uint32_t span_bytes,
+                              uint64_t uma_mc_base,
+                              uint64_t real_uma_bytes) {
+    if (span_bytes == 0u || real_uma_bytes == 0u) {
+        return false;
+    }
+    if ((mc_base & (GAPU_DMUB_CMD_SIZE_BYTES - 1u)) != 0u) {
+        return false;
+    }
+    if (uma_mc_base > UINT64_MAX - real_uma_bytes) {
+        return false;
+    }
+    if (mc_base < uma_mc_base || mc_base > UINT64_MAX - (uint64_t)span_bytes) {
+        return false;
+    }
+    uint64_t end     = mc_base + (uint64_t)span_bytes;
+    uint64_t uma_top = uma_mc_base + real_uma_bytes;
+    return (end <= uma_top) && (end <= GAPU_DCN_DMA_ADDR_LIMIT);
+}
+
+bool gapu_dcn_build_dmcub_pclk_cmd(uint8_t           crtc_id,
+                                   uint8_t           pll_id,
+                                   uint8_t           encoder_obj_id,
+                                   uint8_t           encoder_mode,
                                    uint32_t          pixel_clock_khz,
                                    uint8_t           bpc,
-                                   uint8_t           encoder_mode,
-                                   uint8_t           seq_num,
+                                   uint8_t           misc_info,
                                    gapu_dmcub_cmd_t *out_cmd) {
-    if (out_cmd == NULL || otg_inst >= GAPU_DCN_MAX_HEADS ||
+    if (out_cmd == NULL || crtc_id >= GAPU_DCN_MAX_HEADS ||
         pixel_clock_khz < 10000u || pixel_clock_khz > 2500000u) {
         return false;
     }
-    if (bpc != 8u && bpc != 10u && bpc != 12u) {
+
+    uint8_t dc_ratio = GAPU_ATOM_PCLK_V7_DC_RATIO_DIS;
+    if (bpc == 8u) {
+        dc_ratio = GAPU_ATOM_PCLK_V7_DC_RATIO_DIS;
+    } else if (bpc == 10u) {
+        dc_ratio = GAPU_ATOM_PCLK_V7_DC_RATIO_5_4;
+    } else if (bpc == 12u) {
+        dc_ratio = GAPU_ATOM_PCLK_V7_DC_RATIO_3_2;
+    } else {
         return false;
     }
 
     memset(out_cmd, 0, sizeof(*out_cmd));
-    /* Standard 4-byte DMUB command header: type, sub_type, payload_bytes, seq */
-    out_cmd->bytes[0] = GAPU_DMUB_CMD_TYPE_VBIOS;
-    out_cmd->bytes[1] = GAPU_DMUB_SUB_SET_PIXEL_CLOCK;
-    out_cmd->bytes[2] = 20u; /* payload bytes */
-    out_cmd->bytes[3] = seq_num;
 
-    /* Payload: pixel_clock_10khz, pixel_clock_khz, otg_inst, bpc, encoder_mode */
-    uint32_t pclk_10khz = (pixel_clock_khz + 5u) / 10u;
-    write_le32(out_cmd->bytes + 4u, pclk_10khz);
-    write_le32(out_cmd->bytes + 8u, pixel_clock_khz);
-    out_cmd->bytes[12] = otg_inst;
-    out_cmd->bytes[13] = bpc;
-    out_cmd->bytes[14] = encoder_mode;
-    out_cmd->bytes[15] = 0u;
-    /* Recommended dispclk floor (>= pixel_clock_khz, minimum 100 MHz) */
-    uint32_t dispclk_khz = (pixel_clock_khz < 100000u) ? 100000u : pixel_clock_khz;
-    write_le32(out_cmd->bytes + 16u, dispclk_khz);
+    /* Exact MIT dmub_cmd_header wire layout (4 bytes) */
+    out_cmd->bytes[0] = GAPU_DMUB_CMD_TYPE_VBIOS;
+    out_cmd->bytes[1] = GAPU_DMUB_VBIOS_SET_PIXEL_CLOCK;
+    out_cmd->bytes[2] = 0u; /* ret_status=0, multi_cmd_pending=0, is_reg_based=0 */
+    out_cmd->bytes[3] = (uint8_t)sizeof(gapu_atom_set_pixel_clock_v1_7_t);
+
+    /* Exact MIT atomfirmware.h set_pixel_clock_parameter_v1_7 payload (16 bytes, LE) */
+    uint32_t pixclk_100hz = pixel_clock_khz * 10u;
+    write_le32(out_cmd->bytes + 4u, pixclk_100hz);
+    out_cmd->bytes[8]  = pll_id;
+    out_cmd->bytes[9]  = encoder_obj_id;
+    out_cmd->bytes[10] = encoder_mode;
+    out_cmd->bytes[11] = misc_info;
+    out_cmd->bytes[12] = crtc_id;
+    out_cmd->bytes[13] = dc_ratio;
+    out_cmd->bytes[14] = 0u; /* reserved1[0] */
+    out_cmd->bytes[15] = 0u; /* reserved1[1] */
+    /* bytes[16..19] = reserved2 (0), bytes[20..63] = pad (0) */
     return true;
 }
 
-bool gapu_dcn_build_dmcub_crtc_cmd(uint8_t                  otg_inst,
-                                   const gapu_dcn_timing_t *timing,
-                                   uint8_t                  seq_num,
-                                   gapu_dmcub_cmd_t        *out_cmd) {
-    if (out_cmd == NULL || timing == NULL || otg_inst >= GAPU_DCN_MAX_HEADS) {
-        return false;
-    }
-    gapu_dcn_otg_regs_t regs;
-    if (!gapu_dcn_calc_otg_timing(timing, &regs)) {
+bool gapu_dcn_dmcub_translate_cw_to_mc(const gapu_dmcub_cw_regs_t cw[GAPU_DCN_DMCUB_CW_COUNT],
+                                       uint32_t                   dmcub_addr,
+                                       uint32_t                   span_bytes,
+                                       uint64_t                  *out_mc_addr,
+                                       uint8_t                   *out_cw_index) {
+    if (cw == NULL || out_mc_addr == NULL || span_bytes == 0u || dmcub_addr == 0xFFFFFFFFu) {
         return false;
     }
 
-    uint32_t h_total = timing->h_active + timing->h_front_porch +
-                       timing->h_sync_width + timing->h_back_porch;
-    uint32_t v_total = timing->v_active + timing->v_front_porch +
-                       timing->v_sync_width + timing->v_back_porch;
+    /* Region 3 CW windows serve 0x60000000..0x7FFFFFFF (or raw 29-bit offsets); reject Region 4+. */
+    uint32_t prefix = dmcub_addr & GAPU_DCN_DMCUB_REGION_PREFIX_MASK;
+    if (prefix != GAPU_DCN_DMCUB_REGION3_PREFIX && prefix != 0u) {
+        return false;
+    }
 
-    memset(out_cmd, 0, sizeof(*out_cmd));
-    out_cmd->bytes[0] = GAPU_DMUB_CMD_TYPE_VBIOS;
-    out_cmd->bytes[1] = GAPU_DMUB_SUB_SET_CRTC_TIMING;
-    out_cmd->bytes[2] = 28u;
-    out_cmd->bytes[3] = seq_num;
+    uint32_t addr29 = dmcub_addr & GAPU_DCN_DMCUB_CW_ADDR_MASK;
+    for (uint32_t i = 0u; i < GAPU_DCN_DMCUB_CW_COUNT; ++i) {
+        if ((cw[i].top_address & GAPU_DCN_DMCUB_CW_ENABLE_MASK) == 0u) {
+            continue;
+        }
+        uint32_t base29 = cw[i].base_address & GAPU_DCN_DMCUB_CW_ADDR_MASK;
+        uint32_t top29  = cw[i].top_address & GAPU_DCN_DMCUB_CW_ADDR_MASK;
+        if (top29 <= base29) {
+            continue;
+        }
+        if (addr29 < base29) {
+            continue;
+        }
+        uint64_t req_end = (uint64_t)addr29 + (uint64_t)span_bytes - 1ULL;
+        if (req_end > (uint64_t)top29) {
+            continue;
+        }
 
-    out_cmd->bytes[4] = otg_inst;
-    out_cmd->bytes[5] = (uint8_t)((timing->h_sync_positive ? 1u : 0u) |
-                                  (timing->v_sync_positive ? 2u : 0u));
-    write_le16(out_cmd->bytes + 6u,  (uint16_t)h_total);
-    write_le16(out_cmd->bytes + 8u,  (uint16_t)timing->h_active);
-    write_le16(out_cmd->bytes + 10u, (uint16_t)(timing->h_active + timing->h_front_porch));
-    write_le16(out_cmd->bytes + 12u, (uint16_t)timing->h_sync_width);
-    write_le16(out_cmd->bytes + 14u, (uint16_t)v_total);
-    write_le16(out_cmd->bytes + 16u, (uint16_t)timing->v_active);
-    write_le16(out_cmd->bytes + 18u, (uint16_t)(timing->v_active + timing->v_front_porch));
-    write_le16(out_cmd->bytes + 20u, (uint16_t)timing->v_sync_width);
-    write_le32(out_cmd->bytes + 24u, timing->pixel_clock_khz);
+        uint64_t cw_mc =
+            ((uint64_t)(cw[i].offset_hi & GAPU_DCN_DMCUB_CW_OFFSET_HI_MASK) << 32) |
+            (uint64_t)(cw[i].offset_lo & GAPU_DCN_DMCUB_CW_OFFSET_LO_MASK);
+        uint64_t delta = (uint64_t)(addr29 - base29);
+        if (cw_mc > UINT64_MAX - delta) {
+            continue;
+        }
+        uint64_t translated = cw_mc + delta;
+        if (translated > UINT64_MAX - (uint64_t)span_bytes ||
+            translated + (uint64_t)span_bytes > GAPU_DCN_DMA_ADDR_LIMIT) {
+            continue;
+        }
+
+        *out_mc_addr = translated;
+        if (out_cw_index != NULL) {
+            *out_cw_index = (uint8_t)i;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool gapu_dcn_dmcub_validate_inbox1(const gapu_dmcub_hw_state_t *hw,
+                                    uint64_t                     uma_mc_base,
+                                    uint64_t                     real_uma_bytes,
+                                    gapu_dmcub_inbox1_info_t    *out_info) {
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+        out_info->cw_index = 0xFFu;
+    }
+    if (hw == NULL || real_uma_bytes == 0u) {
+        return false;
+    }
+    /* Reject dead PCI/MMIO reads. */
+    if (hw->cntl == 0xFFFFFFFFu || hw->cntl2 == 0xFFFFFFFFu ||
+        hw->inbox1_base == 0xFFFFFFFFu || hw->inbox1_size == 0xFFFFFFFFu ||
+        hw->inbox1_wptr == 0xFFFFFFFFu || hw->inbox1_rptr == 0xFFFFFFFFu) {
+        return false;
+    }
+    /* DMCUB must be enabled and out of soft reset. */
+    if ((hw->cntl & GAPU_DCN_DMCUB_CNTL_ENABLE_MASK) == 0u ||
+        (hw->cntl2 & GAPU_DCN_DMCUB_CNTL2_SOFT_RESET_MASK) != 0u) {
+        return false;
+    }
+    /* Inbox1 size must be a 64B-aligned power of two in [64, 65536]. */
+    if (!dmcub_is_valid_inbox_size(hw->inbox1_size)) {
+        return false;
+    }
+    /* WPTR and RPTR must lie within INBOX1_SIZE and be 64B-aligned. */
+    if (hw->inbox1_wptr >= hw->inbox1_size ||
+        (hw->inbox1_wptr & (GAPU_DMUB_CMD_SIZE_BYTES - 1u)) != 0u ||
+        hw->inbox1_rptr >= hw->inbox1_size ||
+        (hw->inbox1_rptr & (GAPU_DMUB_CMD_SIZE_BYTES - 1u)) != 0u) {
+        return false;
+    }
+
+    uint64_t mc_base = 0ULL;
+    uint8_t  cw_idx  = 0xFFu;
+    bool     via_r4  = false;
+
+    if (!gapu_dcn_dmcub_translate_cw_to_mc(hw->cw, hw->inbox1_base, hw->inbox1_size,
+                                           &mc_base, &cw_idx)) {
+        /* Fallback: check Region 4 (0x80000000 aperture) used by some UEFI GOPs. */
+        uint32_t prefix = hw->inbox1_base & GAPU_DCN_DMCUB_REGION_PREFIX_MASK;
+        if (prefix != GAPU_DCN_DMCUB_REGION4_PREFIX ||
+            (hw->region4_top & GAPU_DCN_DMCUB_CW_ENABLE_MASK) == 0u) {
+            return false;
+        }
+        uint32_t r4_off = hw->inbox1_base & GAPU_DCN_DMCUB_CW_ADDR_MASK;
+        uint32_t r4_top = hw->region4_top & GAPU_DCN_DMCUB_CW_ADDR_MASK;
+        if ((uint64_t)r4_off + (uint64_t)hw->inbox1_size - 1ULL > (uint64_t)r4_top) {
+            return false;
+        }
+        uint64_t r4_mc =
+            ((uint64_t)(hw->region4_off_hi & GAPU_DCN_DMCUB_CW_OFFSET_HI_MASK) << 32) |
+            (uint64_t)(hw->region4_off_lo & GAPU_DCN_DMCUB_CW_OFFSET_LO_MASK);
+        if (r4_mc > UINT64_MAX - (uint64_t)r4_off) {
+            return false;
+        }
+        mc_base = r4_mc + (uint64_t)r4_off;
+        via_r4  = true;
+    }
+
+    if (!dmcub_addr_in_uma(mc_base, hw->inbox1_size, uma_mc_base, real_uma_bytes)) {
+        return false;
+    }
+
+    if (out_info != NULL) {
+        out_info->valid              = true;
+        out_info->mapped_via_region4 = via_r4;
+        out_info->cw_index           = cw_idx;
+        out_info->inbox1_mc_base     = mc_base;
+        out_info->inbox1_size        = hw->inbox1_size;
+        out_info->inbox1_wptr        = hw->inbox1_wptr;
+        out_info->inbox1_rptr        = hw->inbox1_rptr;
+    }
     return true;
+}
+
+uint32_t gapu_dcn_dmcub_next_wptr(uint32_t wptr, uint32_t inbox1_size) {
+    if (!dmcub_is_valid_inbox_size(inbox1_size) ||
+        wptr >= inbox1_size ||
+        (wptr & (GAPU_DMUB_CMD_SIZE_BYTES - 1u)) != 0u) {
+        return 0u;
+    }
+    return (wptr + GAPU_DMUB_CMD_SIZE_BYTES) & (inbox1_size - 1u);
 }
 
 bool gapu_dcn_build_atombios_crtc_params(uint8_t                      otg_inst,
@@ -442,6 +604,158 @@ bool gapu_dcn_build_atombios_crtc_params(uint8_t                      otg_inst,
     out_params->v_sync_start      = (uint16_t)(timing->v_active + timing->v_front_porch);
     out_params->v_sync_width      = (uint16_t)timing->v_sync_width;
     return true;
+}
+
+/* ---- DCN 3.1.5 / 3.1.6 HPD status, ack, IV decode & debounce helpers ---- */
+
+bool gapu_dcn_hpd_parse_status(uint32_t raw_status, gapu_dcn_hpd_status_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (raw_status == 0xFFFFFFFFu) {
+        return false;
+    }
+    out->valid         = true;
+    out->int_pending   = (raw_status & GAPU_DCN_HPD_INT_STATUS_MASK) != 0u;
+    out->sense         = (raw_status & GAPU_DCN_HPD_SENSE_MASK) != 0u;
+    out->sense_delayed = (raw_status & GAPU_DCN_HPD_SENSE_DELAYED_MASK) != 0u;
+    out->rx_pending    = (raw_status & GAPU_DCN_HPD_RX_INT_STATUS_MASK) != 0u;
+    out->connected     = out->sense;
+    return true;
+}
+
+uint32_t gapu_dcn_hpd_ack_control_value(uint32_t cur_ctrl,
+                                        bool     ack_hpd,
+                                        bool     ack_rx,
+                                        bool     current_connected) {
+    uint32_t val = cur_ctrl & ~(GAPU_DCN_HPD_INT_ACK_MASK |
+                                GAPU_DCN_HPD_RX_INT_ACK_MASK |
+                                GAPU_DCN_HPD_INT_POLARITY_MASK);
+    if (ack_hpd) {
+        val |= GAPU_DCN_HPD_INT_ACK_MASK;
+    }
+    if (ack_rx) {
+        val |= GAPU_DCN_HPD_RX_INT_ACK_MASK;
+    }
+    /* Arm opposite edge polarity: when currently connected (high), arm polarity=0 (disconnect). */
+    if (!current_connected) {
+        val |= GAPU_DCN_HPD_INT_POLARITY_MASK;
+    }
+    return val;
+}
+
+bool gapu_dcn_hpd_decode_iv(uint8_t   client_id,
+                            uint8_t   src_id,
+                            uint32_t  src_data0,
+                            uint32_t *out_hpd_idx,
+                            bool     *out_is_rx) {
+    if (out_hpd_idx == NULL || client_id != GAPU_DCN_IH_CLIENT_DCE) {
+        return false;
+    }
+    if (src_id == GAPU_DCN_IH_SRC_DC_HPD) {
+        /* MIT irqsrcs_dcn_1_0.h: ctx 0..5 = HPD1..6 plug/unplug, ctx 6..11 = HPD1..6 RX */
+        if (src_data0 < GAPU_DCN_HPD_MAX_PINS) {
+            *out_hpd_idx = src_data0;
+            if (out_is_rx != NULL) {
+                *out_is_rx = false;
+            }
+            return true;
+        }
+        if (src_data0 < (GAPU_DCN_HPD_MAX_PINS * 2u)) {
+            *out_hpd_idx = src_data0 - GAPU_DCN_HPD_MAX_PINS;
+            if (out_is_rx != NULL) {
+                *out_is_rx = true;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (src_id == GAPU_DCN_IH_SRC_DC_HPD_LEGACY) {
+        if (src_data0 < GAPU_DCN_HPD_MAX_PINS) {
+            *out_hpd_idx = src_data0;
+            if (out_is_rx != NULL) {
+                *out_is_rx = false;
+            }
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+void gapu_dcn_hpd_debounce_init(gapu_dcn_hpd_debounce_t *st,
+                                bool                     initial_connected,
+                                uint32_t                 debounce_ms) {
+    if (st == NULL) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    st->initialized         = true;
+    st->committed_connected = initial_connected;
+    st->debounce_ms         = (debounce_ms > 0u) ? debounce_ms : GAPU_DCN_HPD_DEBOUNCE_MS_DEFAULT;
+}
+
+uint32_t gapu_dcn_hpd_debounce_on_irq(gapu_dcn_hpd_debounce_t *st,
+                                      bool                     sense_high,
+                                      bool                     is_rx_pulse,
+                                      uint64_t                 now_ms) {
+    if (st == NULL) {
+        return 0u;
+    }
+    if (!st->initialized) {
+        gapu_dcn_hpd_debounce_init(st, !sense_high, GAPU_DCN_HPD_DEBOUNCE_MS_DEFAULT);
+    }
+    uint32_t delay = (st->debounce_ms > 0u) ? st->debounce_ms : GAPU_DCN_HPD_DEBOUNCE_MS_DEFAULT;
+    st->pending           = true;
+    st->pending_connected = sense_high;
+    if (is_rx_pulse) {
+        st->pending_rx = true;
+    }
+    st->deadline_ms = (now_ms <= UINT64_MAX - (uint64_t)delay) ? (now_ms + (uint64_t)delay) : UINT64_MAX;
+    st->irq_count++;
+    return delay;
+}
+
+bool gapu_dcn_hpd_debounce_complete(gapu_dcn_hpd_debounce_t *st,
+                                    bool                     sense_high,
+                                    uint64_t                 now_ms,
+                                    bool                    *out_connected,
+                                    bool                    *out_is_rx_only) {
+    if (st == NULL || !st->initialized || !st->pending) {
+        return false;
+    }
+    if (now_ms < st->deadline_ms) {
+        return false;
+    }
+
+    bool rx_seen = st->pending_rx;
+    st->pending    = false;
+    st->pending_rx = false;
+
+    if (sense_high != st->committed_connected) {
+        st->committed_connected = sense_high;
+        if (out_connected != NULL) {
+            *out_connected = sense_high;
+        }
+        if (out_is_rx_only != NULL) {
+            *out_is_rx_only = false;
+        }
+        return true;
+    }
+
+    if (sense_high && rx_seen) {
+        if (out_connected != NULL) {
+            *out_connected = true;
+        }
+        if (out_is_rx_only != NULL) {
+            *out_is_rx_only = true;
+        }
+        return true;
+    }
+
+    /* Transient glitch settled back to committed state: suppress delivery. */
+    return false;
 }
 
 /* ---- 10-bit 256-entry Gamma LUT encoder ---- */

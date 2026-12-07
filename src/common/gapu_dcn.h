@@ -129,12 +129,44 @@ extern "C" {
 #define GAPU_DCN_I2C_SW_TIMEOUT_MASK              0x00000020u
 #define GAPU_DCN_I2C_SW_STOPPED_NACK_MASK         0x00000100u
 
-/* HPD0 / HPD1 (stride 0x08 dwords, DMU seg2) */
+/* HPD0 / HPD1 (stride 0x08 dwords, DMU seg2; verified in dcn_3_1_5/3_1_6_offset.h) */
 #define GAPU_DCN_HPD_STRIDE                       0x0008u
+#define GAPU_DCN_HPD_MAX_PINS                     6u
+#define GAPU_DCN_REG_HPD_INTERRUPT_DEST           0x0161u
 #define GAPU_DCN_REG_HPD0_INT_STATUS              0x1F14u
-#define GAPU_DCN_HPD_SENSE_MASK                   0x00000002u
+#define GAPU_DCN_REG_HPD0_INT_CONTROL             0x1F15u
+#define GAPU_DCN_REG_HPD0_CONTROL                 0x1F16u
 
-/* DMCUB Inbox1 / Outbox1 & Scratch Mailbox (DMU seg2) */
+/* HPD0..5 DC_HPD_INT_STATUS bitfields (dcn_3_1_5/3_1_6_sh_mask.h) */
+#define GAPU_DCN_HPD_INT_STATUS_MASK              0x00000001u
+#define GAPU_DCN_HPD_SENSE_MASK                   0x00000002u
+#define GAPU_DCN_HPD_SENSE_DELAYED_MASK           0x00000010u
+#define GAPU_DCN_HPD_RX_INT_STATUS_MASK           0x00000100u
+
+/* HPD0..5 DC_HPD_INT_CONTROL bitfields */
+#define GAPU_DCN_HPD_INT_ACK_MASK                 0x00000001u
+#define GAPU_DCN_HPD_INT_POLARITY_MASK            0x00000100u
+#define GAPU_DCN_HPD_INT_EN_MASK                  0x00010000u
+#define GAPU_DCN_HPD_RX_INT_ACK_MASK              0x00100000u
+#define GAPU_DCN_HPD_RX_INT_EN_MASK               0x01000000u
+
+/* HPD0..5 DC_HPD_CONTROL bitfields */
+#define GAPU_DCN_HPD_CONTROL_EN_MASK              0x10000000u
+
+/* IH 5.2 DCN 3.1.5 / 3.1.6 HPD IV identifiers (MIT irqsrcs_dcn_1_0.h) */
+#define GAPU_DCN_IH_CLIENT_DCE                    0x04u
+#define GAPU_DCN_IH_SRC_DC_HPD                    0x09u /* DCN_1_0__SRCID__DC_HPD1_INT (ctx 0..5 HPD, 6..11 RX) */
+#define GAPU_DCN_IH_SRC_DC_HPD_LEGACY             0x2Au /* Legacy DCE HPD src_id compat */
+
+/* DMCUB Region3 CW0..7, Region4, Inbox1/Outbox1 & Scratch Mailbox (DMU seg2; dcn_3_1_5/3_1_6) */
+#define GAPU_DCN_DMCUB_CW_COUNT                   8u
+#define GAPU_DCN_REG_DMCUB_REGION4_OFFSET         0x0196u
+#define GAPU_DCN_REG_DMCUB_REGION4_OFFSET_HIGH    0x0197u
+#define GAPU_DCN_REG_DMCUB_REGION4_TOP_ADDRESS    0x01A1u
+#define GAPU_DCN_REG_DMCUB_REGION3_CW0_BASE       0x01A5u /* +cw (0..7) */
+#define GAPU_DCN_REG_DMCUB_REGION3_CW0_TOP        0x01ADu /* +cw (0..7) */
+#define GAPU_DCN_REG_DMCUB_REGION3_CW0_OFFSET     0x01B5u /* +cw*2 (0..7) */
+#define GAPU_DCN_REG_DMCUB_REGION3_CW0_OFFSET_HI  0x01B6u /* +cw*2 (0..7) */
 #define GAPU_DCN_REG_DMCUB_INBOX1_BASE            0x01D4u
 #define GAPU_DCN_REG_DMCUB_INBOX1_SIZE            0x01D5u
 #define GAPU_DCN_REG_DMCUB_INBOX1_WPTR            0x01D6u
@@ -151,8 +183,19 @@ extern "C" {
 #define GAPU_DCN_REG_DMCUB_CNTL                   0x01F6u
 #define GAPU_DCN_REG_DMCUB_CNTL2                  0x0200u
 
-#define GAPU_DCN_DMCUB_CNTL_ENABLE_MASK           0x00000001u
-#define GAPU_DCN_DMCUB_CNTL2_SOFT_RESET_MASK      0x00000001u
+/* Verified dcn_3_1_5/3_1_6_sh_mask.h DMCUB bitfields */
+#define GAPU_DCN_DMCUB_CNTL_ENABLE_MASK           0x00010000u /* bit 16: DMCUB_ENABLE */
+#define GAPU_DCN_DMCUB_CNTL2_SOFT_RESET_MASK      0x00000001u /* bit 0:  DMCUB_SOFT_RESET */
+#define GAPU_DCN_DMCUB_BOOT_DAL_FW_MASK           0x00000001u
+#define GAPU_DCN_DMCUB_BOOT_MAILBOX_RDY_MASK      0x00000002u
+#define GAPU_DCN_DMCUB_CW_ADDR_MASK               0x1FFFFFFFu
+#define GAPU_DCN_DMCUB_CW_ENABLE_MASK             0x80000000u
+#define GAPU_DCN_DMCUB_CW_OFFSET_LO_MASK          0xFFFFFF00u
+#define GAPU_DCN_DMCUB_CW_OFFSET_HI_MASK          0x0000FFFFu
+#define GAPU_DCN_DMCUB_REGION3_PREFIX             0x60000000u
+#define GAPU_DCN_DMCUB_REGION4_PREFIX             0x80000000u
+#define GAPU_DCN_DMCUB_REGION_PREFIX_MASK         0xE0000000u
+#define GAPU_DCN_DMCUB_INBOX1_MAX_SIZE            65536u
 
 /* eDP Backlight PWM (PWRSEQ0/1_BL_PWM_*, stride 0x6C dwords, DMU seg2) */
 #define GAPU_DCN_BL_STRIDE                        0x006Cu
@@ -202,6 +245,12 @@ uint32_t gapu_dcn_hubp_reg(uint32_t head, uint32_t hubp0_off);
 uint32_t gapu_dcn_dpp_reg(uint32_t head, uint32_t dpp0_off);
 uint32_t gapu_dcn_aux_reg(uint32_t head, uint32_t aux0_off);
 uint32_t gapu_dcn_hpd_reg(uint32_t head);
+uint32_t gapu_dcn_hpd_ctrl_reg(uint32_t head);
+uint32_t gapu_dcn_hpd_pin_ctrl_reg(uint32_t head);
+uint32_t gapu_dcn_dmcub_cw_base_reg(uint32_t cw);
+uint32_t gapu_dcn_dmcub_cw_top_reg(uint32_t cw);
+uint32_t gapu_dcn_dmcub_cw_offset_reg(uint32_t cw);
+uint32_t gapu_dcn_dmcub_cw_offset_hi_reg(uint32_t cw);
 uint32_t gapu_dcn_bl_reg(uint32_t head, uint32_t bl0_off);
 uint32_t gapu_dcn_dig_reg(uint32_t head, uint32_t dig0_off);
 uint32_t gapu_dcn_dsc_reg(uint32_t head, uint32_t dsc0_off);
@@ -301,15 +350,137 @@ bool gapu_dcn_calc_otg_timing(const gapu_dcn_timing_t *timing,
 bool gapu_dcn_decode_otg_timing(const gapu_dcn_otg_regs_t *regs,
                                 gapu_dcn_timing_t         *out_timing);
 
-/* ---- DMCUB & AtomBIOS pixel-clock / CRTC command descriptors ---- */
-#define GAPU_DMUB_CMD_SIZE_BYTES         64u
-#define GAPU_DMUB_CMD_TYPE_VBIOS         66u
-#define GAPU_DMUB_SUB_SET_PIXEL_CLOCK    1u
-#define GAPU_DMUB_SUB_SET_CRTC_TIMING    2u
+/* ---- Real MIT dmub_cmd.h VBIOS wire encoding & DMCUB CW translation ---- */
+#define GAPU_DMUB_CMD_SIZE_BYTES                      64u
+#define GAPU_DMUB_CMD_HEADER_BYTES                    4u
+#define GAPU_DMUB_CMD_MAX_PAYLOAD_BYTES               60u
+
+/*
+ * Real MIT Linux dmub_cmd.h command type & VBIOS subtype ABI:
+ *   DMUB_CMD__VBIOS = 128 (note: 66 is DMUB_CMD__ABM in upstream dmub_cmd.h)
+ *   enum dmub_cmd_vbios_type:
+ *     0 = DIGX_ENCODER_CONTROL, 1 = DIG1_TRANSMITTER_CONTROL,
+ *     2 = SET_PIXEL_CLOCK, 3 = ENABLE_DISP_POWER_GATING,
+ *     15 = LVTMA_CONTROL, 28 = DOMAIN_CONTROL.
+ */
+#define GAPU_DMUB_CMD_TYPE_VBIOS                      128u
+#define GAPU_DMUB_VBIOS_DIGX_ENCODER_CONTROL          0u
+#define GAPU_DMUB_VBIOS_DIG1_TRANSMITTER_CONTROL      1u
+#define GAPU_DMUB_VBIOS_SET_PIXEL_CLOCK               2u
+#define GAPU_DMUB_VBIOS_ENABLE_DISP_POWER_GATING      3u
+#define GAPU_DMUB_VBIOS_LVTMA_CONTROL                 15u
+#define GAPU_DMUB_VBIOS_DOMAIN_CONTROL                28u
+
+/* dmub_cmd_header byte 2 flags */
+#define GAPU_DMUB_HDR_FLAG_RET_STATUS                 0x01u
+#define GAPU_DMUB_HDR_FLAG_MULTI_CMD_PENDING          0x02u
+#define GAPU_DMUB_HDR_FLAG_IS_REG_BASED               0x04u
+
+/* AtomBIOS set_pixel_clock_parameter_v1_7 encoder modes (atomfirmware.h) */
+#define GAPU_ATOM_ENCODER_MODE_DP                     0u
+#define GAPU_ATOM_ENCODER_MODE_DVI                    2u
+#define GAPU_ATOM_ENCODER_MODE_HDMI                   3u
+#define GAPU_ATOM_ENCODER_MODE_DP_MST                 5u
+
+/* AtomBIOS set_pixel_clock_parameter_v1_7 deep_color_ratio */
+#define GAPU_ATOM_PCLK_V7_DC_RATIO_DIS                0u /* 8 bpc */
+#define GAPU_ATOM_PCLK_V7_DC_RATIO_5_4                1u /* 10 bpc */
+#define GAPU_ATOM_PCLK_V7_DC_RATIO_3_2                2u /* 12 bpc */
+#define GAPU_ATOM_PCLK_V7_DC_RATIO_2_1                3u /* 16 bpc */
+
+/* AtomBIOS set_pixel_clock_parameter_v1_7 miscinfo flags */
+#define GAPU_ATOM_PCLK_V7_MISC_FORCE_PROG_PPLL        0x01u
+#define GAPU_ATOM_PCLK_V7_MISC_PROG_PHYPLL            0x02u
+#define GAPU_ATOM_PCLK_V7_MISC_YUV420_MODE            0x04u
+#define GAPU_ATOM_PCLK_V7_MISC_DVI_DUALLINK_EN        0x08u
+#define GAPU_ATOM_PCLK_V7_MISC_ATOMIC_UPDATE          0x40u
+#define GAPU_ATOM_PCLK_V7_MISC_FORCE_SS_DIS           0x80u
+
+/* Exact 4-byte MIT dmub_cmd_header wire layout (little-endian). */
+typedef struct __attribute__((packed)) {
+    uint8_t type;          /* byte 0: enum dmub_cmd_type (DMUB_CMD__VBIOS = 128) */
+    uint8_t sub_type;      /* byte 1: enum dmub_cmd_vbios_type (SET_PIXEL_CLOCK = 2) */
+    uint8_t flags;         /* byte 2: bit0=ret_status, bit1=multi_cmd_pending, bit2=is_reg_based */
+    uint8_t payload_bytes; /* byte 3: bits[5:0]=payload size excluding 4B header (<= 60) */
+} gapu_dmub_cmd_header_t;
+
+/* Exact 16-byte MIT atomfirmware.h set_pixel_clock_parameter_v1_7 payload. */
+typedef struct __attribute__((packed)) {
+    uint32_t pixclk_100hz;     /* Target pixel clock in units of 100 Hz (khz * 10) */
+    uint8_t  pll_id;           /* ATOM_PPLL0 / ATOM_PHY_PLL0..n */
+    uint8_t  encoder_obj_id;   /* ASIC encoder object id */
+    uint8_t  encoder_mode;     /* GAPU_ATOM_ENCODER_MODE_* */
+    uint8_t  misc_info;        /* GAPU_ATOM_PCLK_V7_MISC_* */
+    uint8_t  crtc_id;          /* OTG/CRTC instance (0..1) */
+    uint8_t  deep_color_ratio; /* GAPU_ATOM_PCLK_V7_DC_RATIO_* */
+    uint8_t  reserved1[2];
+    uint32_t reserved2;
+} gapu_atom_set_pixel_clock_v1_7_t;
+
+typedef struct __attribute__((packed)) {
+    gapu_dmub_cmd_header_t           header;
+    gapu_atom_set_pixel_clock_v1_7_t set_pixel_clock;
+    uint8_t                          pad[GAPU_DMUB_CMD_SIZE_BYTES -
+                                         sizeof(gapu_dmub_cmd_header_t) -
+                                         sizeof(gapu_atom_set_pixel_clock_v1_7_t)];
+} gapu_dmub_rb_cmd_set_pixel_clock_t;
+
+typedef union {
+    gapu_dmub_rb_cmd_set_pixel_clock_t vbios_pclk;
+    uint8_t                            bytes[GAPU_DMUB_CMD_SIZE_BYTES];
+    uint32_t                           dwords[GAPU_DMUB_CMD_SIZE_BYTES / 4u];
+} gapu_dmcub_cmd_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(gapu_dmub_cmd_header_t) == 4u,
+              "gapu_dmub_cmd_header_t must be 4 bytes");
+static_assert(sizeof(gapu_atom_set_pixel_clock_v1_7_t) == 16u,
+              "gapu_atom_set_pixel_clock_v1_7_t must be 16 bytes");
+static_assert(sizeof(gapu_dmub_rb_cmd_set_pixel_clock_t) == 64u,
+              "gapu_dmub_rb_cmd_set_pixel_clock_t must be 64 bytes");
+static_assert(sizeof(gapu_dmcub_cmd_t) == 64u,
+              "gapu_dmcub_cmd_t must be 64 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(gapu_dmub_cmd_header_t) == 4u,
+               "gapu_dmub_cmd_header_t must be 4 bytes");
+_Static_assert(sizeof(gapu_atom_set_pixel_clock_v1_7_t) == 16u,
+               "gapu_atom_set_pixel_clock_v1_7_t must be 16 bytes");
+_Static_assert(sizeof(gapu_dmub_rb_cmd_set_pixel_clock_t) == 64u,
+               "gapu_dmub_rb_cmd_set_pixel_clock_t must be 64 bytes");
+_Static_assert(sizeof(gapu_dmcub_cmd_t) == 64u,
+               "gapu_dmcub_cmd_t must be 64 bytes");
+#endif
 
 typedef struct {
-    uint8_t bytes[GAPU_DMUB_CMD_SIZE_BYTES];
-} gapu_dmcub_cmd_t;
+    uint32_t base_address; /* regDMCUB_REGION3_CWn_BASE_ADDRESS */
+    uint32_t top_address;  /* regDMCUB_REGION3_CWn_TOP_ADDRESS (bit31 = ENABLE) */
+    uint32_t offset_lo;    /* regDMCUB_REGION3_CWn_OFFSET */
+    uint32_t offset_hi;    /* regDMCUB_REGION3_CWn_OFFSET_HIGH */
+} gapu_dmcub_cw_regs_t;
+
+typedef struct {
+    uint32_t             cntl;           /* regDMCUB_CNTL */
+    uint32_t             cntl2;          /* regDMCUB_CNTL2 */
+    uint32_t             scratch0;       /* regDMCUB_SCRATCH0 */
+    uint32_t             inbox1_base;    /* regDMCUB_INBOX1_BASE_ADDRESS */
+    uint32_t             inbox1_size;    /* regDMCUB_INBOX1_SIZE */
+    uint32_t             inbox1_wptr;    /* regDMCUB_INBOX1_WPTR */
+    uint32_t             inbox1_rptr;    /* regDMCUB_INBOX1_RPTR */
+    gapu_dmcub_cw_regs_t cw[GAPU_DCN_DMCUB_CW_COUNT];
+    uint32_t             region4_top;    /* regDMCUB_REGION4_TOP_ADDRESS */
+    uint32_t             region4_off_lo; /* regDMCUB_REGION4_OFFSET */
+    uint32_t             region4_off_hi; /* regDMCUB_REGION4_OFFSET_HIGH */
+} gapu_dmcub_hw_state_t;
+
+typedef struct {
+    bool     valid;
+    bool     mapped_via_region4;
+    uint8_t  cw_index;      /* 0..7 if Region 3 CW, 0xFF if Region 4 */
+    uint64_t inbox1_mc_base;
+    uint32_t inbox1_size;
+    uint32_t inbox1_wptr;
+    uint32_t inbox1_rptr;
+} gapu_dmcub_inbox1_info_t;
 
 typedef struct {
     uint32_t pixel_clock_10khz;
@@ -327,23 +498,84 @@ typedef struct {
     uint16_t v_sync_width;
 } gapu_atombios_crtc_params_t;
 
-bool gapu_dcn_build_dmcub_pclk_cmd(uint8_t                  otg_inst,
-                                   uint32_t                 pixel_clock_khz,
-                                   uint8_t                  bpc,
-                                   uint8_t                  encoder_mode,
-                                   uint8_t                  seq_num,
-                                   gapu_dmcub_cmd_t        *out_cmd);
+bool gapu_dcn_build_dmcub_pclk_cmd(uint8_t           crtc_id,
+                                   uint8_t           pll_id,
+                                   uint8_t           encoder_obj_id,
+                                   uint8_t           encoder_mode,
+                                   uint32_t          pixel_clock_khz,
+                                   uint8_t           bpc,
+                                   uint8_t           misc_info,
+                                   gapu_dmcub_cmd_t *out_cmd);
 
-bool gapu_dcn_build_dmcub_crtc_cmd(uint8_t                  otg_inst,
-                                   const gapu_dcn_timing_t *timing,
-                                   uint8_t                  seq_num,
-                                   gapu_dmcub_cmd_t        *out_cmd);
+bool gapu_dcn_dmcub_translate_cw_to_mc(const gapu_dmcub_cw_regs_t cw[GAPU_DCN_DMCUB_CW_COUNT],
+                                       uint32_t                   dmcub_addr,
+                                       uint32_t                   span_bytes,
+                                       uint64_t                  *out_mc_addr,
+                                       uint8_t                   *out_cw_index);
+
+bool gapu_dcn_dmcub_validate_inbox1(const gapu_dmcub_hw_state_t *hw,
+                                    uint64_t                     uma_mc_base,
+                                    uint64_t                     real_uma_bytes,
+                                    gapu_dmcub_inbox1_info_t    *out_info);
+
+uint32_t gapu_dcn_dmcub_next_wptr(uint32_t wptr, uint32_t inbox1_size);
 
 bool gapu_dcn_build_atombios_crtc_params(uint8_t                      otg_inst,
                                          const gapu_dcn_timing_t     *timing,
                                          uint8_t                      bpc,
                                          uint8_t                      encoder_mode,
                                          gapu_atombios_crtc_params_t *out_params);
+
+/* ---- DCN 3.1.5 / 3.1.6 HPD status, ack, IV decode & debounce helpers ---- */
+#define GAPU_DCN_HPD_DEBOUNCE_MS_DEFAULT 100u
+
+typedef struct {
+    bool valid;         /* false on 0xFFFFFFFF dead bus */
+    bool int_pending;   /* bit 0: DC_HPD_INT_STATUS */
+    bool sense;         /* bit 1: DC_HPD_SENSE */
+    bool sense_delayed; /* bit 4: DC_HPD_SENSE_DELAYED */
+    bool rx_pending;    /* bit 8: DC_HPD_RX_INT_STATUS */
+    bool connected;     /* true when sink HPD sense is asserted */
+} gapu_dcn_hpd_status_t;
+
+typedef struct {
+    bool     initialized;
+    bool     committed_connected;
+    bool     pending;
+    bool     pending_connected;
+    bool     pending_rx;
+    uint64_t deadline_ms;
+    uint32_t debounce_ms;
+    uint32_t irq_count;
+} gapu_dcn_hpd_debounce_t;
+
+bool gapu_dcn_hpd_parse_status(uint32_t raw_status, gapu_dcn_hpd_status_t *out);
+
+uint32_t gapu_dcn_hpd_ack_control_value(uint32_t cur_ctrl,
+                                        bool     ack_hpd,
+                                        bool     ack_rx,
+                                        bool     current_connected);
+
+bool gapu_dcn_hpd_decode_iv(uint8_t   client_id,
+                            uint8_t   src_id,
+                            uint32_t  src_data0,
+                            uint32_t *out_hpd_idx,
+                            bool     *out_is_rx);
+
+void gapu_dcn_hpd_debounce_init(gapu_dcn_hpd_debounce_t *st,
+                                bool                     initial_connected,
+                                uint32_t                 debounce_ms);
+
+uint32_t gapu_dcn_hpd_debounce_on_irq(gapu_dcn_hpd_debounce_t *st,
+                                      bool                     sense_high,
+                                      bool                     is_rx_pulse,
+                                      uint64_t                 now_ms);
+
+bool gapu_dcn_hpd_debounce_complete(gapu_dcn_hpd_debounce_t *st,
+                                    bool                     sense_high,
+                                    uint64_t                 now_ms,
+                                    bool                    *out_connected,
+                                    bool                    *out_is_rx_only);
 
 /* ---- 10-bit 256-entry Gamma LUT encoder ---- */
 typedef struct {

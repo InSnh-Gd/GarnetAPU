@@ -35,8 +35,9 @@ static_assert(offsetof(IofbIcmRegisterInput, aux) == 0x08u, "aux +0x08");
 static_assert(offsetof(IofbIcmRegisterInput, callback) == 0x10u, "callback +0x10");
 static_assert(offsetof(IofbIcmRegisterInput, context) == 0x18u, "context +0x18");
 
-// Mode 3 DCN hardware VBL callback signature.
+// Mode 3 DCN hardware VBL & HPD callback signatures.
 using VblCb = void (*)(uint32_t headIdx, void *ctx);
+using HpdCb = void (*)(uint32_t hpdIdx, bool isRxPulse, void *ctx);
 
 // Initialize locks and evaluate -gapunoih kill-switch. Safe to call multiple times.
 bool init();
@@ -62,6 +63,10 @@ TtlIcmCallbacks *getIcmCallbacks(GapuDeviceRecord *rec = nullptr);
 // Track 3 Mode 3 DCN hardware VBL listener registration (headIdx 0..3).
 bool registerVblListener(uint32_t headIdx, VblCb cb, void *ctx);
 void unregisterVblListener(uint32_t headIdx);
+
+// Track 3 Mode 3 DCN hardware HPD listener registration (hpdIdx 0..5).
+bool registerHpdListener(uint32_t hpdIdx, HpdCb cb, void *ctx);
+void unregisterHpdListener(uint32_t hpdIdx);
 
 } // namespace GapuIh52Icm
 

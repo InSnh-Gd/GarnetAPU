@@ -39,6 +39,9 @@ IOService *createFramebufferForHead(AMDGarnetAPUBootDisplayController *controlle
 // Forward a Mode 3 hardware VBL interrupt to the registered framebuffer head.
 void deliverHwVbl(uint32_t headIndex, void *fbSelf);
 
+// Forward a Mode 3 hardware HPD connect/disconnect event to the registered framebuffer head.
+void deliverHwHpd(uint32_t headIndex, bool connected, void *fbSelf);
+
 } // namespace GapuFbLateBind
 
 #endif // GARNETAPU_DISPLAY_FB_LATEBIND_HPP

@@ -7,15 +7,23 @@
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <string.h>
 
 namespace {
 
 constexpr uint32_t kRegGcMcVmFbLocationBase = 0x16FCu; // GC BASE_IDX 0
+constexpr uint32_t kRegMmIndexByte          = 0x0000u;
+constexpr uint32_t kRegMmDataByte           = 0x0004u;
+constexpr uint32_t kRegMmIndexHiByte        = 0x0018u;
+constexpr uint32_t kMmIndexVramMask         = 0x80000000u;
 constexpr uint32_t kAuxMaxPayload           = 16u;
 constexpr uint32_t kAuxPollIters            = 2000u;
 constexpr uint32_t kI2cPollIters            = 2000u;
 constexpr uint32_t kOtgDisablePollIters     = 500u;
+constexpr uint32_t kDmcubPollIters          = 500u; // 500 * 100 us = 50 ms bounded cap
+constexpr uint32_t kDmcubPollDelayUs        = 100u;
 constexpr uint32_t kDefaultPwmFreqHz        = 1000u;
 
 struct DcnSavedHeadRegs {
@@ -47,18 +55,25 @@ struct DcnHeadRuntime {
     uint32_t                otgIndex;
     uint32_t                hubpIndex;
     uint32_t                auxIndex;
+    uint32_t                hpdIndex;
     bool                    isEdp;
     bool                    hwVblRegistered;
     bool                    hwVblEnabled;
+    bool                    hwHpdRegistered;
+    bool                    hwHpdEnabled;
     bool                    hasPendingFlip;
-    uint8_t                 dmcubSeq;
     uint8_t                 gammaBank;
     GapuDeviceRecord       *rec;
+    GapuDisplayHead        *headPtr;
     gapu_dcn_timing_t       otgTiming;
     gapu_dcn_edid_info_t    edidInfo;
     gapu_dcn_hubp_surface_t pendingFlip;
     GapuDcn31::FbVblSinkFn  vblSink;
     void                   *vblSinkCtx;
+    GapuDcn31::FbHpdSinkFn  hpdSink;
+    void                   *hpdSinkCtx;
+    thread_call_t           hpdDebounceCall;
+    gapu_dcn_hpd_debounce_t hpdDebounce;
     DcnSavedHeadRegs        savedRegs;
 };
 
@@ -66,10 +81,13 @@ IOLock                     *gDcnLock       = nullptr;
 IOSimpleLock               *gVblSpinLock   = nullptr;
 GapuDcn31::VblRegisterFn    gVblRegFn      = nullptr;
 GapuDcn31::VblUnregisterFn  gVblUnregFn    = nullptr;
+GapuDcn31::HpdRegisterFn    gHpdRegFn      = nullptr;
+GapuDcn31::HpdUnregisterFn  gHpdUnregFn    = nullptr;
 GapuDcn31::UmaValidatorFn   gUmaValidator  = nullptr;
 
 DcnHeadRuntime              gHeads[GAPU_DCN_MAX_HEADS] {};
 gapu_dcn_gamma_lut_t        gGammaScratch {};
+gapu_dcn_edid_info_t        gHpdEdidScratch {};
 
 void ensureLocks() {
     if (__atomic_load_n(&gDcnLock, __ATOMIC_ACQUIRE) == nullptr) {
@@ -185,46 +203,204 @@ bool programDppScalerLocked(GapuDeviceRecord            &rec,
     return ok;
 }
 
-void notifyDmcubClockAndTiming(GapuDeviceRecord            &rec,
-                               uint32_t                     otgIdx,
-                               const gapu_dcn_timing_t     &timing,
-                               uint8_t                      bpc,
-                               uint8_t                      encoderMode,
-                               uint8_t                     &seqNum) {
-    gapu_dmcub_cmd_t pclkCmd {};
-    gapu_dmcub_cmd_t crtcCmd {};
+uint64_t getNowMs() {
+    uint64_t nowAbs = 0ULL;
+    uint64_t nowNs  = 0ULL;
+    clock_get_uptime(&nowAbs);
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    return nowNs / 1000000ULL;
+}
+
+uint64_t resolveRealUmaBytes(const GapuDeviceRecord &rec) {
+    uint64_t bytes = rec.configMemsizeMB
+        ? (static_cast<uint64_t>(rec.configMemsizeMB) << 20)
+        : rec.bar0Size;
+    if (bytes == 0ULL) {
+        bytes = 512ULL * 1024ULL * 1024ULL;
+    }
+    return bytes;
+}
+
+bool writeVramViaMmIndex(GapuDeviceRecord &rec,
+                         uint64_t          vramByteAddr,
+                         const uint8_t    *src,
+                         size_t            len) {
+    if (!src || (len & 3u) != 0u || (vramByteAddr & 3u) != 0u ||
+        !GapuPciOwner::ensureMmioMapped(rec)) {
+        return false;
+    }
+
+    uint32_t savedIdx = 0u, savedHi = 0u;
+    (void)GapuPciOwner::readMmio32(rec, kRegMmIndexByte, &savedIdx);
+    (void)GapuPciOwner::readMmio32(rec, kRegMmIndexHiByte, &savedHi);
+
+    uint32_t lastHi = 0xFFFFFFFFu;
+    const size_t dwords = len / 4u;
+    bool ok = true;
+    for (size_t i = 0u; i < dwords; ++i) {
+        const uint64_t pos = vramByteAddr + (static_cast<uint64_t>(i) * 4u);
+        const uint32_t lo  = static_cast<uint32_t>(pos & 0x7FFFFFFFu) | kMmIndexVramMask;
+        const uint32_t hi  = static_cast<uint32_t>(pos >> 31);
+        uint32_t val = 0u;
+        memcpy(&val, src + (i * 4u), sizeof(val));
+
+        if (hi != lastHi) {
+            if (!GapuPciOwner::writeMmio32(rec, kRegMmIndexHiByte, hi)) {
+                ok = false;
+                break;
+            }
+            lastHi = hi;
+        }
+        if (!GapuPciOwner::writeMmio32(rec, kRegMmIndexByte, lo) ||
+            !GapuPciOwner::writeMmio32(rec, kRegMmDataByte, val)) {
+            ok = false;
+            break;
+        }
+    }
+
+    (void)GapuPciOwner::writeMmio32(rec, kRegMmIndexHiByte, savedHi);
+    (void)GapuPciOwner::writeMmio32(rec, kRegMmIndexByte, savedIdx);
+    __asm__ volatile("mfence" ::: "memory");
+    return ok;
+}
+
+bool writeVramBytes(GapuDeviceRecord &rec,
+                    uint64_t          umaBase,
+                    uint64_t          mcAddr,
+                    const void       *src,
+                    size_t            len) {
+    if (!src || len == 0u || (len & 3u) != 0u || mcAddr < umaBase) {
+        return false;
+    }
+    const uint64_t vramOff = mcAddr - umaBase;
+    const auto *bytes = static_cast<const uint8_t *>(src);
+
+    // Prefer direct BAR0 sub-mapping when target lies within PCI BAR0 aperture.
+    if (rec.pci) {
+        if (IODeviceMemory *bar0 = rec.pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
+            const uint64_t bar0Len = static_cast<uint64_t>(bar0->getLength());
+            if (vramOff <= bar0Len && static_cast<uint64_t>(len) <= bar0Len - vramOff) {
+                if (IOMemoryMap *map = bar0->createMappingInTask(
+                        kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, vramOff, len)) {
+                    auto *dst32 = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+                    const size_t dwords = len / 4u;
+                    for (size_t i = 0u; i < dwords; ++i) {
+                        uint32_t dw = 0u;
+                        memcpy(&dw, bytes + (i * 4u), sizeof(dw));
+                        dst32[i] = dw;
+                    }
+                    __asm__ volatile("sfence" ::: "memory");
+                    map->release();
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Fallback: MM_INDEX/MM_DATA indirect VRAM write (handles UMA beyond BAR0 aperture).
+    return writeVramViaMmIndex(rec, vramOff, bytes, len);
+}
+
+bool probeDmcubInbox1(GapuDeviceRecord         &rec,
+                      uint64_t                 *outUmaBase,
+                      gapu_dmcub_inbox1_info_t *outInfo) {
+    if (!outInfo) {
+        return false;
+    }
+
+    gapu_dmcub_hw_state_t hw {};
+    if (!GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_CNTL, &hw.cntl) ||
+        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_CNTL2, &hw.cntl2) ||
+        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_SCRATCH0, &hw.scratch0) ||
+        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_BASE, &hw.inbox1_base) ||
+        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_SIZE, &hw.inbox1_size) ||
+        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_WPTR, &hw.inbox1_wptr) ||
+        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_RPTR, &hw.inbox1_rptr)) {
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < GAPU_DCN_DMCUB_CW_COUNT; ++i) {
+        (void)GapuDcn31::readReg(rec, gapu_dcn_dmcub_cw_base_reg(i), &hw.cw[i].base_address);
+        (void)GapuDcn31::readReg(rec, gapu_dcn_dmcub_cw_top_reg(i), &hw.cw[i].top_address);
+        (void)GapuDcn31::readReg(rec, gapu_dcn_dmcub_cw_offset_reg(i), &hw.cw[i].offset_lo);
+        (void)GapuDcn31::readReg(rec, gapu_dcn_dmcub_cw_offset_hi_reg(i), &hw.cw[i].offset_hi);
+    }
+    (void)GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_REGION4_TOP_ADDRESS, &hw.region4_top);
+    (void)GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_REGION4_OFFSET, &hw.region4_off_lo);
+    (void)GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_REGION4_OFFSET_HIGH, &hw.region4_off_hi);
+
+    const uint64_t umaBase      = readUmaBase(rec);
+    const uint64_t realUmaBytes = resolveRealUmaBytes(rec);
+    if (outUmaBase) {
+        *outUmaBase = umaBase;
+    }
+
+    return gapu_dcn_dmcub_validate_inbox1(&hw, umaBase, realUmaBytes, outInfo);
+}
+
+void writeDmcubScratchMetadata(GapuDeviceRecord        &rec,
+                               uint32_t                 otgIdx,
+                               const gapu_dcn_timing_t &timing,
+                               uint8_t                  bpc,
+                               uint8_t                  encModeLegacy) {
     gapu_atombios_crtc_params_t atomParams {};
-    if (!gapu_dcn_build_dmcub_pclk_cmd(static_cast<uint8_t>(otgIdx),
-                                       timing.pixel_clock_khz, bpc, encoderMode,
-                                       ++seqNum, &pclkCmd) ||
-        !gapu_dcn_build_dmcub_crtc_cmd(static_cast<uint8_t>(otgIdx),
-                                       &timing, ++seqNum, &crtcCmd) ||
-        !gapu_dcn_build_atombios_crtc_params(static_cast<uint8_t>(otgIdx),
-                                             &timing, bpc, encoderMode, &atomParams)) {
+    if (!gapu_dcn_build_atombios_crtc_params(static_cast<uint8_t>(otgIdx),
+                                             &timing, bpc, encModeLegacy, &atomParams)) {
         return;
     }
-
-    uint32_t cntl = 0u, cntl2 = 0u;
-    if (!GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_CNTL, &cntl) ||
-        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_CNTL2, &cntl2)) {
-        return;
-    }
-    if ((cntl & GAPU_DCN_DMCUB_CNTL_ENABLE_MASK) == 0u ||
-        (cntl2 & GAPU_DCN_DMCUB_CNTL2_SOFT_RESET_MASK) != 0u) {
-        return;
-    }
-
-    // Publish AtomBIOS-compatible pixel-clock & CRTC metadata into DMCUB scratch mailbox
-    // so running GOP DMCUB firmware tracks the updated pixel clock without touching unmapped ring RAM.
-    uint32_t rptr = 0u, wptr = 0u;
-    (void)GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_RPTR, &rptr);
-    (void)GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_WPTR, &wptr);
     (void)GapuDcn31::writeReg(rec, GAPU_DCN_REG_DMCUB_SCRATCH0, atomParams.pixel_clock_10khz);
     (void)GapuDcn31::writeReg(rec, GAPU_DCN_REG_DMCUB_SCRATCH1,
                               (static_cast<uint32_t>(atomParams.h_total) << 16) |
                               static_cast<uint32_t>(atomParams.v_total));
-    SYSLOG("gapu", "[dcn31] DMCUB/AtomBIOS pclk=%u0kHz otg=%u inbox(r=%u,w=%u) cmdSeq=%u",
-           atomParams.pixel_clock_10khz, otgIdx, rptr, wptr, seqNum);
+}
+
+bool submitDmcubInbox1Cmd(GapuDeviceRecord               &rec,
+                          uint64_t                        umaBase,
+                          const gapu_dmcub_inbox1_info_t &info,
+                          const gapu_dmcub_cmd_t         &cmd) {
+    if (!info.valid || info.inbox1_size < GAPU_DMUB_CMD_SIZE_BYTES) {
+        return false;
+    }
+
+    // Re-read live WPTR/RPTR immediately before writing the slot.
+    uint32_t wptr = 0u, rptr = 0u;
+    if (!GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_WPTR, &wptr) ||
+        !GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_RPTR, &rptr)) {
+        return false;
+    }
+    if (wptr >= info.inbox1_size || (wptr & (GAPU_DMUB_CMD_SIZE_BYTES - 1u)) != 0u ||
+        rptr >= info.inbox1_size || (rptr & (GAPU_DMUB_CMD_SIZE_BYTES - 1u)) != 0u) {
+        return false;
+    }
+
+    const uint32_t nextWptr = gapu_dcn_dmcub_next_wptr(wptr, info.inbox1_size);
+    if (nextWptr == rptr) {
+        return false; // Inbox1 ring full
+    }
+
+    const uint64_t slotMc = info.inbox1_mc_base + static_cast<uint64_t>(wptr);
+    if (!writeVramBytes(rec, umaBase, slotMc, cmd.bytes, sizeof(cmd.bytes))) {
+        return false;
+    }
+
+    __asm__ volatile("mfence" ::: "memory");
+    if (!GapuDcn31::writeReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_WPTR, nextWptr)) {
+        return false;
+    }
+
+    // Bounded poll (<= 50 ms) for GOP DMCUB to consume the 64-byte packet.
+    for (uint32_t iter = 0u; iter < kDmcubPollIters; ++iter) {
+        uint32_t curRptr = 0u;
+        if (!GapuDcn31::readReg(rec, GAPU_DCN_REG_DMCUB_INBOX1_RPTR, &curRptr) ||
+            curRptr == 0xFFFFFFFFu) {
+            return false;
+        }
+        if (curRptr == nextWptr) {
+            return true;
+        }
+        IODelay(kDmcubPollDelayUs);
+    }
+    return false;
 }
 
 bool edidExtChecksumOk(const uint8_t blk[128]) {
@@ -304,6 +480,111 @@ void vblAdapterCallback(uint32_t headIdx, void * /*ctx*/) {
     GapuDcn31::onHwVblInterrupt(headIdx);
 }
 
+void hpdAdapterCallback(uint32_t hpdIdx, bool isRxPulse, void * /*ctx*/) {
+    GapuDcn31::onHwHpdInterrupt(hpdIdx, isRxPulse);
+}
+
+// Deferred HPD debounce worker (runs on kernel thread_call, never on IH 5.2 ISR/filter).
+void hpdDebounceWork(thread_call_param_t param0, thread_call_param_t /*param1*/) {
+    const uint32_t headIdx = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param0));
+    if (headIdx >= GAPU_DCN_MAX_HEADS || !gDcnLock || !gVblSpinLock) {
+        return;
+    }
+
+    IOLockLock(gDcnLock);
+    DcnHeadRuntime &rt = gHeads[headIdx];
+    if (!rt.active || !rt.hwHpdEnabled || !rt.rec) {
+        IOLockUnlock(gDcnLock);
+        return;
+    }
+
+    GapuDeviceRecord *rec = rt.rec;
+    uint32_t rawStatus = 0u;
+    gapu_dcn_hpd_status_t st {};
+    if (!GapuDcn31::readReg(*rec, gapu_dcn_hpd_reg(rt.hpdIndex), &rawStatus) ||
+        !gapu_dcn_hpd_parse_status(rawStatus, &st)) {
+        IOLockUnlock(gDcnLock);
+        return;
+    }
+
+    // Re-sync interrupt polarity to opposite edge of freshly sampled HPD sense.
+    uint32_t curCtrl = 0u;
+    if (GapuDcn31::readReg(*rec, gapu_dcn_hpd_ctrl_reg(rt.hpdIndex), &curCtrl)) {
+        uint32_t nextCtrl = gapu_dcn_hpd_ack_control_value(
+            curCtrl, st.int_pending, st.rx_pending, st.connected);
+        (void)GapuDcn31::writeReg(*rec, gapu_dcn_hpd_ctrl_reg(rt.hpdIndex), nextCtrl);
+    }
+
+    const uint64_t nowMs = getNowMs();
+    bool finalConnected = false;
+    bool isRxOnly       = false;
+    bool deliver        = false;
+
+    IOSimpleLockLock(gVblSpinLock);
+    deliver = gapu_dcn_hpd_debounce_complete(&rt.hpdDebounce, st.connected, nowMs,
+                                             &finalConnected, &isRxOnly);
+    IOSimpleLockUnlock(gVblSpinLock);
+
+    if (!deliver) {
+        IOLockUnlock(gDcnLock);
+        return;
+    }
+
+    // On connect (or DP short-pulse while connected), re-read EDID via AUX/DDC I2C.
+    if (finalConnected) {
+        uint8_t rawEdid[256] {};
+        uint32_t edidBlocks = 0u;
+        bool viaAux = false;
+        if (GapuDcn31::readEdidRaw(*rec, rt.auxIndex, rawEdid, &edidBlocks, &viaAux) &&
+            gapu_dcn_parse_edid(rawEdid, edidBlocks * 128u, &gHpdEdidScratch) &&
+            gHpdEdidScratch.mode_count > 0u) {
+            rt.edidInfo = gHpdEdidScratch;
+            if (rt.headPtr) {
+                const gapu_dcn_mode_entry_t &native = rt.edidInfo.modes[0];
+                rt.headPtr->online          = true;
+                rt.headPtr->nativeWidth     = native.timing.h_active;
+                rt.headPtr->nativeHeight    = native.timing.v_active;
+                rt.headPtr->nativeRefreshHz = native.timing.refresh_hz;
+                rt.headPtr->pixelClockKhz   = native.timing.pixel_clock_khz;
+                rt.headPtr->imageWidthMm    = rt.edidInfo.image_width_mm ? rt.edidInfo.image_width_mm : 600u;
+                rt.headPtr->imageHeightMm   = rt.edidInfo.image_height_mm ? rt.edidInfo.image_height_mm : 340u;
+                rt.headPtr->bpc             = rt.edidInfo.bpc ? rt.edidInfo.bpc : 8u;
+                rt.headPtr->maxFrlRate      = rt.edidInfo.max_frl_rate;
+                rt.headPtr->audioCapable    = (rt.edidInfo.sad_count > 0u);
+                rt.headPtr->edidBlockCount  = edidBlocks;
+                memcpy(rt.headPtr->edid, rawEdid, GAPU_EDID_BLOCK_SIZE);
+                if (edidBlocks >= 2u) {
+                    memcpy(rt.headPtr->edidExt, rawEdid + GAPU_EDID_BLOCK_SIZE, GAPU_EDID_BLOCK_SIZE);
+                }
+                if (GapuDcn31Adv::isEnabled() && rt.headPtr->audioCapable) {
+                    (void)GapuDcn31Adv::programHdauEld(*rec, headIdx, *rt.headPtr, rt.edidInfo);
+                }
+            }
+        } else if (rt.headPtr) {
+            rt.headPtr->online = true;
+        }
+    } else if (rt.headPtr) {
+        rt.headPtr->online = false;
+    }
+
+    GapuDcn31::FbHpdSinkFn sink = nullptr;
+    void *sinkCtx = nullptr;
+    IOSimpleLockLock(gVblSpinLock);
+    sink    = rt.hpdSink;
+    sinkCtx = rt.hpdSinkCtx;
+    IOSimpleLockUnlock(gVblSpinLock);
+
+    SYSLOG("gapu", "[dcn31] head%u HPD debounced connected=%d rxOnly=%d modes=%u",
+           headIdx, finalConnected ? 1 : 0, isRxOnly ? 1 : 0, rt.edidInfo.mode_count);
+
+    IOLockUnlock(gDcnLock);
+
+    // Invoke WindowServer connectSlot callback outside all locks.
+    if (sink) {
+        sink(headIdx, finalConnected, sinkCtx);
+    }
+}
+
 } // namespace
 
 namespace GapuDcn31 {
@@ -311,6 +592,11 @@ namespace GapuDcn31 {
 void setVblRegistrar(VblRegisterFn regFn, VblUnregisterFn unregFn) {
     __atomic_store_n(&gVblRegFn, regFn, __ATOMIC_RELEASE);
     __atomic_store_n(&gVblUnregFn, unregFn, __ATOMIC_RELEASE);
+}
+
+void setHpdRegistrar(HpdRegisterFn regFn, HpdUnregisterFn unregFn) {
+    __atomic_store_n(&gHpdRegFn, regFn, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHpdUnregFn, unregFn, __ATOMIC_RELEASE);
 }
 
 void setUmaValidator(UmaValidatorFn fn) {
@@ -329,6 +615,23 @@ void setFbVblSink(uint32_t headIdx, FbVblSinkFn fn, void *ctx) {
     gHeads[headIdx].vblSink    = fn;
     gHeads[headIdx].vblSinkCtx = ctx;
     IOSimpleLockUnlock(gVblSpinLock);
+}
+
+void setFbHpdSink(uint32_t headIdx, GapuDisplayHead *headPtr, FbHpdSinkFn fn, void *ctx) {
+    if (headIdx >= GAPU_DCN_MAX_HEADS) {
+        return;
+    }
+    ensureLocks();
+    if (!gDcnLock || !gVblSpinLock) {
+        return;
+    }
+    IOLockLock(gDcnLock);
+    gHeads[headIdx].headPtr = headPtr;
+    IOSimpleLockLock(gVblSpinLock);
+    gHeads[headIdx].hpdSink    = fn;
+    gHeads[headIdx].hpdSinkCtx = ctx;
+    IOSimpleLockUnlock(gVblSpinLock);
+    IOLockUnlock(gDcnLock);
 }
 
 bool readReg(GapuDeviceRecord &rec, uint32_t dwordOff, uint32_t *outVal) {
@@ -606,6 +909,7 @@ bool probeHeads(GapuDeviceRecord &rec,
         rt.otgIndex  = pipe;
         rt.hubpIndex = pipe;
         rt.auxIndex  = pipe;
+        rt.hpdIndex  = pipe;
         rt.rec       = &rec;
 
         bool parsed = false;
@@ -834,7 +1138,7 @@ IOReturn setDisplayMode(GapuDeviceRecord            &rec,
                headIdx, mode.timing.h_active, mode.timing.v_active, mode.timing.refresh_hz,
                rt.otgTiming.h_active, rt.otgTiming.v_active, rt.otgTiming.refresh_hz);
     } else {
-        // Full CRTC re-timing: OTG timing registers + DMCUB/AtomBIOS pixel clock & CRTC programming.
+        // Full CRTC re-timing: validate GOP DMCUB Inbox1 readiness BEFORE disabling OTG!
         gapu_dcn_otg_regs_t otgRegs {};
         gapu_dcn_dpp_scaler_t bypassScl {};
         if (!gapu_dcn_calc_otg_timing(&mode.timing, &otgRegs) ||
@@ -845,50 +1149,95 @@ IOReturn setDisplayMode(GapuDeviceRecord            &rec,
             return kIOReturnUnsupportedMode;
         }
 
-        const uint32_t rCtrl = gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_CONTROL);
-        uint32_t ctrl = 0u;
-        (void)readReg(rec, rCtrl, &ctrl);
+        const uint8_t bpcVal        = (head.bpc == 10u || head.bpc == 12u) ? head.bpc : 8u;
+        const uint8_t encModeLegacy = head.isEdp ? 2u : (head.portType == kGapuPortHDMI ? 1u : 0u);
+        const uint8_t atomEncMode   = (head.portType == kGapuPortHDMI)
+            ? GAPU_ATOM_ENCODER_MODE_HDMI
+            : GAPU_ATOM_ENCODER_MODE_DP;
 
-        (void)writeReg(rec, rLock, GAPU_DCN_OTG_MASTER_UPDATE_LOCK_MASK);
-        // Cleanly disable OTG before reprogramming CRTC timing.
-        (void)writeReg(rec, rCtrl, ctrl & ~GAPU_DCN_OTG_CONTROL_MASTER_EN_MASK);
-        for (uint32_t iter = 0u; iter < kOtgDisablePollIters; ++iter) {
-            uint32_t cur = 0u;
-            if (!readReg(rec, rCtrl, &cur) ||
-                (cur & GAPU_DCN_OTG_CONTROL_CUR_MASTER_EN_MASK) == 0u) {
-                break;
+        gapu_dmcub_cmd_t pclkCmd {};
+        const bool pclkCmdBuilt = gapu_dcn_build_dmcub_pclk_cmd(
+            static_cast<uint8_t>(otg),
+            static_cast<uint8_t>(otg),
+            static_cast<uint8_t>(otg),
+            atomEncMode,
+            mode.timing.pixel_clock_khz,
+            bpcVal,
+            0u,
+            &pclkCmd);
+
+        uint64_t umaBase = 0ULL;
+        gapu_dmcub_inbox1_info_t inboxInfo {};
+        const bool inboxReady = pclkCmdBuilt && probeDmcubInbox1(rec, &umaBase, &inboxInfo);
+
+        if (!inboxReady) {
+            // CRITICAL PRE-OTG FALLBACK: GOP DMCUB Inbox1 is inactive or unmapped.
+            // Do NOT disable/blank live OTG; publish scratch metadata and fall back to HUBP/DPP scaling.
+            writeDmcubScratchMetadata(rec, otg, mode.timing, bpcVal, encModeLegacy);
+
+            gapu_dcn_dpp_scaler_t fbScl {};
+            if (!gapu_dcn_calc_dpp_scaler(mode.timing.h_active, mode.timing.v_active,
+                                          rt.otgTiming.h_active, rt.otgTiming.v_active,
+                                          true, &fbScl)) {
+                IOLockUnlock(gDcnLock);
+                return kIOReturnUnsupportedMode;
             }
-            IODelay(50);
+            (void)writeReg(rec, rLock, GAPU_DCN_OTG_MASTER_UPDATE_LOCK_MASK);
+            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_SURFACE_PITCH), pitchReg);
+            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_START), 0u);
+            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_DIM),
+                           (mode.timing.h_active & 0x3FFFu) | ((mode.timing.v_active & 0x3FFFu) << 16));
+            (void)programDppScalerLocked(rec, hubp, fbScl);
+            (void)writeReg(rec, rLock, 0u);
+            SYSLOG("gapu", "[dcn31] head%u DMCUB Inbox1 inactive — kept live %ux%u@%uHz OTG and fell back to HUBP/DPP scaling",
+                   headIdx, rt.otgTiming.h_active, rt.otgTiming.v_active, rt.otgTiming.refresh_hz);
+        } else {
+            const uint32_t rCtrl = gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_CONTROL);
+            uint32_t ctrl = 0u;
+            (void)readReg(rec, rCtrl, &ctrl);
+
+            (void)writeReg(rec, rLock, GAPU_DCN_OTG_MASTER_UPDATE_LOCK_MASK);
+            // Cleanly disable OTG only after GOP DMCUB Inbox1 readiness is verified.
+            (void)writeReg(rec, rCtrl, ctrl & ~GAPU_DCN_OTG_CONTROL_MASTER_EN_MASK);
+            for (uint32_t iter = 0u; iter < kOtgDisablePollIters; ++iter) {
+                uint32_t cur = 0u;
+                if (!readReg(rec, rCtrl, &cur) ||
+                    (cur & GAPU_DCN_OTG_CONTROL_CUR_MASTER_EN_MASK) == 0u) {
+                    break;
+                }
+                IODelay(50);
+            }
+
+            const bool dmubOk = submitDmcubInbox1Cmd(rec, umaBase, inboxInfo, pclkCmd);
+            writeDmcubScratchMetadata(rec, otg, mode.timing, bpcVal, encModeLegacy);
+
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_TOTAL), otgRegs.h_total_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_BLANK_START_END), otgRegs.h_blank_start_end_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A), otgRegs.h_sync_a_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A_CNTL), otgRegs.h_sync_a_cntl_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_TOTAL), otgRegs.v_total_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_BLANK_START_END), otgRegs.v_blank_start_end_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A), otgRegs.v_sync_a_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A_CNTL), otgRegs.v_sync_a_cntl_reg);
+            (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_INT0_POSITION), otgRegs.v_int0_pos_reg);
+
+            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_SURFACE_PITCH), pitchReg);
+            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_START), 0u);
+            (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_DIM),
+                           (mode.timing.h_active & 0x3FFFu) | ((mode.timing.v_active & 0x3FFFu) << 16));
+            (void)programDppScalerLocked(rec, hubp, bypassScl);
+
+            // Re-enable OTG and release master update lock.
+            (void)writeReg(rec, rCtrl, ctrl | GAPU_DCN_OTG_CONTROL_MASTER_EN_MASK);
+            (void)writeReg(rec, rLock, 0u);
+            rt.otgTiming = mode.timing;
+
+            SYSLOG("gapu", "[dcn31] head%u full CRTC modeset %ux%u@%uHz pclk=%ukHz dmub_inbox1=%d(cw=%u mc=0x%llx)",
+                   headIdx, mode.timing.h_active, mode.timing.v_active,
+                   mode.timing.refresh_hz, mode.timing.pixel_clock_khz,
+                   dmubOk ? 1 : 0, inboxInfo.cw_index,
+                   static_cast<unsigned long long>(inboxInfo.inbox1_mc_base));
         }
-
-        const uint8_t encMode = head.isEdp ? 2u : (head.portType == kGapuPortHDMI ? 1u : 0u);
-        notifyDmcubClockAndTiming(rec, otg, mode.timing, head.bpc ? head.bpc : 8u,
-                                  encMode, rt.dmcubSeq);
-
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_TOTAL), otgRegs.h_total_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_BLANK_START_END), otgRegs.h_blank_start_end_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A), otgRegs.h_sync_a_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_H_SYNC_A_CNTL), otgRegs.h_sync_a_cntl_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_TOTAL), otgRegs.v_total_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_BLANK_START_END), otgRegs.v_blank_start_end_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A), otgRegs.v_sync_a_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_SYNC_A_CNTL), otgRegs.v_sync_a_cntl_reg);
-        (void)writeReg(rec, gapu_dcn_otg_reg(otg, GAPU_DCN_REG_OTG0_V_INT0_POSITION), otgRegs.v_int0_pos_reg);
-
-        (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_SURFACE_PITCH), pitchReg);
-        (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_START), 0u);
-        (void)writeReg(rec, gapu_dcn_hubp_reg(hubp, GAPU_DCN_REG_HUBP0_PRI_VIEWPORT_DIM),
-                       (mode.timing.h_active & 0x3FFFu) | ((mode.timing.v_active & 0x3FFFu) << 16));
-        (void)programDppScalerLocked(rec, hubp, bypassScl);
-
-        // Re-enable OTG and release master update lock.
-        (void)writeReg(rec, rCtrl, ctrl | GAPU_DCN_OTG_CONTROL_MASTER_EN_MASK);
-        (void)writeReg(rec, rLock, 0u);
-        rt.otgTiming = mode.timing;
-
-        SYSLOG("gapu", "[dcn31] head%u full CRTC modeset %ux%u@%uHz pclk=%ukHz",
-               headIdx, mode.timing.h_active, mode.timing.v_active,
-               mode.timing.refresh_hz, mode.timing.pixel_clock_khz);
     }
 
     head.currentModeId = mode.mode_id;
@@ -1116,6 +1465,190 @@ void onHwVblInterrupt(uint32_t headOrOtg) {
     }
 }
 
+bool enableHwHpd(GapuDeviceRecord &rec, uint32_t headIdx, bool enable) {
+    // Strictly boot-probed physical heads only (never arm HPD when headCount == 0).
+    if (headIdx >= GAPU_DCN_MAX_HEADS || !gHeads[headIdx].active) {
+        return false;
+    }
+    if (checkKernelArgument("-gapunoih")) {
+        return false;
+    }
+
+    auto regFn   = __atomic_load_n(&gHpdRegFn, __ATOMIC_ACQUIRE);
+    auto unregFn = __atomic_load_n(&gHpdUnregFn, __ATOMIC_ACQUIRE);
+    if (!regFn || !unregFn) {
+        return false;
+    }
+
+    ensureLocks();
+    if (!gDcnLock || !gVblSpinLock) {
+        return false;
+    }
+
+    thread_call_t callToCancel = nullptr;
+    IOLockLock(gDcnLock);
+    DcnHeadRuntime &rt = gHeads[headIdx];
+    if (!rt.active || rt.rec != &rec) {
+        IOLockUnlock(gDcnLock);
+        return false;
+    }
+
+    const uint32_t hpd = rt.hpdIndex;
+    const uint32_t rStatus = gapu_dcn_hpd_reg(hpd);
+    const uint32_t rCtrl   = gapu_dcn_hpd_ctrl_reg(hpd);
+
+    if (enable) {
+        if (!rt.hpdDebounceCall) {
+            thread_call_t freshCall = thread_call_allocate(
+                &hpdDebounceWork,
+                reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(headIdx)));
+            if (!freshCall) {
+                IOLockUnlock(gDcnLock);
+                return false;
+            }
+            IOSimpleLockLock(gVblSpinLock);
+            rt.hpdDebounceCall = freshCall;
+            IOSimpleLockUnlock(gVblSpinLock);
+        }
+
+        uint32_t rawSt = 0u;
+        gapu_dcn_hpd_status_t parsed {};
+        bool initConn = true;
+        if (readReg(rec, rStatus, &rawSt) && gapu_dcn_hpd_parse_status(rawSt, &parsed)) {
+            initConn = parsed.connected;
+        }
+
+        IOSimpleLockLock(gVblSpinLock);
+        gapu_dcn_hpd_debounce_init(&rt.hpdDebounce, initConn, GAPU_DCN_HPD_DEBOUNCE_MS_DEFAULT);
+        IOSimpleLockUnlock(gVblSpinLock);
+
+        if (!rt.hwHpdRegistered) {
+            if (!regFn(hpd, &hpdAdapterCallback, nullptr)) {
+                IOLockUnlock(gDcnLock);
+                return false;
+            }
+            rt.hwHpdRegistered = true;
+        }
+
+        // Route this HPD pin's plug/unplug and RX IRQs to Host IH (0), not DMCUB (1).
+        uint32_t dest = 0u;
+        if (readReg(rec, GAPU_DCN_REG_HPD_INTERRUPT_DEST, &dest) && dest != 0xFFFFFFFFu) {
+            const uint32_t pinMask = (1u << hpd) | (1u << (8u + hpd));
+            if ((dest & pinMask) != 0u) {
+                (void)writeReg(rec, GAPU_DCN_REG_HPD_INTERRUPT_DEST, dest & ~pinMask);
+            }
+        }
+
+        // Ensure HPD pin circuitry is enabled and arm opposite edge polarity + IRQ enable.
+        uint32_t pinCtrl = 0u;
+        if (readReg(rec, gapu_dcn_hpd_pin_ctrl_reg(hpd), &pinCtrl) && pinCtrl != 0xFFFFFFFFu) {
+            if ((pinCtrl & GAPU_DCN_HPD_CONTROL_EN_MASK) == 0u) {
+                (void)writeReg(rec, gapu_dcn_hpd_pin_ctrl_reg(hpd), pinCtrl | GAPU_DCN_HPD_CONTROL_EN_MASK);
+            }
+        }
+        uint32_t curCtrl = 0u;
+        (void)readReg(rec, rCtrl, &curCtrl);
+        uint32_t armedCtrl = gapu_dcn_hpd_ack_control_value(curCtrl, true, true, initConn) |
+                             GAPU_DCN_HPD_INT_EN_MASK;
+        if (!rt.edidInfo.is_hdmi) {
+            armedCtrl |= GAPU_DCN_HPD_RX_INT_EN_MASK;
+        }
+        (void)writeReg(rec, rCtrl, armedCtrl);
+        IOSimpleLockLock(gVblSpinLock);
+        rt.hwHpdEnabled = true;
+        IOSimpleLockUnlock(gVblSpinLock);
+
+        SYSLOG("gapu", "[dcn31] head%u HW HPD armed (pin=%u initConn=%d)",
+               headIdx, hpd, initConn ? 1 : 0);
+    } else {
+        uint32_t curCtrl = 0u;
+        if (readReg(rec, rCtrl, &curCtrl) && curCtrl != 0xFFFFFFFFu) {
+            uint32_t disCtrl = (curCtrl & ~(GAPU_DCN_HPD_INT_EN_MASK | GAPU_DCN_HPD_RX_INT_EN_MASK)) |
+                               GAPU_DCN_HPD_INT_ACK_MASK | GAPU_DCN_HPD_RX_INT_ACK_MASK;
+            (void)writeReg(rec, rCtrl, disCtrl);
+        }
+        IOSimpleLockLock(gVblSpinLock);
+        rt.hwHpdEnabled = false;
+        IOSimpleLockUnlock(gVblSpinLock);
+        if (rt.hwHpdRegistered) {
+            unregFn(hpd);
+            rt.hwHpdRegistered = false;
+        }
+        callToCancel = rt.hpdDebounceCall;
+    }
+
+    const bool live = rt.hwHpdEnabled;
+    IOLockUnlock(gDcnLock);
+
+    if (callToCancel) {
+        thread_call_cancel(callToCancel);
+    }
+    return live;
+}
+
+void onHwHpdInterrupt(uint32_t hpdIdx, bool isRxPulse) {
+    if (hpdIdx >= GAPU_DCN_HPD_MAX_PINS || !gVblSpinLock) {
+        return;
+    }
+
+    GapuDeviceRecord *rec          = nullptr;
+    thread_call_t     debounceCall = nullptr;
+    uint32_t          matchedHead  = GAPU_DCN_MAX_HEADS;
+
+    // Only service HPD for boot-probed active heads (0..headCount_-1).
+    IOSimpleLockLock(gVblSpinLock);
+    for (uint32_t i = 0u; i < GAPU_DCN_MAX_HEADS; ++i) {
+        if (gHeads[i].active && gHeads[i].hwHpdEnabled && gHeads[i].hpdIndex == hpdIdx) {
+            matchedHead  = i;
+            rec          = gHeads[i].rec;
+            debounceCall = gHeads[i].hpdDebounceCall;
+            break;
+        }
+    }
+    IOSimpleLockUnlock(gVblSpinLock);
+
+    if (matchedHead >= GAPU_DCN_MAX_HEADS || !rec) {
+        return;
+    }
+
+    // Read & immediately acknowledge HPDx_INT_STATUS and flip polarity to stop level storm.
+    uint32_t rawStatus = 0u;
+    gapu_dcn_hpd_status_t st {};
+    if (!readReg(*rec, gapu_dcn_hpd_reg(hpdIdx), &rawStatus) ||
+        !gapu_dcn_hpd_parse_status(rawStatus, &st)) {
+        return;
+    }
+
+    uint32_t curCtrl = 0u;
+    if (readReg(*rec, gapu_dcn_hpd_ctrl_reg(hpdIdx), &curCtrl) && curCtrl != 0xFFFFFFFFu) {
+        uint32_t ackCtrl = gapu_dcn_hpd_ack_control_value(
+            curCtrl,
+            st.int_pending || !isRxPulse,
+            st.rx_pending || isRxPulse,
+            st.connected);
+        (void)writeReg(*rec, gapu_dcn_hpd_ctrl_reg(hpdIdx), ackCtrl);
+    }
+
+    // Schedule non-blocking debounce callback on kernel thread_call (never AUX/DDC on IH thread).
+    const uint64_t nowMs = getNowMs();
+    uint32_t delayMs = 0u;
+    IOSimpleLockLock(gVblSpinLock);
+    if (gHeads[matchedHead].active && gHeads[matchedHead].hwHpdEnabled) {
+        delayMs = gapu_dcn_hpd_debounce_on_irq(
+            &gHeads[matchedHead].hpdDebounce,
+            st.connected,
+            isRxPulse || st.rx_pending,
+            nowMs);
+    }
+    IOSimpleLockUnlock(gVblSpinLock);
+
+    if (delayMs > 0u && debounceCall) {
+        uint64_t deadline = 0ULL;
+        clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(debounceCall, deadline);
+    }
+}
+
 void saveDisplayState(GapuDeviceRecord &rec) {
     ensureLocks();
     if (!gDcnLock || !rec.ipDiscReady || rec.dmuSeg2Base == 0u) {
@@ -1219,27 +1752,58 @@ void shutdownForDevice(GapuDeviceRecord &rec) {
     if (!gDcnLock || !gVblSpinLock) {
         return;
     }
-    auto unregFn = __atomic_load_n(&gVblUnregFn, __ATOMIC_ACQUIRE);
+    auto unregVblFn = __atomic_load_n(&gVblUnregFn, __ATOMIC_ACQUIRE);
+    auto unregHpdFn = __atomic_load_n(&gHpdUnregFn, __ATOMIC_ACQUIRE);
+
+    thread_call_t callsToFree[GAPU_DCN_MAX_HEADS] {};
 
     IOLockLock(gDcnLock);
     for (uint32_t i = 0u; i < GAPU_DCN_MAX_HEADS; ++i) {
         if (gHeads[i].rec != &rec) {
             continue;
         }
-        if (gHeads[i].hwVblRegistered && unregFn) {
-            unregFn(gHeads[i].otgIndex);
+        if (gHeads[i].hwVblRegistered && unregVblFn) {
+            unregVblFn(gHeads[i].otgIndex);
         }
+        if (gHeads[i].hwHpdEnabled) {
+            const uint32_t rCtrl = gapu_dcn_hpd_ctrl_reg(gHeads[i].hpdIndex);
+            uint32_t curCtrl = 0u;
+            if (readReg(rec, rCtrl, &curCtrl) && curCtrl != 0xFFFFFFFFu) {
+                (void)writeReg(rec, rCtrl,
+                               (curCtrl & ~(GAPU_DCN_HPD_INT_EN_MASK | GAPU_DCN_HPD_RX_INT_EN_MASK)) |
+                               GAPU_DCN_HPD_INT_ACK_MASK | GAPU_DCN_HPD_RX_INT_ACK_MASK);
+            }
+        }
+        if (gHeads[i].hwHpdRegistered && unregHpdFn) {
+            unregHpdFn(gHeads[i].hpdIndex);
+        }
+        callsToFree[i] = gHeads[i].hpdDebounceCall;
+
         IOSimpleLockLock(gVblSpinLock);
         gHeads[i].active          = false;
         gHeads[i].hwVblRegistered = false;
         gHeads[i].hwVblEnabled    = false;
+        gHeads[i].hwHpdRegistered = false;
+        gHeads[i].hwHpdEnabled    = false;
         gHeads[i].hasPendingFlip  = false;
         gHeads[i].vblSink         = nullptr;
         gHeads[i].vblSinkCtx      = nullptr;
+        gHeads[i].hpdSink         = nullptr;
+        gHeads[i].hpdSinkCtx      = nullptr;
+        gHeads[i].headPtr         = nullptr;
+        gHeads[i].hpdDebounceCall = nullptr;
         gHeads[i].rec             = nullptr;
         IOSimpleLockUnlock(gVblSpinLock);
     }
     IOLockUnlock(gDcnLock);
+
+    // Cancel and free deferred HPD debounce timers strictly outside gDcnLock.
+    for (uint32_t i = 0u; i < GAPU_DCN_MAX_HEADS; ++i) {
+        if (callsToFree[i]) {
+            thread_call_cancel_wait(callsToFree[i]);
+            thread_call_free(callsToFree[i]);
+        }
+    }
 }
 
 } // namespace GapuDcn31
