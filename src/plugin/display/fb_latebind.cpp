@@ -7,6 +7,8 @@
 #include "gapu_dcn.h"
 #include "gapu_edid.h"
 #include "mode_policy.hpp"
+#include "pci_owner.hpp"
+#include "resolver.hpp"
 
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -94,13 +96,17 @@ using ParentSetAttrFn   = IOReturn (*)(void *self, IOSelect attr, uintptr_t val)
 using ParentGetAttrCnFn = IOReturn (*)(void *self, IOIndex idx, IOSelect attr, uintptr_t *val);
 using ParentSetAttrCnFn = IOReturn (*)(void *self, IOIndex idx, IOSelect attr, uintptr_t val);
 
+using OsRuntimeInitCppFn = int (*)(void *osKext);
+
 IOLock            *gWaitLock         = nullptr;
 int                gWaitEvent        = 0;
 bool               gSettled          = false;
 bool               gArmed            = false;
-thread_call_t      gRegCall          = nullptr;
+bool               gPendingRegister  = false;
+bool               gCppHookInstalled = false;
+int                gDiagState        = 0; // 0=idle, 1=pending, 2=armed, -1=off/failed
+mach_vm_address_t  gOrgOsRuntimeInit = 0;
 uint32_t           gPendingSlots     = 0u;
-uint32_t           gRegRetries       = 0u;
 
 const OSMetaClass *gFbParentMeta     = nullptr;
 const uintptr_t   *gFbParentVt       = nullptr;
@@ -1063,7 +1069,9 @@ const OSMetaClass *lookupMetaClass(const char *name) {
 }
 
 void notifySettled(bool armed) {
+    __atomic_store_n(&gDiagState, armed ? 2 : -1, __ATOMIC_RELEASE);
     if (!gWaitLock) {
+        __atomic_store_n(&gArmed, armed, __ATOMIC_RELEASE);
         return;
     }
     IOLockLock(gWaitLock);
@@ -1088,26 +1096,16 @@ bool verifySlotAnchor(KernelPatcher &patcher, size_t ioGfxIdx, const char *sym,
     return true;
 }
 
-void lateBindRegisterCallback(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/) {
-    if (gSettled || gFbLeafMeta) {
+// MUST only be invoked while current thread already holds OSKext::sKextLock and NOT
+// OSMetaClass::loadLock (e.g. synchronously from _OSRuntimeInitializeCPP epilogue or
+// OSKext::saveLoadedKextPanicList). This preserves XNU's exact sKextLock -> loadLock
+// acquisition order and makes AB/BA deadlock with OSKext::load impossible.
+void registerMetaClassUnderKextLock(const OSMetaClass *liveFbMeta) {
+    if (!liveFbMeta || gFbLeafMeta) {
         return;
     }
     if (lookupMetaClass("AMDGarnetAPUFramebuffer") != nullptr) {
         SYSLOG("gapu", "[fb-latebind] AMDGarnetAPUFramebuffer already registered — standing down");
-        notifySettled(false);
-        return;
-    }
-
-    const OSMetaClass *liveFbMeta = lookupMetaClass("IOFramebuffer");
-    if (!liveFbMeta) {
-        if (gRegRetries < 40u && gRegCall) {
-            gRegRetries++;
-            uint64_t deadline = 0;
-            clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
-            thread_call_enter_delayed(gRegCall, deadline);
-            return;
-        }
-        SYSLOG("gapu", "[fb-latebind] IOFramebuffer OSMetaClass not registered after retries");
         notifySettled(false);
         return;
     }
@@ -1124,7 +1122,6 @@ void lateBindRegisterCallback(thread_call_param_t /*p0*/, thread_call_param_t /*
     gExtraOffset     = (parentSz + 15u) & ~15u;
     gInstanceBytes   = gExtraOffset + static_cast<uint32_t>(sizeof(GapuLateFbExtra));
 
-    // Invoked asynchronously from thread_call outside XNU's sKextLock (never inside onKextLoad).
     void *modHandle = OSMetaClass::preModLoad(GAPU_PLUGIN_BUNDLE_ID);
     if (!modHandle) {
         SYSLOG("gapu", "[fb-latebind] OSMetaClass::preModLoad failed");
@@ -1148,23 +1145,75 @@ void lateBindRegisterCallback(thread_call_param_t /*p0*/, thread_call_param_t /*
     notifySettled(true);
 }
 
+int hookOsRuntimeInitializeCpp(void *osKext) {
+    auto orig = reinterpret_cast<OsRuntimeInitCppFn>(gOrgOsRuntimeInit);
+    const int rc = orig(osKext);
+    if (rc == 0 && __atomic_load_n(&gPendingRegister, __ATOMIC_ACQUIRE)) {
+        // Called from OSKext::start(bool) right after kext's own preModLoad/postModLoad
+        // completed: OSKext::sKextLock is held by this thread and OSMetaClass::loadLock is free.
+        if (const OSMetaClass *liveFbMeta = lookupMetaClass("IOFramebuffer")) {
+            if (__atomic_exchange_n(&gPendingRegister, false, __ATOMIC_ACQ_REL)) {
+                registerMetaClassUnderKextLock(liveFbMeta);
+            }
+        }
+    }
+    return rc;
+}
+
+bool shouldSkipLateBindForHeadless() {
+    if (GapuModePolicy::config().noBootKcFb ||
+        GapuModePolicy::config().reqMode == GAPU_REQ_MODE_HEADLESS) {
+        return true;
+    }
+    if (GapuDeviceRecord *rec = GapuPciOwner::getPrimaryDevice()) {
+        if (rec->propertiesPublished &&
+            (rec->mode == GAPU_MODE_HEADLESS || rec->mode == GAPU_MODE_OFF)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 namespace GapuFbLateBind {
 
 bool init() {
     gWaitLock = IOLockAlloc();
-    gRegCall  = thread_call_allocate(&lateBindRegisterCallback, nullptr);
-    return gWaitLock != nullptr && gRegCall != nullptr;
+    __atomic_store_n(&gPendingRegister, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDiagState, 0, __ATOMIC_RELEASE);
+    return gWaitLock != nullptr;
+}
+
+bool installKernelHooks(KernelPatcher &patcher) {
+    if (GapuModePolicy::config().noBootKcFb ||
+        GapuModePolicy::config().reqMode == GAPU_REQ_MODE_HEADLESS) {
+        return true;
+    }
+    const GapuHookSpec specs[] = {
+        {
+            "_OSRuntimeInitializeCPP",
+            reinterpret_cast<mach_vm_address_t>(hookOsRuntimeInitializeCpp),
+            &gOrgOsRuntimeInit, nullptr, nullptr, 0, GapuHookTier::Optional, "fb-latebind"
+        },
+    };
+    GapuResolveSummary summary {};
+    (void)GapuResolver::applyHooks(patcher, KernelPatcher::KernelID, specs, arrsize(specs), &summary);
+    gCppHookInstalled = (summary.applied == 1);
+    if (!gCppHookInstalled) {
+        SYSLOG("gapu", "[fb-latebind] failed to hook _OSRuntimeInitializeCPP — Mode 2/3 late-bind disabled fail-closed");
+    }
+    return gCppHookInstalled;
 }
 
 void signalUnavailable() {
+    __atomic_store_n(&gPendingRegister, false, __ATOMIC_RELEASE);
     notifySettled(false);
 }
 
 bool onIOGraphicsLoaded(KernelPatcher &patcher, size_t ioGfxIndex) {
-    if (GapuModePolicy::config().noBootKcFb) {
-        SYSLOG("gapu", "[fb-latebind] disabled by %s", GAPU_ARG_NO_BOOTKC_FB);
+    if (shouldSkipLateBindForHeadless()) {
+        SYSLOG("gapu", "[fb-latebind] skipped (headless/off or %s)", GAPU_ARG_NO_BOOTKC_FB);
         notifySettled(false);
         return false;
     }
@@ -1317,17 +1366,21 @@ bool onIOGraphicsLoaded(KernelPatcher &patcher, size_t ioGfxIndex) {
     gFbParentD2      = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(d2Addr));
     gFbHandleEvent   = reinterpret_cast<HandleEventFn>(static_cast<uintptr_t>(heAddr));
     gPendingSlots    = nslots;
-    gRegRetries      = 0u;
 
-    // Defer OSMetaClass::preModLoad/postModLoad off onKextLoad so we never re-enter
-    // XNU's kext/metaclass locks while OSKext::load holds sKextLock.
-    if (!gRegCall) {
+    // onKextLoad runs inside OSKext::saveLoadedKextPanicList with OSKext::sKextLock held
+    // and OSMetaClass::loadLock free. If IOFramebuffer's metaclass already ran, register
+    // immediately; otherwise let _OSRuntimeInitializeCPP's epilogue (same sKextLock!) do it.
+    if (const OSMetaClass *liveFbMeta = lookupMetaClass("IOFramebuffer")) {
+        registerMetaClassUnderKextLock(liveFbMeta);
+        return isArmed();
+    }
+    if (!gCppHookInstalled) {
+        SYSLOG("gapu", "[fb-latebind] _OSRuntimeInitializeCPP hook absent — failing closed");
         notifySettled(false);
         return false;
     }
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
-    thread_call_enter_delayed(gRegCall, deadline);
+    __atomic_store_n(&gDiagState, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPendingRegister, true, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1353,6 +1406,10 @@ bool waitUntilReady(uint32_t timeoutMs) {
 
 bool isArmed() {
     return __atomic_load_n(&gArmed, __ATOMIC_ACQUIRE);
+}
+
+int getDiagState() {
+    return __atomic_load_n(&gDiagState, __ATOMIC_ACQUIRE);
 }
 
 void deliverHwVbl(uint32_t /*headIndex*/, void *fbSelf) {

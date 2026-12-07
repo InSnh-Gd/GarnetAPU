@@ -48,6 +48,7 @@ struct GapuDeviceRecord {
     bool                       vcnHealthy;
     bool                       vcnBoost;
     bool                       coreFailed;
+    uint32_t                   ttlInitRc;
 
     // Linked Apple runtime objects (for multi-GPU isolation)
     void                      *accelObj;
@@ -67,9 +68,10 @@ bool installPciHooks(KernelPatcher &patcher, size_t pciKextIndex);
 // Register IOPCIDevice publish observer after BootKC kext hooks/symbols are ready.
 void startDeviceObserver();
 
-// Mark global fail-closed state (stops PCI spoofing and Apple takeover).
+// Mark global or per-device fail-closed state (stops PCI spoofing and Apple takeover).
 void setGlobalCoreFailed();
 bool isGlobalCoreFailed();
+void markDeviceCoreFailed(GapuDeviceRecord &rec);
 
 // Ownership & lookup queries (strict per-instance matching for multi-GPU coexistence).
 GapuDeviceRecord *findByPci(IOPCIDevice *pci);

@@ -36,6 +36,7 @@ thread_call_t    gSettleCall = nullptr;
 bool             gSettleScheduled = false;
 GapuDeviceRecord gDevices[kGapuMaxDevices];
 size_t           gDeviceCount = 0;
+size_t           gActiveOwnedCount = 0;
 
 bool             gGlobalCoreFailed  = false;
 bool             gHasGarnetRdna4    = false;
@@ -250,6 +251,13 @@ GapuDeviceRecord *inspectOrRegisterPci(IOPCIDevice *pci) {
     rec.func         = static_cast<uint8_t>(pci->getFunctionNumber());
     rec.spoofArmed   = !GapuModePolicy::shouldDeferEarlyPciSpoof();
     rec.vcnHealthy   = !GapuModePolicy::config().noVcn;
+    size_t active = 0;
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (!gDevices[i].coreFailed) {
+            ++active;
+        }
+    }
+    __atomic_store_n(&gActiveOwnedCount, active, __ATOMIC_RELEASE);
     IOLockUnlock(gLock);
 
     if (rec.spoofArmed) {
@@ -512,6 +520,7 @@ bool init() {
     gSettleCall = thread_call_allocate(&settleFinalizeCallback, nullptr);
     memset(gDevices, 0, sizeof(gDevices));
     gDeviceCount = 0;
+    __atomic_store_n(&gActiveOwnedCount, 0u, __ATOMIC_RELEASE);
     return gLock != nullptr && gSmnLock != nullptr && gSettleCall != nullptr;
 }
 
@@ -571,11 +580,28 @@ void startDeviceObserver() {
 }
 
 void setGlobalCoreFailed() {
-    gGlobalCoreFailed = true;
+    __atomic_store_n(&gGlobalCoreFailed, true, __ATOMIC_RELEASE);
 }
 
 bool isGlobalCoreFailed() {
-    return gGlobalCoreFailed;
+    return __atomic_load_n(&gGlobalCoreFailed, __ATOMIC_ACQUIRE);
+}
+
+void markDeviceCoreFailed(GapuDeviceRecord &rec) {
+    if (!gLock) {
+        rec.coreFailed = true;
+        return;
+    }
+    IOLockLock(gLock);
+    rec.coreFailed = true;
+    size_t active = 0;
+    for (size_t i = 0; i < gDeviceCount; ++i) {
+        if (!gDevices[i].coreFailed) {
+            ++active;
+        }
+    }
+    __atomic_store_n(&gActiveOwnedCount, active, __ATOMIC_RELEASE);
+    IOLockUnlock(gLock);
 }
 
 GapuDeviceRecord *findByPci(IOPCIDevice *pci) {
@@ -685,18 +711,8 @@ GapuDeviceRecord *getPrimaryDevice() {
 }
 
 size_t getOwnedDeviceCount() {
-    if (!gLock) {
-        return 0;
-    }
-    IOLockLock(gLock);
-    size_t active = 0;
-    for (size_t i = 0; i < gDeviceCount; ++i) {
-        if (!gDevices[i].coreFailed) {
-            ++active;
-        }
-    }
-    IOLockUnlock(gLock);
-    return active;
+    // Lock-free: called on every _cs_validate_range page fault across the OS.
+    return __atomic_load_n(&gActiveOwnedCount, __ATOMIC_ACQUIRE);
 }
 
 void bindAccel(IOPCIDevice *pci, void *accelObj) {
@@ -858,7 +874,7 @@ void finalizeMatchedDevice(GapuDeviceRecord &rec) {
 
     if (mode == GAPU_MODE_OFF) {
         rec.spoofArmed = false;
-        rec.coreFailed = true;
+        markDeviceCoreFailed(rec);
         rec.pci->setProperty(GAPU_PROP_MODE, GAPU_MODE_STR_OFF);
         if (GapuModePolicy::shouldYieldToNullMothGopFb(rec)) {
             rec.pci->setProperty(GAPU_PROP_STATUS, GAPU_STATUS_YIELDED_NMGOPFB);

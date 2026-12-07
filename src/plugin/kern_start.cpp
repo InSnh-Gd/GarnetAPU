@@ -116,6 +116,7 @@ void onProbeKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
 }
 
 void onPatcherLoad(void * /*user*/, KernelPatcher &patcher) {
+    (void)GapuFbLateBind::installKernelHooks(patcher);
     (void)GapuCsPatch::installKernelHooks(patcher);
 }
 

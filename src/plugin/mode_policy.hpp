@@ -62,6 +62,7 @@ void quiesceUefiGopIfNeeded(GapuDeviceRecord &rec);
 // Bounded 2-second barrier synchronizing processHWLibs before createHWInterface.
 void signalHWLibsReady(bool succeeded);
 bool waitForHWLibsReady(uint32_t timeoutMs);
+int  getHWLibsState(); // 0=pending, 1=ok, -1=failed
 
 } // namespace GapuModePolicy
 

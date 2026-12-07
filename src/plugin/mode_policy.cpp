@@ -24,6 +24,7 @@ GapuBootConfig gCfg {};
 IOLock        *gBarrierLock      = nullptr;
 bool           gHWLibsDone       = false;
 bool           gHWLibsSuccess    = false;
+int            gHWLibsDiagState  = 0;
 int            gBarrierEvent     = 0;
 bool           gWatchdogChecked  = false;
 bool           gCoexNvramChecked = false;
@@ -361,6 +362,7 @@ void quiesceUefiGopIfNeeded(GapuDeviceRecord &rec) {
 }
 
 void signalHWLibsReady(bool succeeded) {
+    __atomic_store_n(&gHWLibsDiagState, succeeded ? 1 : -1, __ATOMIC_RELEASE);
     if (!gBarrierLock) {
         return;
     }
@@ -369,6 +371,10 @@ void signalHWLibsReady(bool succeeded) {
     gHWLibsSuccess = succeeded;
     IOLockWakeup(gBarrierLock, &gBarrierEvent, false);
     IOLockUnlock(gBarrierLock);
+}
+
+int getHWLibsState() {
+    return __atomic_load_n(&gHWLibsDiagState, __ATOMIC_ACQUIRE);
 }
 
 bool waitForHWLibsReady(uint32_t timeoutMs) {

@@ -61,7 +61,10 @@ bool applyHooks(KernelPatcher      &patcher,
 
         KernelPatcher::RouteRequest req(spec.symbol, spec.replacement,
                                         spec.original ? *spec.original : addr);
-        bool ok = patcher.routeMultiple(kextIndex, &req, 1);
+        // Always use routeMultipleLong (6-byte slotted MediumJump when slots exist):
+        // avoids Lilu's multi-plugin ShortJump PANIC on BootKC targets and keeps all
+        // prologues with RIP-relative instructions beyond +6B safe from 14B LongJump.
+        bool ok = patcher.routeMultipleLong(kextIndex, &req, 1);
         if (!ok || patcher.getError() != KernelPatcher::Error::NoError) {
             auto err = patcher.getError();
             patcher.clearError();

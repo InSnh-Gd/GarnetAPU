@@ -380,7 +380,7 @@ bool ih52InterruptFilter(OSObject *owner, IOFilterInterruptEventSource * /*sende
 
     // Bare-metal APU coherency requirement: ALWAYS read MMIO IH_RB_WPTR directly.
     uint32_t wptr = 0u;
-    if (!ihRead32(st, GAPU_REG_IH_RB_WPTR, &wptr)) {
+    if (!ihRead32(st, GAPU_REG_IH_RB_WPTR, &wptr) || wptr == 0xFFFFFFFFu) {
         return false;
     }
     if ((wptr & GAPU_IH_RB_WPTR_OVERFLOW_BIT) != 0u) {
@@ -404,7 +404,7 @@ void ih52InterruptAction(OSObject *owner, IOInterruptEventSource * /*sender*/, i
     }
 
     uint32_t wptr = 0u;
-    if (!ihRead32(st, GAPU_REG_IH_RB_WPTR, &wptr)) {
+    if (!ihRead32(st, GAPU_REG_IH_RB_WPTR, &wptr) || wptr == 0xFFFFFFFFu) {
         return;
     }
 
