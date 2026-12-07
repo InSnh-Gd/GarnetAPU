@@ -107,15 +107,17 @@ int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
     (void)oidp;
     (void)arg1;
     (void)arg2;
-    char buf[256];
+    char buf[320];
     char pspDiag[96];
     GapuPsp13::formatDiag(pspDiag, sizeof(pspDiag));
     GapuDeviceRecord *rec = GapuPciOwner::getPrimaryDevice();
     snprintf(buf, sizeof(buf),
-             "owned=%zu failed=%d mode=%d hwlibs=%d fblb=%d hw=%d ttl=0x%x vcn=%d boost=%d wired_mb=%llu objs=%zu umd_pages=%llu %s",
+             "owned=%zu failed=%d mode=%d psp=%s gfxoff=%s hwlibs=%d fblb=%d hw=%d ttl=0x%x vcn=%d boost=%d wired_mb=%llu objs=%zu umd_pages=%llu %s",
              GapuPciOwner::getOwnedDeviceCount(),
              GapuPciOwner::isGlobalCoreFailed() ? 1 : 0,
              rec ? static_cast<int>(rec->mode) : 0,
+             GapuModePolicy::config().pspAppleFallback ? "apple" : "mit",
+             GapuModePolicy::config().noGfxOff ? "clamp" : "allow",
              GapuModePolicy::getHWLibsState(),
              GapuFbLateBind::getDiagState(),
              (rec && rec->hwObj != nullptr) ? 1 : 0,

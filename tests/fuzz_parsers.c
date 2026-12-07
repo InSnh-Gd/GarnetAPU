@@ -17,6 +17,8 @@
 #include "gapu_ih52.h"
 #include "gapu_ipdisc.h"
 #include "gapu_macho_scan.h"
+#include "gapu_psp13.h"
+#include "gapu_vcn_rdecode.h"
 #include "gapu_vfct.h"
 
 #include <stdint.h>
@@ -269,6 +271,7 @@ int main(int argc, char **argv) {
             }
             /* Also exercise x86_64 ABI instruction probes on arbitrary bytes. */
             uint32_t off = 0u, a = 0u, b = 0u, c = 0u;
+            gapu_psp_sw_layout_t psp_sw;
             gapu_smu_sw_layout_t smu_sw;
             gapu_ipconfig_layout_t ipcfg;
             gapu_hwmem_vram_layout_t hwmem;
@@ -276,6 +279,8 @@ int main(int argc, char **argv) {
             (void)gapu_probe_ttl_icm_offset(buf, len, buf, len, &off);
             (void)gapu_probe_psp_asic_offset(buf, len, &off);
             (void)gapu_probe_psp_staging_offsets(buf, len, &a, &b);
+            (void)gapu_probe_psp_sw_layout(buf, len, &psp_sw);
+            (void)gapu_probe_psp_hw_table(buf, len, &a, &b, &c);
             (void)gapu_probe_smu_sw_layout(buf, len, &smu_sw);
             (void)gapu_probe_smu_hw_table(buf, len, &a, &b, &c);
             (void)gapu_probe_ipconfig_layout(buf, len, &ipcfg);
@@ -294,6 +299,25 @@ int main(int argc, char **argv) {
                 size_t eld_len = 0u;
                 (void)gapu_hdau_build_eld_v2(&einfo, 0x1234ULL, GAPU_ELD_CONN_HDMI, eld, &eld_len);
             }
+            /* Fuzz DCN DMCUB CW translation, Inbox1 validation, and HPD decoders. */
+            gapu_dmcub_hw_state_t dmhw;
+            memset(&dmhw, 0, sizeof(dmhw));
+            if (len > 0u) {
+                memcpy(&dmhw, buf, len < sizeof(dmhw) ? len : sizeof(dmhw));
+            }
+            uint64_t mc_addr = 0ULL;
+            uint8_t  cw_idx  = 0u;
+            gapu_dmcub_inbox1_info_t ib1;
+            (void)gapu_dcn_dmcub_translate_cw_to_mc(dmhw.cw, dmhw.inbox1_base, dmhw.inbox1_size,
+                                                    &mc_addr, &cw_idx);
+            (void)gapu_dcn_dmcub_validate_inbox1(&dmhw, prng_next(&rng), prng_next(&rng), &ib1);
+            gapu_dcn_hpd_status_t hst;
+            uint32_t hidx = 0u;
+            bool is_rx = false;
+            (void)gapu_dcn_hpd_parse_status(dmhw.cntl, &hst);
+            (void)gapu_dcn_hpd_decode_iv((uint8_t)(dmhw.cntl & 0xFFu),
+                                         (uint8_t)((dmhw.cntl >> 8) & 0xFFu),
+                                         dmhw.cntl2, &hidx, &is_rx);
             break;
         }
         case 4u: {
@@ -323,6 +347,21 @@ int main(int argc, char **argv) {
                 (void)gapu_ih52_iv_to_vbl_head(&iv, &idx);
                 (void)gapu_ih52_iv_to_hpd_index(&iv, &idx);
             }
+            /* Fuzz VCN MMHUB AGP translation and PSP 13 FW mapping. */
+            gapu_vcn_agp_aperture_t agp;
+            agp.agp_base = (uint32_t)prng_next(&rng);
+            agp.agp_bot  = (uint32_t)prng_next(&rng);
+            agp.agp_top  = (uint32_t)prng_next(&rng);
+            uint64_t agp_mc = 0ULL;
+            (void)gapu_vcn_agp_translate(&agp, prng_next(&rng), prng_next(&rng), &agp_mc);
+            gapu_psp_hw_fw_type_t psp_hw = GAPU_PSP_HW_FW_NONE;
+            bool psp_skip = false;
+            uint32_t fw_id = (len >= 4u)
+                                 ? ((uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
+                                    ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24))
+                                 : (uint32_t)prng_next(&rng);
+            (void)gapu_psp13_map_apple_fw_type(fw_id, (iter & 1u) != 0u, &psp_hw, &psp_skip);
+            (void)gapu_psp13_should_skip_hw_fw((gapu_psp_hw_fw_type_t)(fw_id & 0xFFu), (iter & 1u) != 0u);
             break;
         }
         case 6u: {

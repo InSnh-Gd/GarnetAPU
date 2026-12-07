@@ -86,6 +86,8 @@ COMMON_C_SRCS := \
 	$(COMMON_DIR)/gapu_mem_policy.c \
 	$(COMMON_DIR)/gapu_mode.c \
 	$(COMMON_DIR)/gapu_pattern.c \
+	$(COMMON_DIR)/gapu_psp13.c \
+	$(COMMON_DIR)/gapu_smu13.c \
 	$(COMMON_DIR)/gapu_vcn_rdecode.c \
 	$(COMMON_DIR)/gapu_vfct.c
 

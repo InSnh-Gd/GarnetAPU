@@ -23,14 +23,18 @@ COMMON_SRCS := src/common/gapu_abi_probe.c \
                src/common/gapu_mem_policy.c \
                src/common/gapu_mode.c \
                src/common/gapu_pattern.c \
+               src/common/gapu_psp13.c \
+               src/common/gapu_smu13.c \
                src/common/gapu_vcn_rdecode.c \
                src/common/gapu_vfct.c
 
 TEST_BIN   := $(BUILD)/test_common
+SIM_BIN    := $(BUILD)/test_sim_bringup
 FUZZ_BIN   := $(BUILD)/fuzz_parsers
 FUZZ_ITERS ?= 20000
+KC_DIR     ?= $(GAPU_KC_DIR)
 
-.PHONY: all test fuzz check-hygiene fw-gen plugin probes audit-checklist clean distclean
+.PHONY: all test fuzz check-hygiene fw-gen plugin probes audit-checklist audit-kext clean distclean
 
 all: test
 
@@ -40,11 +44,15 @@ $(BUILD):
 $(TEST_BIN): $(COMMON_SRCS) tests/test_common.c src/common/gapu_contract.h | $(BUILD)
 	$(CC) $(CFLAGS) $(COMMON_SRCS) tests/test_common.c -o $@
 
+$(SIM_BIN): $(COMMON_SRCS) tests/test_sim_bringup.c src/common/gapu_contract.h | $(BUILD)
+	$(CC) $(CFLAGS) $(COMMON_SRCS) tests/test_sim_bringup.c -o $@
+
 $(FUZZ_BIN): $(COMMON_SRCS) tests/fuzz_parsers.c src/common/gapu_contract.h | $(BUILD)
 	$(CC) $(CFLAGS) $(COMMON_SRCS) tests/fuzz_parsers.c -o $@
 
-test: $(TEST_BIN) $(FUZZ_BIN)
+test: $(TEST_BIN) $(SIM_BIN) $(FUZZ_BIN)
 	$(TEST_BIN)
+	$(SIM_BIN)
 	$(FUZZ_BIN) --iters 2000
 	$(PYTHON) tools/kc-audit.py --check-lock
 	bash tools/check-hygiene.sh
@@ -67,8 +75,11 @@ probes:
 audit-checklist:
 	$(PYTHON) tools/kc-audit.py --checklist
 
+audit-kext:
+	$(PYTHON) tools/audit-kext.py $(if $(KC_DIR),--kc-dir "$(KC_DIR)") $(if $(KEXT_BIN),--kext "$(KEXT_BIN)")
+
 clean:
-	rm -rf $(TEST_BIN) $(FUZZ_BIN) $(BUILD)/plugin $(BUILD)/probes $(BUILD)/fw/gen
+	rm -rf $(TEST_BIN) $(SIM_BIN) $(FUZZ_BIN) $(BUILD)/plugin $(BUILD)/probes $(BUILD)/fw/gen
 
 distclean:
 	rm -rf $(BUILD)

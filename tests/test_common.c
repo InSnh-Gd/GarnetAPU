@@ -15,6 +15,8 @@
 #include "gapu_mem_policy.h"
 #include "gapu_mode.h"
 #include "gapu_pattern.h"
+#include "gapu_psp13.h"
+#include "gapu_smu13.h"
 #include "gapu_vcn_rdecode.h"
 #include "gapu_vcn_uapi.h"
 #include "gapu_vfct.h"
@@ -1007,6 +1009,62 @@ static void test_abi_probes(void) {
     assert(!gapu_probe_psp_staging_offsets(psp_stage_mismatch, sizeof(psp_stage_mismatch), &mc_off, &cpu_off));
     assert(!gapu_probe_psp_staging_offsets(psp_stage_25g, 16u, &mc_off, &cpu_off));
 
+    /* 2c. _psp_sw_init layout (25G332 ctx=0x7e50 in=0x278 out=0x10 + shifted future layout). */
+    const uint8_t psp_sw_25g[80] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0xbe, 0x50, 0x7e, 0x00, 0x00,             /* mov esi, 0x7e50 */
+        0x41, 0x81, 0x3e, 0x78, 0x02, 0x00, 0x00, /* cmp dword [r14], 0x278 */
+        0x75, 0x20,
+        0x83, 0x3b, 0x10,                         /* cmp dword [rbx], 0x10 */
+        0x75, 0x1b,
+        0xba, 0x50, 0x7e, 0x00, 0x00,             /* mov edx, 0x7e50 */
+        0x5d, 0xc3
+    };
+    gapu_psp_sw_layout_t psp_sw;
+    assert(gapu_probe_psp_sw_layout(psp_sw_25g, sizeof(psp_sw_25g), &psp_sw));
+    assert(psp_sw.ctx_size == 0x7e50u && psp_sw.init_in_size == 0x278u && psp_sw.init_out_size == 0x10u);
+    assert(!gapu_probe_psp_sw_layout(psp_sw_25g, 32u, &psp_sw));
+
+    const uint8_t psp_sw_future[80] = {
+        0x55, 0x48, 0x89, 0xe5,
+        0xbe, 0x00, 0x82, 0x00, 0x00,             /* mov esi, 0x8200 */
+        0x81, 0x3f, 0x90, 0x02, 0x00, 0x00,       /* cmp dword [rdi], 0x290 */
+        0x75, 0x20,
+        0x41, 0x83, 0x3c, 0x20,                   /* invalid SIB rm=4, skipped */
+        0x83, 0x3e, 0x18,                         /* cmp dword [rsi], 0x18 */
+        0xba, 0x00, 0x82, 0x00, 0x00,             /* mov edx, 0x8200 */
+        0x5d, 0xc3
+    };
+    assert(gapu_probe_psp_sw_layout(psp_sw_future, sizeof(psp_sw_future), &psp_sw));
+    assert(psp_sw.ctx_size == 0x8200u && psp_sw.init_in_size == 0x290u && psp_sw.init_out_size == 0x18u);
+
+    /* 2d. _psp_hw_init hwOut callback table range (+0x08..+0x120, 35 slots) + next-prologue stop. */
+    uint8_t psp_hw[512];
+    memset(psp_hw, 0x90, sizeof(psp_hw));
+    size_t ppos = 0u;
+    psp_hw[ppos++] = 0x55; psp_hw[ppos++] = 0x48; psp_hw[ppos++] = 0x89; psp_hw[ppos++] = 0xe5;
+    for (uint32_t k = 0u; k < 35u; ++k) {
+        uint32_t slot = 0x08u + k * 8u;
+        psp_hw[ppos++] = 0x48; psp_hw[ppos++] = 0x8d; psp_hw[ppos++] = 0x05;
+        wr32(psp_hw + ppos, 0x100u + k * 4u); ppos += 4u;
+        if (slot < 0x80u) {
+            psp_hw[ppos++] = 0x48; psp_hw[ppos++] = 0x89; psp_hw[ppos++] = 0x43;
+            psp_hw[ppos++] = (uint8_t)slot;
+        } else {
+            psp_hw[ppos++] = 0x48; psp_hw[ppos++] = 0x89; psp_hw[ppos++] = 0x83;
+            wr32(psp_hw + ppos, slot); ppos += 4u;
+        }
+    }
+    psp_hw[ppos++] = 0x5d; psp_hw[ppos++] = 0xc3;
+    /* Next function with bogus +0x1f0 store must NOT bleed into count/max_off. */
+    psp_hw[ppos++] = 0x55; psp_hw[ppos++] = 0x48; psp_hw[ppos++] = 0x89; psp_hw[ppos++] = 0xe5;
+    psp_hw[ppos++] = 0x48; psp_hw[ppos++] = 0x8d; psp_hw[ppos++] = 0x05; wr32(psp_hw + ppos, 0x400u); ppos += 4u;
+    psp_hw[ppos++] = 0x48; psp_hw[ppos++] = 0x89; psp_hw[ppos++] = 0x83; wr32(psp_hw + ppos, 0x1f0u); ppos += 4u;
+    uint32_t phw_min = 0u, phw_max = 0u, phw_cnt = 0u;
+    assert(gapu_probe_psp_hw_table(psp_hw, ppos, &phw_min, &phw_max, &phw_cnt));
+    assert(phw_min == 0x08u && phw_max == 0x118u && phw_cnt == 35u);
+    assert(!gapu_probe_psp_hw_table(psp_hw, 48u, &phw_min, &phw_max, &phw_cnt));
+
     /* 3. _smu_sw_init layout (25G332 imm8 out_size AND future imm32 out_size >= 0x80). */
     const uint8_t smu_sw_25g[80] = {
         0x55, 0x48, 0x89, 0xe5,
@@ -1437,12 +1495,121 @@ static void test_dcn_core(void) {
     assert(t_dec.h_front_porch == 88u && t_dec.h_sync_width == 44u && t_dec.h_back_porch == 148u);
     assert(t_dec.v_front_porch == 4u && t_dec.v_sync_width == 5u && t_dec.v_back_porch == 36u);
 
-    /* DMCUB & AtomBIOS CRTC descriptors. */
+    /* Real MIT dmub_cmd.h VBIOS SET_PIXEL_CLOCK packet, DMCUB CW translation, & HPD helpers. */
     gapu_dmcub_cmd_t dm_cmd;
-    assert(gapu_dcn_build_dmcub_pclk_cmd(0u, 148500u, 8u, 0u, 1u, &dm_cmd));
-    assert(dm_cmd.bytes[0] == GAPU_DMUB_CMD_TYPE_VBIOS && dm_cmd.bytes[1] == GAPU_DMUB_SUB_SET_PIXEL_CLOCK);
-    assert(gapu_dcn_build_dmcub_crtc_cmd(0u, &t1080, 2u, &dm_cmd));
-    assert(dm_cmd.bytes[0] == GAPU_DMUB_CMD_TYPE_VBIOS && dm_cmd.bytes[1] == GAPU_DMUB_SUB_SET_CRTC_TIMING);
+    assert(gapu_dcn_build_dmcub_pclk_cmd(0u, 0u, 1u, GAPU_ATOM_ENCODER_MODE_HDMI, 148500u,
+                                         8u, GAPU_ATOM_PCLK_V7_MISC_FORCE_PROG_PPLL, &dm_cmd));
+    assert(dm_cmd.vbios_pclk.header.type == GAPU_DMUB_CMD_TYPE_VBIOS);
+    assert(dm_cmd.vbios_pclk.header.type == 128u);
+    assert(dm_cmd.vbios_pclk.header.sub_type == GAPU_DMUB_VBIOS_SET_PIXEL_CLOCK);
+    assert(dm_cmd.vbios_pclk.header.sub_type == 2u);
+    assert(dm_cmd.vbios_pclk.header.flags == 0u);
+    assert(dm_cmd.vbios_pclk.header.payload_bytes == sizeof(gapu_atom_set_pixel_clock_v1_7_t));
+    assert(dm_cmd.vbios_pclk.set_pixel_clock.pixclk_100hz == 1485000u);
+    assert(dm_cmd.vbios_pclk.set_pixel_clock.crtc_id == 0u);
+    assert(dm_cmd.vbios_pclk.set_pixel_clock.encoder_mode == GAPU_ATOM_ENCODER_MODE_HDMI);
+    assert(dm_cmd.vbios_pclk.set_pixel_clock.deep_color_ratio == GAPU_ATOM_PCLK_V7_DC_RATIO_DIS);
+    assert(gapu_dcn_build_dmcub_pclk_cmd(1u, 1u, 2u, GAPU_ATOM_ENCODER_MODE_DP, 594000u,
+                                         10u, 0u, &dm_cmd));
+    assert(dm_cmd.vbios_pclk.set_pixel_clock.deep_color_ratio == GAPU_ATOM_PCLK_V7_DC_RATIO_5_4);
+    assert(!gapu_dcn_build_dmcub_pclk_cmd(0u, 0u, 1u, GAPU_ATOM_ENCODER_MODE_DP, 148500u,
+                                          6u, 0u, &dm_cmd)); /* invalid bpc */
+    assert(!gapu_dcn_build_dmcub_pclk_cmd(2u, 0u, 1u, GAPU_ATOM_ENCODER_MODE_DP, 148500u,
+                                          8u, 0u, &dm_cmd)); /* invalid crtc_id */
+
+    /* DMCUB CW register offsets, Region3 CW translation, Region4 fallback, Inbox1 validator. */
+    assert(gapu_dcn_dmcub_cw_base_reg(3u) == GAPU_DCN_REG_DMCUB_REGION3_CW0_BASE + 3u);
+    assert(gapu_dcn_dmcub_cw_top_reg(3u) == GAPU_DCN_REG_DMCUB_REGION3_CW0_TOP + 3u);
+    assert(gapu_dcn_dmcub_cw_offset_reg(3u) == GAPU_DCN_REG_DMCUB_REGION3_CW0_OFFSET + 6u);
+    assert(gapu_dcn_dmcub_cw_offset_hi_reg(3u) == GAPU_DCN_REG_DMCUB_REGION3_CW0_OFFSET_HI + 6u);
+    assert(GAPU_DCN_DMCUB_CNTL_ENABLE_MASK == 0x00010000u);
+
+    gapu_dmcub_hw_state_t dmcub_hw;
+    memset(&dmcub_hw, 0, sizeof(dmcub_hw));
+    dmcub_hw.cntl        = GAPU_DCN_DMCUB_CNTL_ENABLE_MASK;
+    dmcub_hw.cntl2       = 0u;
+    dmcub_hw.inbox1_base = GAPU_DCN_DMCUB_REGION3_PREFIX | 0x00100000u;
+    dmcub_hw.inbox1_size = 4096u;
+    dmcub_hw.inbox1_wptr = 128u;
+    dmcub_hw.inbox1_rptr = 128u;
+    dmcub_hw.cw[2].base_address = 0x00100000u;
+    dmcub_hw.cw[2].top_address  = GAPU_DCN_DMCUB_CW_ENABLE_MASK | 0x001FFFFFu;
+    dmcub_hw.cw[2].offset_lo    = 0x01000000u;
+    dmcub_hw.cw[2].offset_hi    = 0x000000F4u;
+
+    uint64_t cw_mc = 0ULL;
+    uint8_t  cw_idx = 0xFFu;
+    assert(gapu_dcn_dmcub_translate_cw_to_mc(dmcub_hw.cw, dmcub_hw.inbox1_base, 4096u, &cw_mc, &cw_idx));
+    assert(cw_idx == 2u && cw_mc == uma_base + 0x01000000ULL);
+    assert(!gapu_dcn_dmcub_translate_cw_to_mc(dmcub_hw.cw, GAPU_DCN_DMCUB_REGION4_PREFIX | 0x1000u,
+                                              4096u, &cw_mc, &cw_idx));
+
+    gapu_dmcub_inbox1_info_t ib1_info;
+    assert(gapu_dcn_dmcub_validate_inbox1(&dmcub_hw, uma_base, uma_512m, &ib1_info));
+    assert(ib1_info.valid && !ib1_info.mapped_via_region4 && ib1_info.cw_index == 2u);
+    assert(ib1_info.inbox1_mc_base == uma_base + 0x01000000ULL);
+    assert(gapu_dcn_dmcub_next_wptr(4032u, 4096u) == 0u); /* wraparound */
+    assert(gapu_dcn_dmcub_next_wptr(64u, 4096u) == 128u);
+
+    /* Fail closed when DMCUB_CNTL bit 16 = 0 (bit 0 alone must NOT pass). */
+    dmcub_hw.cntl = 0x00000001u;
+    assert(!gapu_dcn_dmcub_validate_inbox1(&dmcub_hw, uma_base, uma_512m, &ib1_info));
+    dmcub_hw.cntl  = GAPU_DCN_DMCUB_CNTL_ENABLE_MASK;
+    dmcub_hw.cntl2 = GAPU_DCN_DMCUB_CNTL2_SOFT_RESET_MASK;
+    assert(!gapu_dcn_dmcub_validate_inbox1(&dmcub_hw, uma_base, uma_512m, &ib1_info));
+    dmcub_hw.cntl2 = 0u;
+
+    /* Region 4 fallback validation. */
+    dmcub_hw.inbox1_base    = GAPU_DCN_DMCUB_REGION4_PREFIX | 0x00002000u;
+    dmcub_hw.region4_top    = GAPU_DCN_DMCUB_CW_ENABLE_MASK | 0x000FFFFFu;
+    dmcub_hw.region4_off_lo = 0x02000000u;
+    dmcub_hw.region4_off_hi = 0x000000F4u;
+    assert(gapu_dcn_dmcub_validate_inbox1(&dmcub_hw, uma_base, uma_512m, &ib1_info));
+    assert(ib1_info.valid && ib1_info.mapped_via_region4 && ib1_info.cw_index == 0xFFu);
+    assert(ib1_info.inbox1_mc_base == uma_base + 0x02002000ULL);
+
+    /* DCN HPD register offsets, status parser, ack polarity flip, IV decode, & debounce. */
+    assert(gapu_dcn_hpd_ctrl_reg(1u) == GAPU_DCN_REG_HPD0_INT_CONTROL + GAPU_DCN_HPD_STRIDE);
+    assert(gapu_dcn_hpd_pin_ctrl_reg(1u) == GAPU_DCN_REG_HPD0_CONTROL + GAPU_DCN_HPD_STRIDE);
+
+    gapu_dcn_hpd_status_t hst;
+    assert(!gapu_dcn_hpd_parse_status(0xFFFFFFFFu, &hst));
+    assert(gapu_dcn_hpd_parse_status(GAPU_DCN_HPD_INT_STATUS_MASK | GAPU_DCN_HPD_SENSE_MASK, &hst));
+    assert(hst.valid && hst.int_pending && hst.sense && hst.connected && !hst.rx_pending);
+
+    uint32_t ack_conn = gapu_dcn_hpd_ack_control_value(GAPU_DCN_HPD_INT_EN_MASK | GAPU_DCN_HPD_INT_POLARITY_MASK,
+                                                       true, false, true);
+    assert((ack_conn & GAPU_DCN_HPD_INT_ACK_MASK) != 0u);
+    assert((ack_conn & GAPU_DCN_HPD_INT_POLARITY_MASK) == 0u); /* armed for disconnect */
+    uint32_t ack_disc = gapu_dcn_hpd_ack_control_value(GAPU_DCN_HPD_INT_EN_MASK, true, true, false);
+    assert((ack_disc & GAPU_DCN_HPD_INT_POLARITY_MASK) != 0u); /* armed for connect */
+    assert((ack_disc & GAPU_DCN_HPD_RX_INT_ACK_MASK) != 0u);
+
+    uint32_t hpd_idx = 99u;
+    bool is_rx = true;
+    assert(gapu_dcn_hpd_decode_iv(GAPU_DCN_IH_CLIENT_DCE, GAPU_DCN_IH_SRC_DC_HPD, 1u, &hpd_idx, &is_rx));
+    assert(hpd_idx == 1u && !is_rx);
+    assert(gapu_dcn_hpd_decode_iv(GAPU_DCN_IH_CLIENT_DCE, GAPU_DCN_IH_SRC_DC_HPD, 7u, &hpd_idx, &is_rx));
+    assert(hpd_idx == 1u && is_rx);
+    assert(gapu_dcn_hpd_decode_iv(GAPU_DCN_IH_CLIENT_DCE, GAPU_DCN_IH_SRC_DC_HPD_LEGACY, 0u, &hpd_idx, &is_rx));
+    assert(hpd_idx == 0u && !is_rx);
+    assert(!gapu_dcn_hpd_decode_iv(0x14u, GAPU_DCN_IH_SRC_DC_HPD, 0u, &hpd_idx, &is_rx));
+
+    gapu_dcn_hpd_debounce_t deb;
+    gapu_dcn_hpd_debounce_init(&deb, false, 100u);
+    assert(gapu_dcn_hpd_debounce_on_irq(&deb, true, false, 1000u) == 100u);
+    bool deb_conn = false, deb_rx = false;
+    assert(!gapu_dcn_hpd_debounce_complete(&deb, true, 1050u, &deb_conn, &deb_rx)); /* too early */
+    assert(gapu_dcn_hpd_debounce_complete(&deb, true, 1100u, &deb_conn, &deb_rx));
+    assert(deb_conn && !deb_rx);
+    /* Transient glitch back to connected -> suppressed. */
+    (void)gapu_dcn_hpd_debounce_on_irq(&deb, false, false, 2000u);
+    assert(!gapu_dcn_hpd_debounce_complete(&deb, true, 2100u, &deb_conn, &deb_rx));
+    /* Short RX pulse while still connected -> delivered as rx_only. */
+    (void)gapu_dcn_hpd_debounce_on_irq(&deb, true, true, 3000u);
+    assert(gapu_dcn_hpd_debounce_complete(&deb, true, 3100u, &deb_conn, &deb_rx));
+    assert(deb_conn && deb_rx);
+
     gapu_atombios_crtc_params_t atom_crtc;
     assert(gapu_dcn_build_atombios_crtc_params(0u, &t1080, 8u, 1u, &atom_crtc));
     assert(atom_crtc.pixel_clock_10khz == 14850u && atom_crtc.h_disp == 1920u && atom_crtc.v_disp == 1080u);
@@ -1925,31 +2092,179 @@ static void test_codec_parse_and_vcn_rdecode(void) {
     n = gapu_vcn_build_destroy_msg(msg_buf, sizeof(msg_buf), 1u, 3u);
     assert(n >= sizeof(rvcn_dec_message_header_t));
 
-    /* IB + RB emitters + 44-bit DMA rejection. */
+    /* Real MIT vcn_v3_0 PACKET0 IB + RB submit + VCN_DEC_CMD_FENCE + MMHUB AGP translation. */
+    const uint32_t vcn_seg0 = 0x00007800u;
     gapu_vcn_ib_addrs_t ib_addrs;
     memset(&ib_addrs, 0, sizeof(ib_addrs));
     ib_addrs.valid_mask = RDECODE_CMDBUF_FLAGS_MSG_BUFFER | RDECODE_CMDBUF_FLAGS_BITSTREAM_BUFFER |
                           RDECODE_CMDBUF_FLAGS_DECODING_TARGET | RDECODE_CMDBUF_FLAGS_FEEDBACK_BUFFER;
-    ib_addrs.msg_buffer_addr       = 0x0000001001000000ULL;
-    ib_addrs.bitstream_buffer_addr = 0x0000001001010000ULL;
-    ib_addrs.target_buffer_addr    = 0x0000001001020000ULL;
-    ib_addrs.feedback_buffer_addr  = 0x0000001001030000ULL;
+    ib_addrs.msg_buffer_addr       = 0x000000F401000000ULL;
+    ib_addrs.bitstream_buffer_addr = 0x000000F401010000ULL;
+    ib_addrs.target_buffer_addr    = 0x000000F401020000ULL;
+    ib_addrs.feedback_buffer_addr  = 0x000000F401030000ULL;
 
     uint32_t ib_dw[64];
-    size_t ib_len = gapu_vcn_build_decode_ib(ib_dw, 64u, &ib_addrs);
-    assert(ib_len >= 8u);
+    size_t ib_len = gapu_vcn_build_decode_ib(ib_dw, 64u, vcn_seg0, &ib_addrs);
+    assert(ib_len >= 26u && (ib_len & 7u) == 0u);
+    assert(ib_dw[0] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0, 0u));
+    assert((ib_dw[0] >> 28) == 0u && (ib_dw[0] & 0x3FFFFu) == (vcn_seg0 + GAPU_VCN3_MMUVD_GPCOM_VCPU_DATA0));
+    assert(ib_dw[ib_len - 1u] == GAPU_VCN3_PACKET2_NOP);
+    /* Reject invalid seg0 base exceeding 18-bit SOC15 PACKET0 field. */
+    assert(gapu_vcn_build_decode_ib(ib_dw, 64u, GAPU_VCN3_MAX_SEG_BASE + 1u, &ib_addrs) == 0u);
 
     uint32_t rb_dw[32];
-    size_t rb_len = gapu_vcn_build_rb_submit(rb_dw, 32u, 0x0000001002000000ULL, (uint32_t)ib_len,
-                                             0x0000001002001000ULL, 42u);
-    assert(rb_len >= 6u);
-    /* Reject >44-bit DMA address in RB submit. */
-    assert(gapu_vcn_build_rb_submit(rb_dw, 32u, 0x0000100000000000ULL, (uint32_t)ib_len,
-                                    0x0000001002001000ULL, 42u) == 0u);
+    size_t rb_len = gapu_vcn_build_rb_submit(rb_dw, 32u, vcn_seg0,
+                                             0x000000F402000000ULL, (uint32_t)ib_len,
+                                             0x000000F402001000ULL, 42u);
+    assert(rb_len == 16u);
+    assert(rb_dw[0] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_LMI_RBC_IB_VMID, 0u));
+    assert(rb_dw[1] == 0u);
+    assert(rb_dw[2] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_LMI_RBC_IB_64BIT_BAR_LO, 0u));
+    assert(rb_dw[6] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_RBC_IB_SIZE, 0u));
+    assert(rb_dw[7] == (uint32_t)ib_len);
+    assert(rb_dw[8] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_CONTEXT_ID, 0u));
+    assert(rb_dw[9] == 42u);
+    assert(rb_dw[14] == GAPU_VCN3_PACKET0(vcn_seg0 + GAPU_VCN3_MMUVD_GPCOM_VCPU_CMD, 0u));
+    assert(rb_dw[15] == (GAPU_VCN3_DEC_CMD_FENCE << 1));
+    /* Reject >48-bit GPU MC address and misaligned fence address. */
+    assert(gapu_vcn_build_rb_submit(rb_dw, 32u, vcn_seg0, 1ULL << 48, (uint32_t)ib_len,
+                                    0x000000F402001000ULL, 42u) == 0u);
+    assert(gapu_vcn_build_rb_submit(rb_dw, 32u, vcn_seg0, 0x000000F402000000ULL, (uint32_t)ib_len,
+                                    0x000000F402001001ULL, 42u) == 0u);
+
+    /* MMHUB AGP aperture translation + disabled/OOB fail-closed checks. */
+    gapu_vcn_agp_aperture_t agp = { 0x000000u, 0x000400u, 0x0007FFu }; /* base=0, bot=16GiB, size=16GiB */
+    uint64_t mc_out = 0ULL;
+    assert(gapu_vcn_agp_translate(&agp, 0x0000000100200000ULL, 4096u, &mc_out));
+    assert(mc_out == (((uint64_t)0x400u << 24) + 0x0000000100200000ULL));
+    /* Disabled AGP (Apple default BOT=0xFFFFFF > TOP=0) must fail closed. */
+    gapu_vcn_agp_aperture_t agp_off = { 0u, 0x00FFFFFFu, 0u };
+    assert(!gapu_vcn_agp_translate(&agp_off, 0x0000000100200000ULL, 4096u, &mc_out) && mc_out == 0ULL);
+    /* Dead bus 0xFFFFFFFF and out-of-aperture range fail closed. */
+    gapu_vcn_agp_aperture_t agp_dead = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    assert(!gapu_vcn_agp_translate(&agp_dead, 0x100000ULL, 4096u, &mc_out));
+    assert(!gapu_vcn_agp_translate(&agp, 0x0000000400000000ULL, 4096u, &mc_out));
+
+    /* RBC plan validation. */
+    gapu_vcn_rbc_plan_t rplan;
+    memset(&rplan, 0, sizeof(rplan));
+    rplan.vcn_seg0_base   = vcn_seg0;
+    rplan.ring_mc_addr    = 0x000000F403000000ULL;
+    rplan.ring_size_bytes = 4096u;
+    rplan.idle_timeout_ms = 25u;
+    uint32_t bufsz = 0u;
+    assert(gapu_vcn_rbc_plan_valid(&rplan, &bufsz) && bufsz == 12u);
+    rplan.ring_size_bytes = 3000u; /* non-power-of-two rejected */
+    assert(!gapu_vcn_rbc_plan_valid(&rplan, &bufsz));
 
     uint8_t evicted = 0xFFu;
     assert(gapu_vcn_dpb_evict_lru(&dpb, &evicted) && evicted == 1u);
     gapu_vcn_dpb_unbind_handle(&dpb, 100u);
+}
+
+static bool dummy_mp0_r(void *ctx, uint32_t reg, uint32_t *out) {
+    (void)ctx; (void)reg; *out = 0u; return true;
+}
+static bool dummy_mp0_w(void *ctx, uint32_t reg, uint32_t val) {
+    (void)ctx; (void)reg; (void)val; return true;
+}
+static bool dummy_alloc_mc(void *ctx, size_t sz, uint32_t align,
+                           gapu_psp13_mem_domain_t dom, gapu_psp13_mc_buf_t *out) {
+    (void)ctx; (void)sz; (void)align; (void)dom; (void)out; return false;
+}
+static void dummy_free_mc(void *ctx, gapu_psp13_mc_buf_t *buf) {
+    (void)ctx; (void)buf;
+}
+
+static void test_psp13_and_smu13_unit(void) {
+    /* 1. PSP 13 Apple FW enum mapping & hard skip invariants. */
+    gapu_psp_hw_fw_type_t hw = GAPU_PSP_HW_FW_NONE;
+    bool skip = false;
+
+    /* DMCUB is ALWAYS hard-skipped regardless of no_vcn. */
+    assert(gapu_psp13_should_skip_hw_fw(GAPU_PSP_HW_FW_DMUB, false));
+    assert(gapu_psp13_should_skip_hw_fw(GAPU_PSP_HW_FW_DMUB, true));
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_DMCUB, false, &hw, &skip) && skip);
+
+    /* VCN0 / VCN0_RAM load normally when no_vcn=false, skip when no_vcn=true. */
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_VCN0, false, &hw, &skip));
+    assert(hw == GAPU_PSP_HW_FW_VCN && !skip);
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_VCN0, true, &hw, &skip));
+    assert(hw == GAPU_PSP_HW_FW_VCN && skip);
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_VCN0_RAM, true, &hw, &skip) && skip);
+
+    /* Discrete-only IPs always skipped cleanly. */
+    static const uint32_t kDiscreteSkip[] = {
+        GAPU_APPLE_PSP_FW_SMU, GAPU_APPLE_PSP_FW_SDMA1, GAPU_APPLE_PSP_FW_RLC_P,
+        GAPU_APPLE_PSP_FW_VCN1, GAPU_APPLE_PSP_FW_VCN1_RAM, GAPU_APPLE_PSP_FW_TAP_GLOBAL,
+        GAPU_APPLE_PSP_FW_TAP_SE0, GAPU_APPLE_PSP_FW_TAP_SE3
+    };
+    for (size_t i = 0u; i < sizeof(kDiscreteSkip) / sizeof(kDiscreteSkip[0]); ++i) {
+        assert(gapu_psp13_map_apple_fw_type(kDiscreteSkip[i], false, &hw, &skip) && skip);
+    }
+
+    /* Core APU GFX/SDMA/RLC/TOC enums map cleanly without skip. */
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_CE, false, &hw, &skip) &&
+           hw == GAPU_PSP_HW_FW_CP_CE && !skip);
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_MEC1_JT, false, &hw, &skip) &&
+           hw == GAPU_PSP_HW_FW_CP_MEC_ME1 && !skip);
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_RLC_DRAM, false, &hw, &skip) &&
+           hw == GAPU_PSP_HW_FW_RLC_DRAM && !skip);
+    assert(gapu_psp13_map_apple_fw_type(GAPU_APPLE_PSP_FW_SDMA0, false, &hw, &skip) &&
+           hw == GAPU_PSP_HW_FW_SDMA0 && !skip);
+    assert(!gapu_psp13_map_apple_fw_type(0x999u, false, &hw, &skip));
+
+    /* PSP 13 context init & SOS-dead fail-closed check. */
+    gapu_psp13_ctx_t pctx;
+    gapu_psp13_ops_t pops;
+    memset(&pops, 0, sizeof(pops));
+    assert(gapu_psp13_init(&pctx, &pops, NULL) == GAPU_PSP13_ERR_INVALID_ARG);
+    pops.mp0_read32  = dummy_mp0_r;
+    pops.mp0_write32 = dummy_mp0_w;
+    pops.alloc_mc    = dummy_alloc_mc;
+    pops.free_mc     = dummy_free_mc;
+    assert(gapu_psp13_init(&pctx, &pops, NULL) == GAPU_PSP13_OK);
+    assert(!gapu_psp13_is_sos_alive(&pctx)); /* C2PMSG_81 == 0 */
+    assert(gapu_psp13_hw_init(&pctx, NULL, 0u, NULL, 0u) == GAPU_PSP13_ERR_SOS_NOT_ALIVE);
+
+    /* 2. SMU 13.0.5 & 13.0.8 wire sizes, message tables, & fallback clocks/metrics. */
+    assert(sizeof(gapu_smu13_0_5_metrics_t) == 36u);
+    assert(sizeof(gapu_smu13_0_5_dpm_clocks_t) == 176u);
+    assert(sizeof(gapu_smu13_0_8_metrics_t) == 116u);
+    assert(sizeof(gapu_smu13_0_8_dpm_clocks_t) == 304u);
+
+    gapu_smu13_msg_table_t t05, t08;
+    gapu_smu13_get_msg_table(GAPU_SMU13_VER_13_0_5, &t05);
+    gapu_smu13_get_msg_table(GAPU_SMU13_VER_13_0_8, &t08);
+    assert(t05.reg_msg == GAPU_SMU13_0_5_REG_MSG && t05.reg_resp == GAPU_SMU13_0_5_REG_RESP);
+    assert(t05.allow_gfxoff == 0x16u && t05.disallow_gfxoff == 0x17u);
+    assert(t05.set_driver_dram_addr_hi == 0x0Bu && t05.transfer_table_smu2dram == 0x0Du);
+    assert(t08.reg_msg == GAPU_SMU13_0_8_REG_MSG && t08.reg_resp == GAPU_SMU13_0_8_REG_RESP);
+    assert(t08.allow_gfxoff == 0x19u && t08.disallow_gfxoff == 0x1Au);
+    assert(t08.set_driver_dram_addr_hi == 0x0Du && t08.transfer_table_smu2dram == 0x0Fu);
+    assert(t08.disallow_zstates == 0x26u && t05.disallow_zstates == 0u);
+
+    gapu_smu13_ctx_t sctx;
+    gapu_smu13_ops_t sops;
+    memset(&sops, 0, sizeof(sops));
+    assert(!gapu_smu13_init(&sctx, &sops, NULL));
+    sops.smn_read32  = dummy_mp0_r;
+    sops.smn_write32 = dummy_mp0_w;
+    gapu_smu13_config_t scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.version = GAPU_SMU13_VER_13_0_5;
+    assert(gapu_smu13_init(&sctx, &sops, &scfg));
+
+    gapu_smu13_metrics_t smet;
+    assert(!gapu_smu13_get_metrics(&sctx, false, &smet)); /* not alive -> fallback */
+    assert(!smet.live && smet.gfxclk_mhz == 400u && smet.power_limit_w == 65u);
+
+    uint32_t clk_lo = 0u, clk_hi = 0u;
+    assert(gapu_smu13_get_clock_limits(&sctx, GAPU_SMU_CLK_GFXCLK, &clk_lo, &clk_hi));
+    assert(clk_lo == 400u && clk_hi == 2200u);
+    uint32_t levels[8];
+    assert(gapu_smu13_get_clock_levels(&sctx, GAPU_SMU_CLK_SOCCLK, levels, 8u) == 4u);
+    assert(levels[0] == 600u && levels[3] == 1200u);
 }
 
 int main(void) {
@@ -1970,6 +2285,7 @@ int main(void) {
     test_dcn_core();
     test_dcn_advanced();
     test_codec_parse_and_vcn_rdecode();
-    printf("PASS: GarnetAPU Phase 0 + 1A + 1B + 2 host common tests\n");
+    test_psp13_and_smu13_unit();
+    printf("PASS: GarnetAPU Phase 0 + 1A + 1B + 2 + Sprint 2 host common tests\n");
     return 0;
 }

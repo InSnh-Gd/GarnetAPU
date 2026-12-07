@@ -280,9 +280,11 @@ static void gapuPluginStart() {
     lilu.onKextLoadForce(gKexts, kIdxCount, onKextLoad);
 
     SYSLOG("gapu",
-           "Full-SIP BootKC armed (embed_fw=%d req_mode=%d bootkc_fb=%d ih=%d pm=%d mediaext=%d dcc=%d dcnadv=%d no_vcn=%d no_gtt=%d)",
+           "Full-SIP BootKC armed (embed_fw=%d req_mode=%d psp=%s gfxoff=%s bootkc_fb=%d ih=%d pm=%d mediaext=%d dcc=%d dcnadv=%d no_vcn=%d no_gtt=%d)",
            GapuFwStore::isEmbeddedBuild() ? 1 : 0,
            static_cast<int>(GapuModePolicy::config().reqMode),
+           GapuModePolicy::config().pspAppleFallback ? "apple" : "mit",
+           GapuModePolicy::config().noGfxOff ? "clamp" : "allow",
            GapuModePolicy::config().noBootKcFb ? 0 : 1,
            GapuModePolicy::config().noIh ? 0 : 1,
            GapuModePolicy::config().noPm ? 0 : 1,
