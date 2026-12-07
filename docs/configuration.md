@@ -98,7 +98,7 @@ Full SIP prevents userspace tools from rewriting `nvram boot-args`. GarnetAPU tr
 
 - On normal healthy boots (`count == 0`), the kernel skips NVRAM writes completely to avoid SPI flash wear.
 - When `install.sh` (or `watchdog.sh --arm`) stages a test boot, it sets the counter to `1`. On boot, the kernel increments `1 -> 2`. If the system stays healthy through 60 seconds of uptime (`WindowServer` and `GarnetAPUOwner` alive, no interactive login required), the `LaunchDaemon` clears the variable back to standby.
-- If the boot panics or hangs before 60 seconds, the next boot sees `count >= 2` and automatically parks `GarnetAPU.kext` fail-closed before any hooks activate.
+- If the boot panics or hangs before 60 seconds, the next boot sees `count >= 2` and parks `GarnetAPU.kext` before any hooks activate.
 - On boards with emulated NVRAM, the `LaunchDaemon` also maintains an ESP-UUID-locked `EFI/OC/config.plist` fallback.
 
 To roll back completely and remove GarnetAPU from the ESP and `/Library`:

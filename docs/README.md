@@ -9,7 +9,7 @@ Documentation for GarnetAPU, the BootKC macOS 26 graphics, display, compute, and
 | [README.md](../README.md) | Project overview, supported GPUs, features, installation, build quick start, and credits |
 | [README.zh-CN.md](../README.zh-CN.md) | Simplified Chinese project README |
 | [CHANGES.md](../CHANGES.md) | Release changelog and verification history |
-| [CONTRIBUTING.md](../CONTRIBUTING.md) | Contribution workflow, license/hygiene rules, and required verification gates |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | Contribution workflow, license and hygiene rules, and required checks |
 | [third_party/README.md](../third_party/README.md) | External SDK setup (`MacKernelSDK`, `Lilu`) and `linux-firmware` redistribution policy |
 | [AGENTS.md](../AGENTS.md) | Agent workflow pointers, engineering invariants, and verification commands |
 
@@ -26,5 +26,5 @@ Documentation for GarnetAPU, the BootKC macOS 26 graphics, display, compute, and
 | Document | Purpose |
 | --- | --- |
 | [building.md](building.md) | Host tests/fuzzing, firmware lockfile fetch, macOS and Linux cross-compilation, MediaExtension, and offline audits |
-| [testing.md](testing.md) | Offline gates and the staged AM5 bare-metal hardware verification checklist (`UNTESTED / RELEASE-BLOCKING`) |
+| [testing.md](testing.md) | Offline checks and the staged AM5 bare-metal hardware verification checklist |
 | [tahoe-abi-notes.md](tahoe-abi-notes.md) | Verified macOS 26 Tahoe (`25G332`) kernel and userspace symbols, struct offsets, and wire protocols |

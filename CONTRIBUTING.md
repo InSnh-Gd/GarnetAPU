@@ -17,7 +17,7 @@ Contributions are welcome, including hardware probe captures (`-gapuprobe`), bug
 
 ## Required checks before opening a pull request
 
-Every pull request must pass the local offline gates:
+Run the local offline checks before opening a pull request:
 
 ```bash
 make CC=gcc test
