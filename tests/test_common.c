@@ -238,6 +238,41 @@ static void test_mode_and_gva_arbitration(void) {
     assert(gapu_nm_parse_guard_tripped(true, true, NULL, 0u));
     assert(gapu_nm_parse_guard_tripped(true, true, nm_s0, 1u));
 
+    /* Regression guard: stale NullMoth flags must NEVER affect Standalone 610M or Garnet RDNA 4. */
+    memset(&env, 0, sizeof(env));
+    env.vcn_healthy = true;
+    env.bootkc_fb_present = true;
+    env.phase1b_display_enabled = true;
+    env.physical_sink_present = true;
+    env.nmhybrid_gopfb_active = true; /* stale boot-arg with no NVIDIA GPU */
+    env.boot_arg_nv_off = true;       /* stale NVRAM/boot-arg residue */
+    /* Standalone 610M: auto -> Mode 2 vfb + GVA active; display -> Mode 3 + GVA active. */
+    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    env.requested_gva = GAPU_REQ_GVA_AUTO;
+    assert(!gapu_should_yield_to_nullmoth_gopfb(&env));
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_VFB) == GAPU_GVA_ACTIVE);
+    env.requested_mode = GAPU_REQ_MODE_DISPLAY;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_DISPLAY);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_DISPLAY) == GAPU_GVA_ACTIVE);
+    /* Garnet RDNA 4 + 610M: Mode 1 headless + GVA deferred, even with stale nmhybrid=1/!nvOff. */
+    env.garnet_pci_present = true;
+    env.boot_arg_nv_off = false;
+    env.requested_mode = GAPU_REQ_MODE_AUTO;
+    assert(!gapu_should_yield_to_nullmoth_gopfb(&env));
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_OFF);
+    assert(gapu_should_quiesce_gop(&env, GAPU_MODE_HEADLESS));
+    /* Garnet GVA disabled (garnet-gva=0) -> 610M GVA active while staying Mode 1 headless. */
+    env.boot_arg_garnet_gva_off = true;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_ACTIVE);
+    /* Garnet disabled (-garnetoff / watchdog parked) -> Mode 2 vfb + GVA active. */
+    env.boot_arg_garnet_gva_off = false;
+    env.boot_arg_garnet_off = true;
+    assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
+    assert(gapu_resolve_gva(&env, GAPU_MODE_VFB) == GAPU_GVA_ACTIVE);
+
     /* Zero-wear Full-SIP NVRAM watchdog state machine (D22). */
     assert(gapu_watchdog_parse_count((const uint8_t *)" 1\n", 3u) == 1u);
     assert(gapu_watchdog_parse_count((const uint8_t *)"2\0", 2u) == 2u);

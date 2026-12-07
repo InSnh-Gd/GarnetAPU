@@ -347,7 +347,7 @@ verify_full_sip() {
         printf '%s\n' "$loaded" | grep 'com\.nullmoth\.NMGopFB'     >/dev/null 2>&1 && has_nmgopfb=1     || true
         printf '%s\n' "$loaded" | grep 'com\.nullmoth\.NMXGPU'      >/dev/null 2>&1 && has_nmxgpu=1      || true
     fi
-    if [ -d "/Library/NullMoth" ]; then
+    if [ -d "/Library/Extensions/NVRM.kext" ] || [ -f "/Library/NullMoth/driver-version" ] || [ -d "/Library/NullMoth/kexts" ]; then
         has_nullmoth=1
     fi
     if [ -d "/Library/Extensions/NMGopFB.kext" ]; then
@@ -370,11 +370,15 @@ verify_full_sip() {
     printf '  Garnet RDNA 4      : %s (AMFIAnchor=%s)\n' \
         "$([ "$has_garnet" -eq 1 ] && printf present || printf absent)" \
         "$([ "$has_amfianchor" -eq 1 ] && printf yes || printf no)"
-    printf '  NullMoth RTX       : %s (NMGopFB=%s nmhybrid=%s guard_off=%s)\n' \
-        "$([ "$has_nullmoth" -eq 1 ] && printf present || printf absent)" \
-        "$([ "$has_nmgopfb" -eq 1 ] && printf present || printf absent)" \
-        "$([ "$nm_hybrid_active" -eq 1 ] && printf active || printf off)" \
-        "$([ "$nm_guard_off" -eq 1 ] && printf yes || printf no)"
+    if [ "$has_nullmoth" -eq 1 ] || [ "$has_nmgopfb" -eq 1 ]; then
+        printf '  NullMoth RTX       : %s (NMGopFB=%s nmhybrid=%s guard_off=%s)\n' \
+            "$([ "$has_nullmoth" -eq 1 ] && printf present || printf absent)" \
+            "$([ "$has_nmgopfb" -eq 1 ] && printf present || printf absent)" \
+            "$([ "$nm_hybrid_active" -eq 1 ] && printf active || printf off)" \
+            "$([ "$nm_guard_off" -eq 1 ] && printf yes || printf no)"
+    else
+        printf '  NullMoth RTX       : absent\n'
+    fi
     printf '  Legacy /L/E FBKext : %s\n' "$([ "$has_legacy_le" -eq 1 ] && printf 'present (breaks Full-SIP)' || printf absent)"
 
     if [ "$has_nmxgpu" -eq 1 ]; then

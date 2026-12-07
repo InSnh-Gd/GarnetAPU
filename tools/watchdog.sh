@@ -117,7 +117,7 @@ detect_coexistence_stack() {
             has_nullmoth=1
         fi
     fi
-    if [ -d "/Library/NullMoth" ]; then
+    if [ -d "/Library/Extensions/NVRM.kext" ] || [ -f "/Library/NullMoth/driver-version" ] || [ -d "/Library/NullMoth/kexts" ]; then
         has_nullmoth=1
     fi
     if [ "$has_garnet" -eq 1 ] && [ "$has_nullmoth" -eq 1 ]; then
