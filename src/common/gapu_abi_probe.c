@@ -182,6 +182,151 @@ bool gapu_probe_psp_staging_offsets(const uint8_t *code,
     return true;
 }
 
+bool gapu_probe_psp_sw_layout(const uint8_t        *code,
+                              size_t                len,
+                              gapu_psp_sw_layout_t *out) {
+    if (!code || !out || len < 64u) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+
+    /* Find repeated mov $imm32, %esi/%edx (ctx_size passed to cos_alloc + cos_zero). */
+    uint32_t sz_cands[16];
+    uint32_t sz_hits[16];
+    size_t   nsz      = 0;
+    uint32_t ctx_size = 0;
+
+    for (size_t i = 0; i + 5u <= len; ++i) {
+        if (is_next_fn_prologue(code, i, len)) {
+            break;
+        }
+        if (code[i] == 0xbeu || code[i] == 0xbau) {
+            uint32_t imm = rd_le32(code + i + 1);
+            if (imm >= 0x1000u && imm <= 0x20000u && (imm & 7u) == 0u) {
+                size_t k = 0;
+                for (; k < nsz; ++k) {
+                    if (sz_cands[k] == imm) {
+                        sz_hits[k]++;
+                        if (sz_hits[k] >= 2u && ctx_size == 0u) {
+                            ctx_size = imm;
+                        }
+                        break;
+                    }
+                }
+                if (k == nsz && nsz < 16u) {
+                    sz_cands[nsz] = imm;
+                    sz_hits[nsz]  = 1u;
+                    nsz++;
+                }
+            }
+        }
+    }
+
+    uint32_t in_size  = 0;
+    uint32_t out_size = 0;
+    for (size_t i = 0; i + 3u <= len; ++i) {
+        if (is_next_fn_prologue(code, i, len)) {
+            break;
+        }
+        size_t op = i;
+        if (code[op] == 0x41u && op + 4u <= len) {
+            op++;
+        }
+        /* cmp dword ptr [reg], imm32 -> [41] 81 (mod=00, reg=7, rm!=4,5) imm32 */
+        if (code[op] == 0x81u && op + 6u <= len) {
+            uint8_t modrm = code[op + 1];
+            uint8_t rm    = (uint8_t)(modrm & 7u);
+            if ((modrm & 0xf8u) == 0x38u && rm != 4u && rm != 5u) {
+                uint32_t imm = rd_le32(code + op + 2);
+                if (in_size == 0u && imm >= 0x100u && imm <= 0x1000u && (imm & 3u) == 0u) {
+                    in_size = imm;
+                    i = op + 5u;
+                    continue;
+                }
+            }
+        }
+        /* cmp dword ptr [reg], imm8 -> [41] 83 (mod=00, reg=7, rm!=4,5) imm8 */
+        if (in_size != 0u && out_size == 0u && code[op] == 0x83u && op + 3u <= len) {
+            uint8_t modrm = code[op + 1];
+            uint8_t rm    = (uint8_t)(modrm & 7u);
+            if ((modrm & 0xf8u) == 0x38u && rm != 4u && rm != 5u) {
+                uint32_t imm = code[op + 2];
+                if (imm >= 0x10u && imm <= 0x7fu && (imm & 7u) == 0u) {
+                    out_size = imm;
+                    i = op + 2u;
+                    continue;
+                }
+            }
+        }
+    }
+
+    if (ctx_size == 0u || in_size == 0u || out_size == 0u) {
+        return false;
+    }
+    out->ctx_size      = ctx_size;
+    out->init_in_size  = in_size;
+    out->init_out_size = out_size;
+    return true;
+}
+
+bool gapu_probe_psp_hw_table(const uint8_t *code,
+                             size_t         len,
+                             uint32_t      *out_min_off,
+                             uint32_t      *out_max_off,
+                             uint32_t      *out_count) {
+    if (!code || !out_min_off || !out_max_off || !out_count || len < 64u) {
+        return false;
+    }
+    uint32_t min_off = 0xFFFFFFFFu;
+    uint32_t max_off = 0u;
+    uint32_t count   = 0u;
+
+    /* Match `lea rax, [rip+rel32]` (48 8d 05 xx xx xx xx) followed by `mov [reg+disp], rax`. */
+    for (size_t i = 0; i + 11u <= len; ++i) {
+        if (is_next_fn_prologue(code, i, len)) {
+            break;
+        }
+        if (code[i] != 0x48u || code[i + 1] != 0x8du || code[i + 2] != 0x05u) {
+            continue;
+        }
+        size_t st = i + 7u;
+        if ((code[st] != 0x48u && code[st] != 0x49u) || code[st + 1] != 0x89u) {
+            continue;
+        }
+        uint8_t modrm = code[st + 2];
+        uint8_t mod   = (uint8_t)(modrm >> 6);
+        uint8_t reg   = (uint8_t)((modrm >> 3) & 7u);
+        uint8_t rm    = (uint8_t)(modrm & 7u);
+        if (reg != 0u || rm == 4u || rm == 5u) {
+            continue;
+        }
+        uint32_t off = 0u;
+        if (mod == 1u && st + 4u <= len) {
+            if ((code[st + 3] & 0x80u) != 0u) {
+                continue;
+            }
+            off = code[st + 3];
+        } else if (mod == 2u && st + 7u <= len) {
+            off = rd_le32(code + st + 3);
+        } else {
+            continue;
+        }
+        if (off >= 0x08u && off <= 0x200u && (off & 7u) == 0u) {
+            if (off < min_off) min_off = off;
+            if (off > max_off) max_off = off;
+            count++;
+        }
+    }
+
+    if (count < 12u || min_off > max_off) {
+        return false;
+    }
+    *out_min_off = min_off;
+    *out_max_off = max_off;
+    *out_count   = count;
+    return true;
+}
+
 bool gapu_probe_smu_sw_layout(const uint8_t        *code,
                               size_t                len,
                               gapu_smu_sw_layout_t *out) {

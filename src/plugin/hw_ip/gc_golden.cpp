@@ -185,7 +185,7 @@ void hookSetGpuRestart(void *cpCtx) {
         rec = GapuIpDiscovery::currentOwnedDevice();
     }
     if (rec) {
-        IOLog("GarnetAPU: [gc] setGPURestart — replaying 610M golden state + MMHUB ADM + DisallowGfxOff\n");
+        IOLog("GarnetAPU: [gc] setGPURestart — replaying 610M golden state + MMHUB ADM\n");
         GapuGcGolden::replayPostResetState(*rec);
     }
 }
@@ -201,7 +201,7 @@ void flushCacheLine(const void *addr) {
     __asm__ __volatile__("mfence; clflush (%0); mfence" : : "r"(addr) : "memory");
 }
 
-void applyGoldenRegisters(GapuDeviceRecord &rec) {
+static void writeGoldenRegistersBody(GapuDeviceRecord &rec) {
     if (!rec.profile || !rec.ipDiscReady) {
         return;
     }
@@ -227,6 +227,18 @@ void applyGoldenRegisters(GapuDeviceRecord &rec) {
            rec.profile->gb_addr_config, rec.profile->gl2c_addr_match_mask);
 }
 
+void applyGoldenRegisters(GapuDeviceRecord &rec) {
+    if (!rec.profile || !rec.ipDiscReady) {
+        return;
+    }
+    // Scope DisallowGfxOff strictly to the golden-register programming window.
+    (void)GapuSmu13::gfxOffControl(rec, false);
+    writeGoldenRegistersBody(rec);
+    if (!GapuModePolicy::config().noGfxOff) {
+        (void)GapuSmu13::gfxOffControl(rec, true);
+    }
+}
+
 void applyMmhubAdmBit(GapuDeviceRecord &rec) {
     if (!rec.ipDiscReady || rec.mmhubSeg1Base == 0u) {
         return;
@@ -245,9 +257,16 @@ void applyMmhubAdmBit(GapuDeviceRecord &rec) {
 }
 
 void replayPostResetState(GapuDeviceRecord &rec) {
-    applyGoldenRegisters(rec);
+    // Keep DisallowGfxOff continuously held across golden + MMHUB ADM replay,
+    // then re-allow GFXOFF unless gapunogfxoff=1 is set.
+    (void)GapuSmu13::gfxOffControl(rec, false);
+    writeGoldenRegistersBody(rec);
     applyMmhubAdmBit(rec);
-    GapuSmu13::disallowGfxOffAndZstates(rec);
+    if (GapuModePolicy::config().noGfxOff) {
+        GapuSmu13::disallowGfxOffAndZstates(rec);
+    } else {
+        (void)GapuSmu13::gfxOffControl(rec, true);
+    }
 }
 
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {

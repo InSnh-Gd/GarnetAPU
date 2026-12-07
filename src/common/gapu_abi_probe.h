@@ -24,6 +24,12 @@ typedef struct {
 } gapu_smu_sw_layout_t;
 
 typedef struct {
+    uint32_t ctx_size;
+    uint32_t init_in_size;
+    uint32_t init_out_size;
+} gapu_psp_sw_layout_t;
+
+typedef struct {
     uint32_t num_slots_off;
     uint32_t array_start_off;
     uint32_t slot_stride;
@@ -58,6 +64,18 @@ bool gapu_probe_psp_staging_offsets(const uint8_t *code,
                                     size_t         len,
                                     uint32_t      *out_mc_off,
                                     uint32_t      *out_cpu_off);
+
+/* Extract pspCtx allocation size and initIn/initOut struct sizes from _psp_sw_init. */
+bool gapu_probe_psp_sw_layout(const uint8_t        *code,
+                              size_t                len,
+                              gapu_psp_sw_layout_t *out);
+
+/* Extract hwOut callback pointer range [min_off..max_off] from _psp_hw_init. */
+bool gapu_probe_psp_hw_table(const uint8_t *code,
+                             size_t         len,
+                             uint32_t      *out_min_off,
+                             uint32_t      *out_max_off,
+                             uint32_t      *out_count);
 
 /* Extract smuCtx allocation size and initIn/initOut struct sizes from _smu_sw_init. */
 bool gapu_probe_smu_sw_layout(const uint8_t        *code,
