@@ -195,6 +195,8 @@ bool init() {
     gCfg.umdBackend       = 0;
     gCfg.dccEnabled       = true;
     gCfg.dcnAdvEnabled    = false;
+    gCfg.pspAppleFallback = false;
+    gCfg.noGfxOff         = false;
 
     gCfg.bootArgOff          = checkKernelArgument(GAPU_ARG_OFF);
     gCfg.probeMode           = checkKernelArgument(GAPU_ARG_PROBE);
@@ -258,6 +260,14 @@ bool init() {
     }
     if (PE_parse_boot_argn(GAPU_ARG_DCN_ADV, &u32, sizeof(u32))) {
         gCfg.dcnAdvEnabled = (u32 != 0u);
+    }
+    if (parseStringArg(GAPU_ARG_PSP, val, sizeof(val))) {
+        gCfg.pspAppleFallback = (strcmp(val, "apple") == 0);
+    }
+    if (PE_parse_boot_argn(GAPU_ARG_NOGFXOFF, &u32, sizeof(u32))) {
+        gCfg.noGfxOff = (u32 != 0u);
+    } else if (checkKernelArgument("-gapunogfxoff")) {
+        gCfg.noGfxOff = true;
     }
     if (PE_parse_boot_argn(GAPU_ARG_NV_DISABLE, &u32, sizeof(u32)) && u32 != 0u) {
         gCfg.nvOff = true;

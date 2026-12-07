@@ -75,6 +75,8 @@
 #define GAPU_ARG_NOMEDIAEXT         "-gapunomediaext"
 #define GAPU_ARG_DCC                "gapudcc"
 #define GAPU_ARG_DCN_ADV            "gapudcnadv"
+#define GAPU_ARG_PSP                "gapupsp"
+#define GAPU_ARG_NOGFXOFF           "gapunogfxoff"
 
 /* Dedicated Full-SIP non-system vendor GUID NVRAM watchdog key (zero-wear, disjoint from Garnet) */
 #define GAPU_WATCHDOG_VENDOR_GUID   "47415055-6172-4E65-8061-707557646F67"

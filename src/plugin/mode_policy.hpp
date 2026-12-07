@@ -26,6 +26,8 @@ struct GapuBootConfig {
     bool            noMediaExt;      // -gapunomediaext
     bool            dccEnabled;      // gapudcc=0|1 (default 1)
     bool            dcnAdvEnabled;   // gapudcnadv=1 (default 0)
+    bool            pspAppleFallback;// gapupsp=apple (default false: MIT native PSP 13)
+    bool            noGfxOff;        // gapunogfxoff=1 (default false: AllowGfxOff passthrough)
     bool            noWatchdog;      // -gapunowatchdog
     bool            watchdogEager;   // gapuwatchdog-eager=1
     bool            watchdogParked;  // GarnetAPUBootWatchdog >= 2
