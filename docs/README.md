@@ -8,6 +8,7 @@ Documentation for GarnetAPU, the BootKC macOS 26 graphics, display, compute, and
 | --- | --- |
 | [README.md](../README.md) | Project overview, supported GPUs, features, installation, build quick start, and credits |
 | [README.zh-CN.md](../README.zh-CN.md) | Simplified Chinese project README |
+| [CHANGES.md](../CHANGES.md) | Release changelog and verification history |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Contribution workflow, license/hygiene rules, and required verification gates |
 | [third_party/README.md](../third_party/README.md) | External SDK setup (`MacKernelSDK`, `Lilu`) and `linux-firmware` redistribution policy |
 | [AGENTS.md](../AGENTS.md) | Agent workflow pointers, engineering invariants, and verification commands |

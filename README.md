@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-GarnetAPU is an open-source macOS 26 graphics, display, compute, and video driver for integrated AMD Radeon 610M (RDNA 2) GPUs on x86_64 OpenCore systems. It ships as a single BootKC `Lilu.kext` plugin (`GarnetAPU.kext`) with an optional AV1/VP9 `MediaExtension`, leaving `/Library/Extensions` untouched.
+GarnetAPU is an open-source macOS 26 graphics, display, compute, and video driver for integrated AMD Radeon 610M (RDNA 2) GPUs on x86_64 OpenCore systems. It ships as a single BootKC `Lilu.kext` plugin (`GarnetAPU.kext`) with an optional AV1/VP9 `MediaExtension`.
 
 > [!WARNING]
 > GarnetAPU talks to GPU hardware directly and has **not** completed bare-metal hardware verification yet (deferred; tracked as release-blocking in [docs/testing.md](docs/testing.md)). A mismatched macOS build, BIOS quirk, or bad build can freeze the machine, reboot it, or produce blank or corrupted video. Keep an OpenCore `-gapuoff` rescue entry ready and test only on a dedicated machine you can recover, at your own risk; see [LICENSE](LICENSE).
@@ -203,7 +203,7 @@ make -C src/mediaext
 
 `GarnetAPU.kext` binds strictly to real `1002:164E`, `1002:13C0`, and `1002:1506` PCI devices, extracts VBIOS from ACPI `VFCT`, normalizes IP Discovery versions in `_create_discovery_tbl`, runs native PSP 13, SMU 13, and IH 5.2 engines, applies APU golden registers and MMHUB `2.3`/`2.4` remaps, splits lower real-UMA scanout/page-table allocations from lazily wired 44-bit DDR5 upper VRAM (with asynchronous `vtrim`), and serializes VCN `3.1.x` between `AMDRadeonX6000` and `AMDGarnetAPUVcnUserClient`.
 
-For display output, `AMDGarnetAPUBootDisplayController` attaches to `IOPCIDevice` at `IOProbeScore = 30000` (`IOMatchCategory = IOFramebuffer`, hosting AGDC), then dynamically synthesizes `AMDGarnetAPUFramebuffer` as a 1-hop child via `LateMetaClass` and a cloned `IOFramebuffer` vtable once `IOGraphicsFamily` loads from `SystemKernelExtensions.kc`. All three modes (headless, virtual display, and opt-in physical DCN `3.1.5`/`3.1.6`) run from the same BootKC binary.
+For display output, `AMDGarnetAPUBootDisplayController` attaches to `IOPCIDevice` at `IOProbeScore = 31000` (`IOMatchCategory = IOFramebuffer`, hosting AGDC), then dynamically synthesizes `AMDGarnetAPUFramebuffer` as a 1-hop child via `LateMetaClass` and a cloned `IOFramebuffer` vtable once `IOGraphicsFamily` loads from `SystemKernelExtensions.kc`. All three modes (headless, virtual display, and opt-in physical DCN `3.1.5`/`3.1.6`) run from the same BootKC binary.
 
 ### Boot arguments and sysctls
 
@@ -215,7 +215,7 @@ Normal installations do not need any `gapu*` boot arguments. The switches below 
 | Mode, triage, and opt-in boot arguments | `-gapuprobe` (read-only hardware probe), `gapumode=auto\|headless\|vfb\|display` (operating mode; `display` opts into Mode 3), `gapugva=auto\|prefer\|off` (`AppleGVA` arbitration), `gapupsp=apple` (Apple-compat PSP fallback), `gapunogfxoff=1` or `-gapunogfxoff` (clamp SMU `AllowGfxOff` disabled), `gapuvtrim=<MB>` (`vtrim` threshold, default `3072`, min `256`), `gapuumd=cs\|vm` (UMD patching backend), `gapudcnadv=1` (Mode 3 DSC/FRL/DP-LT/HDAU), `gapuwatchdog-eager=1` (arm watchdog on every boot) |
 | Runtime sysctls | `debug.gapu_status` (read-only driver, PSP, GFXOFF, HWLibs, framebuffer, VCN, shared-RAM, and UMD summary), `debug.gapu_vcnboost=0\|1\|2` (VCN clock boost: `0` off, `1` auto 3 s decay, `2` always) |
 
-More documentation: [docs/README.md](docs/README.md), [docs/architecture.md](docs/architecture.md), [docs/configuration.md](docs/configuration.md), [docs/coexistence.md](docs/coexistence.md), [docs/building.md](docs/building.md), [docs/testing.md](docs/testing.md), [docs/tahoe-abi-notes.md](docs/tahoe-abi-notes.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+More documentation: [CHANGES.md](CHANGES.md), [docs/README.md](docs/README.md), [docs/architecture.md](docs/architecture.md), [docs/configuration.md](docs/configuration.md), [docs/coexistence.md](docs/coexistence.md), [docs/building.md](docs/building.md), [docs/testing.md](docs/testing.md), [docs/tahoe-abi-notes.md](docs/tahoe-abi-notes.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Credits and licenses
 

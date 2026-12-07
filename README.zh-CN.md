@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-GarnetAPU 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon 610M（RDNA 2）核显图形、显示、计算与视频驱动。它以单个 BootKC `Lilu.kext` 插件（`GarnetAPU.kext`）加可选 AV1/VP9 `MediaExtension` 的形式交付，不改动 `/Library/Extensions`。
+GarnetAPU 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon 610M（RDNA 2）核显图形、显示、计算与视频驱动。它以单个 BootKC `Lilu.kext` 插件（`GarnetAPU.kext`）加可选 AV1/VP9 `MediaExtension` 的形式交付。
 
 > [!WARNING]
 > GarnetAPU 直接操作显卡硬件，且**尚未完成实体机验证**（当前延后，作为发布阻塞项记录在 [docs/testing.md](docs/testing.md)）。系统版本不匹配、主板 BIOS 差异或构建异常，都可能导致死机、重启，或输出黑屏、花屏。试用前请务必在 OpenCore 中保留可用的 `-gapuoff` 兜底启动项，仅在可随时恢复的独立测试机上使用并自担风险，详见 [LICENSE](LICENSE)。
@@ -203,7 +203,7 @@ make -C src/mediaext
 
 `GarnetAPU.kext` 只绑定原始 `1002:164E`、`1002:13C0` 与 `1002:1506` PCI 设备，在开机阶段从 ACPI `VFCT` 提取 VBIOS，在 `_create_discovery_tbl` 中归一化 IP Discovery 版本，由原生 PSP 13、SMU 13 和 IH 5.2 引擎完成硬件初始化，并重放 APU 黄金寄存器与 MMHUB `2.3`/`2.4` 映射。显存管理将固件、页表与显示扫描保留在低端 BIOS UMA 中，把大块用户态显存按需映射到 44-bit DDR5 系统内存并由异步 `vtrim` 回收；VCN `3.1.x` 的所有硬件访问在 `AMDRadeonX6000` 与 `AMDGarnetAPUVcnUserClient` 之间统一串行化。
 
-显示栈方面，`AMDGarnetAPUBootDisplayController` 以 `IOProbeScore = 30000`（`IOMatchCategory = IOFramebuffer`，承载 AGDC）直接挂在 `IOPCIDevice` 上；待 `SystemKernelExtensions.kc` 加载 `IOGraphicsFamily` 后，再通过 `LateMetaClass` 与克隆的 `IOFramebuffer` 虚表动态合成一跳子节点 `AMDGarnetAPUFramebuffer`。无头、虚拟显示和按需物理 DCN `3.1.5`/`3.1.6` 三种模式共用同一个 BootKC 二进制。
+显示栈方面，`AMDGarnetAPUBootDisplayController` 以 `IOProbeScore = 31000`（`IOMatchCategory = IOFramebuffer`，承载 AGDC）直接挂在 `IOPCIDevice` 上；待 `SystemKernelExtensions.kc` 加载 `IOGraphicsFamily` 后，再通过 `LateMetaClass` 与克隆的 `IOFramebuffer` 虚表动态合成一跳子节点 `AMDGarnetAPUFramebuffer`。无头、虚拟显示和按需物理 DCN `3.1.5`/`3.1.6` 三种模式共用同一个 BootKC 二进制。
 
 ### 启动参数与 sysctl
 
@@ -215,7 +215,7 @@ make -C src/mediaext
 | 模式、排障与按需开关 | `-gapuprobe`（只读硬件探测）、`gapumode=auto\|headless\|vfb\|display`（工作模式；`display` 按需开启 Mode 3）、`gapugva=auto\|prefer\|off`（`AppleGVA` 仲裁）、`gapupsp=apple`（回退苹果兼容 PSP 钩子）、`gapunogfxoff=1` 或 `-gapunogfxoff`（强制关闭 SMU `AllowGfxOff`）、`gapuvtrim=<MB>`（`vtrim` 阈值，默认 `3072`，最小 `256`）、`gapuumd=cs\|vm`（用户态补丁后端）、`gapudcnadv=1`（开启 Mode 3 DSC/FRL/DP-LT/HDAU）、`gapuwatchdog-eager=1`（每次开机都启用看门狗） |
 | 运行时 sysctl | `debug.gapu_status`（只读状态摘要：驱动、PSP、GFXOFF、HWLibs、帧缓冲、VCN、共享内存与用户态补丁计数）、`debug.gapu_vcnboost=0\|1\|2`（VCN 提速模式：`0` 关闭、`1` 自动 3 秒回落、`2` 常驻） |
 
-更多文档：[docs/README.md](docs/README.md)、[docs/architecture.md](docs/architecture.md)、[docs/configuration.md](docs/configuration.md)、[docs/coexistence.md](docs/coexistence.md)、[docs/building.md](docs/building.md)、[docs/testing.md](docs/testing.md)、[docs/tahoe-abi-notes.md](docs/tahoe-abi-notes.md)、[CONTRIBUTING.md](CONTRIBUTING.md)。
+更多文档：[CHANGES.md](CHANGES.md)、[docs/README.md](docs/README.md)、[docs/architecture.md](docs/architecture.md)、[docs/configuration.md](docs/configuration.md)、[docs/coexistence.md](docs/coexistence.md)、[docs/building.md](docs/building.md)、[docs/testing.md](docs/testing.md)、[docs/tahoe-abi-notes.md](docs/tahoe-abi-notes.md)、[CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 致谢与许可证
 

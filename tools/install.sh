@@ -506,6 +506,9 @@ if [ "$MODE" = "restore" ]; then
 fi
 
 PLUGIN_SRC="$BUILD_DIR/plugin/GarnetAPU.kext"
+if [ ! -d "$PLUGIN_SRC" ] && [ -d "$ROOT_DIR/GarnetAPU.kext" ]; then
+    PLUGIN_SRC="$ROOT_DIR/GarnetAPU.kext"
+fi
 
 verify_kext_bundle "$PLUGIN_SRC" "GarnetAPU"
 
@@ -531,4 +534,4 @@ install_watchdog
 if [ "$APPLY_GVA_DEFAULTS" -eq 1 ]; then
     apply_gva_defaults
 fi
-printf 'OK: GarnetAPU install (%s, 100%% BootKC single-kext) completed cleanly\n' "$MODE"
+printf 'OK: GarnetAPU install (%s, BootKC single-kext) completed cleanly\n' "$MODE"
