@@ -17,7 +17,7 @@ OS_PROFILES = {
     "tahoe": {
         "label": "macOS 26.x Tahoe (Darwin 25.x)",
         "min_darwin": 25,
-        "notes": "Verified baseline: 25G332 BootKC + SysKC + DSC (100% BootKC single-kext).",
+        "notes": "Verified baseline: 25G332 BootKC + SysKC + DSC (BootKC single-kext).",
     },
     "sequoia": {
         "label": "macOS 15.x Sequoia (Darwin 24.x)",

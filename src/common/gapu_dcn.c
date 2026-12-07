@@ -345,7 +345,7 @@ bool gapu_dcn_decode_otg_timing(const gapu_dcn_otg_regs_t *regs,
     return true;
 }
 
-/* ---- Real MIT dmub_cmd.h VBIOS wire encoding, CW translation & HPD helpers ---- */
+/* ---- dmub_cmd.h VBIOS wire encoding, CW translation & HPD helpers ---- */
 
 static void write_le32(uint8_t *dst, uint32_t v) {
     dst[0] = (uint8_t)(v & 0xFFu);
@@ -407,13 +407,13 @@ bool gapu_dcn_build_dmcub_pclk_cmd(uint8_t           crtc_id,
 
     memset(out_cmd, 0, sizeof(*out_cmd));
 
-    /* Exact MIT dmub_cmd_header wire layout (4 bytes) */
+    /* dmub_cmd_header wire layout (4 bytes) */
     out_cmd->bytes[0] = GAPU_DMUB_CMD_TYPE_VBIOS;
     out_cmd->bytes[1] = GAPU_DMUB_VBIOS_SET_PIXEL_CLOCK;
     out_cmd->bytes[2] = 0u; /* ret_status=0, multi_cmd_pending=0, is_reg_based=0 */
     out_cmd->bytes[3] = (uint8_t)sizeof(gapu_atom_set_pixel_clock_v1_7_t);
 
-    /* Exact MIT atomfirmware.h set_pixel_clock_parameter_v1_7 payload (16 bytes, LE) */
+    /* atomfirmware.h set_pixel_clock_parameter_v1_7 payload (16 bytes, LE) */
     uint32_t pixclk_100hz = pixel_clock_khz * 10u;
     write_le32(out_cmd->bytes + 4u, pixclk_100hz);
     out_cmd->bytes[8]  = pll_id;
@@ -654,7 +654,7 @@ bool gapu_dcn_hpd_decode_iv(uint8_t   client_id,
         return false;
     }
     if (src_id == GAPU_DCN_IH_SRC_DC_HPD) {
-        /* MIT irqsrcs_dcn_1_0.h: ctx 0..5 = HPD1..6 plug/unplug, ctx 6..11 = HPD1..6 RX */
+        /* irqsrcs_dcn_1_0.h: ctx 0..5 = HPD1..6 plug/unplug, ctx 6..11 = HPD1..6 RX */
         if (src_data0 < GAPU_DCN_HPD_MAX_PINS) {
             *out_hpd_idx = src_data0;
             if (out_is_rx != NULL) {

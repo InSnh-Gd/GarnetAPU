@@ -153,7 +153,7 @@ extern "C" {
 /* HPD0..5 DC_HPD_CONTROL bitfields */
 #define GAPU_DCN_HPD_CONTROL_EN_MASK              0x10000000u
 
-/* IH 5.2 DCN 3.1.5 / 3.1.6 HPD IV identifiers (MIT irqsrcs_dcn_1_0.h) */
+/* IH 5.2 DCN 3.1.5 / 3.1.6 HPD IV identifiers (irqsrcs_dcn_1_0.h) */
 #define GAPU_DCN_IH_CLIENT_DCE                    0x04u
 #define GAPU_DCN_IH_SRC_DC_HPD                    0x09u /* DCN_1_0__SRCID__DC_HPD1_INT (ctx 0..5 HPD, 6..11 RX) */
 #define GAPU_DCN_IH_SRC_DC_HPD_LEGACY             0x2Au /* Legacy DCE HPD src_id compat */
@@ -350,13 +350,13 @@ bool gapu_dcn_calc_otg_timing(const gapu_dcn_timing_t *timing,
 bool gapu_dcn_decode_otg_timing(const gapu_dcn_otg_regs_t *regs,
                                 gapu_dcn_timing_t         *out_timing);
 
-/* ---- Real MIT dmub_cmd.h VBIOS wire encoding & DMCUB CW translation ---- */
+/* ---- dmub_cmd.h VBIOS wire encoding & DMCUB CW translation ---- */
 #define GAPU_DMUB_CMD_SIZE_BYTES                      64u
 #define GAPU_DMUB_CMD_HEADER_BYTES                    4u
 #define GAPU_DMUB_CMD_MAX_PAYLOAD_BYTES               60u
 
 /*
- * Real MIT Linux dmub_cmd.h command type & VBIOS subtype ABI:
+ * Linux dmub_cmd.h command type & VBIOS subtype ABI:
  *   DMUB_CMD__VBIOS = 128 (note: 66 is DMUB_CMD__ABM in upstream dmub_cmd.h)
  *   enum dmub_cmd_vbios_type:
  *     0 = DIGX_ENCODER_CONTROL, 1 = DIG1_TRANSMITTER_CONTROL,
@@ -396,7 +396,7 @@ bool gapu_dcn_decode_otg_timing(const gapu_dcn_otg_regs_t *regs,
 #define GAPU_ATOM_PCLK_V7_MISC_ATOMIC_UPDATE          0x40u
 #define GAPU_ATOM_PCLK_V7_MISC_FORCE_SS_DIS           0x80u
 
-/* Exact 4-byte MIT dmub_cmd_header wire layout (little-endian). */
+/* 4-byte dmub_cmd_header wire layout (little-endian). */
 typedef struct __attribute__((packed)) {
     uint8_t type;          /* byte 0: enum dmub_cmd_type (DMUB_CMD__VBIOS = 128) */
     uint8_t sub_type;      /* byte 1: enum dmub_cmd_vbios_type (SET_PIXEL_CLOCK = 2) */
@@ -404,7 +404,7 @@ typedef struct __attribute__((packed)) {
     uint8_t payload_bytes; /* byte 3: bits[5:0]=payload size excluding 4B header (<= 60) */
 } gapu_dmub_cmd_header_t;
 
-/* Exact 16-byte MIT atomfirmware.h set_pixel_clock_parameter_v1_7 payload. */
+/* 16-byte atomfirmware.h set_pixel_clock_parameter_v1_7 payload. */
 typedef struct __attribute__((packed)) {
     uint32_t pixclk_100hz;     /* Target pixel clock in units of 100 Hz (khz * 10) */
     uint8_t  pll_id;           /* ATOM_PPLL0 / ATOM_PHY_PLL0..n */

@@ -11,9 +11,9 @@ Performs three strict offline checks (exiting non-zero on any failure):
        flags any PC-relative / branch / RIP-relative instruction inside the 6-byte
        Lilu MediumJump overwrite window (DANGER_6B), and permits ONLY explicitly
        allowlisted entries whose source-level safety guard is verified present.
-  2. 100% BootKC Single-Kext Undefined Import Audit:
+  2. BootKC Single-Kext Undefined Import Audit:
      - Runs llvm-nm -u (or nm -u) on the built GarnetAPU Mach-O executable.
-     - Verifies 100% of undefined symbols resolve in BootKernelExtensions.kc or
+     - Verifies every undefined symbol resolves in BootKernelExtensions.kc or
        Lilu's exported symbol table, with ZERO SysKC-only static imports.
   3. Lilu tempExecutableMemory Budget Check:
      - Computes GarnetAPU's Lilu tempExecutableMemory footprint for 6B slotted
@@ -836,7 +836,7 @@ def main() -> int:
         report.hooks.append(entry_info)
 
     # ------------------------------------------------------------------
-    # Check (b): 100% BootKC Single-Kext Undefined Import Audit
+    # Check (b): BootKC Single-Kext Undefined Import Audit
     # ------------------------------------------------------------------
     if not args.source_only:
         nm_bin = find_nm()

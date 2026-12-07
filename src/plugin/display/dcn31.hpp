@@ -11,7 +11,7 @@
 
 namespace GapuDcn31 {
 
-// Injectable Track 1 IH 5.2 ICM VBL & HPD registrar callbacks (zero circular dependency).
+// Injectable IH 5.2 ICM VBL and HPD registrar callbacks (avoids circular dependency).
 using VblCallbackFn   = void (*)(uint32_t headIdx, void *ctx);
 using VblRegisterFn   = bool (*)(uint32_t headIdx, VblCallbackFn cb, void *ctx);
 using VblUnregisterFn = void (*)(uint32_t headIdx);
@@ -20,7 +20,7 @@ using HpdCallbackFn   = void (*)(uint32_t hpdIdx, bool isRxPulse, void *ctx);
 using HpdRegisterFn   = bool (*)(uint32_t hpdIdx, HpdCallbackFn cb, void *ctx);
 using HpdUnregisterFn = void (*)(uint32_t hpdIdx);
 
-// Injectable Track 2 Shared-RAM lower-UMA validator callback (fallback uses configMemsizeMB/bar0).
+// Injectable Shared-RAM lower-UMA validator callback (fallback uses configMemsizeMB/bar0).
 using UmaValidatorFn = bool (*)(GapuDeviceRecord *rec, uint64_t mcAddr, uint64_t sizeBytes);
 
 // Internal framebuffer VBL & HPD sinks registered by fb_latebind / display_controller for Mode 3 heads.

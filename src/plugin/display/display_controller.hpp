@@ -11,7 +11,7 @@
 struct GapuDeviceRecord;
 
 /*
- * 100% BootKC Full-SIP 1-hop display controller living directly inside GarnetAPU.kext
+ * BootKC Full-SIP display controller living directly inside GarnetAPU.kext
  * (zero IOGraphicsFamily or IONDRVSupport static imports).
  *
  * Supports:
@@ -20,7 +20,7 @@ struct GapuDeviceRecord;
  *   - Mode 3 (display):  1..2 real DCN 3.1.5/3.1.6 physical heads (opt-in gapumode=display;
  *                        fails closed to Mode 2 vfb / Mode 1 headless if 0 physical heads).
  *   - S3 Display PM:     PMinit/registerPowerDriver/setPowerState scoped strictly to DCN OTG/HUBP.
- *   - VCN UserClient:    pluggable registerUserClientFactory() for Track 4 MediaExtension.
+ *   - VCN UserClient:    pluggable registerUserClientFactory() for MediaExtension.
  */
 class AMDGarnetAPUBootDisplayController : public IOService {
     OSDeclareDefaultStructors(AMDGarnetAPUBootDisplayController);

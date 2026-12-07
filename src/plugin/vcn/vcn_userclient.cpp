@@ -741,7 +741,7 @@ IOReturn AMDGarnetAPUVcnUserClient::submitIbLocked(uint32_t ibDwords,
     *fenceCpuPtr = fenceVal - 1u;
     flushCpuRange(const_cast<const uint32_t *>(fenceCpuPtr), sizeof(uint32_t));
 
-    // Write MIT vcn_v3_0 PACKET0 IB + VCN_DEC_CMD_FENCE starting at dword 0 (RPTR = WPTR = 0).
+    // Write vcn_v3_0 PACKET0 IB + VCN_DEC_CMD_FENCE starting at dword 0 (RPTR = WPTR = 0).
     auto *ringDw = reinterpret_cast<volatile uint32_t *>(ringBuf_.cpuPtr);
     for (size_t i = 0u; i < pktDw; ++i) {
         ringDw[i] = rbPkt[i];

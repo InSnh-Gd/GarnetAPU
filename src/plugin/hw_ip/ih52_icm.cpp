@@ -324,7 +324,7 @@ int findPciMsiInterruptIndex(IOPCIDevice *pci) {
 }
 
 void dispatchDecodedIv(DeviceIhState &st, const gapu_ih52_iv_t &iv) {
-    // 1. Dispatch DCN VBLANK to Track 3 Mode 3 listener (snapshot under lock, invoke unlocked).
+    // 1. Dispatch DCN VBLANK to Mode 3 listener (snapshot under lock, invoke unlocked).
     uint32_t vblHead = 0u;
     if (gapu_ih52_iv_to_vbl_head(&iv, &vblHead) && vblHead < kMaxVblHeads && gSlotLock) {
         GapuIh52Icm::VblCb vblCb = nullptr;
@@ -338,7 +338,7 @@ void dispatchDecodedIv(DeviceIhState &st, const gapu_ih52_iv_t &iv) {
         }
     }
 
-    // 1b. Dispatch DCN 3.1.5 / 3.1.6 HPD to Track 3 Mode 3 listener (snapshot under lock, invoke unlocked).
+    // 1b. Dispatch DCN 3.1.5 / 3.1.6 HPD to Mode 3 listener (snapshot under lock, invoke unlocked).
     uint32_t hpdIdx = 0u;
     bool isRxPulse = false;
     if (gapu_dcn_hpd_decode_iv(iv.client_id, iv.src_id, iv.src_data[0], &hpdIdx, &isRxPulse) &&

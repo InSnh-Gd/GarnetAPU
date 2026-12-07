@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Pure Bash 3.2 macOS Phase 0 probe collector for GarnetAPU (-gapuprobe).
+# Pure Bash 3.2 macOS read-only hardware probe collector for GarnetAPU (-gapuprobe).
 # Zero Python or Homebrew dependencies; never touches Garnet test roots or EFI configs.
 #
 # Usage:
@@ -66,6 +66,6 @@ if [ "$CHECK_NVRAM" -eq 1 ]; then
     } > "$OUT_DIR/nvram-test.txt"
 fi
 
-printf 'OK: Phase 0 probe bundle saved to %s\n' "$OUT_DIR"
+printf 'OK: hardware probe bundle saved to %s\n' "$OUT_DIR"
 printf 'Key files:\n  - %s/system-info.txt\n  - %s/gapu-probe-props.txt\n  - %s/kernel-log.txt\n' \
     "$OUT_DIR" "$OUT_DIR" "$OUT_DIR"

@@ -23,7 +23,7 @@ bool installX6000Hooks(KernelPatcher &patcher, size_t x6000Index);
 bool setVcnBoostMode(int mode);
 int  getVcnBoostMode();
 
-// D17 shared VCN serialization lock (shared between AppleGVA/AMDRadeonX6000 and
+// Shared VCN serialization lock (shared between AppleGVA/AMDRadeonX6000 and
 // AMDGarnetAPUVcnUserClient).
 void lockVcn();
 void unlockVcn();

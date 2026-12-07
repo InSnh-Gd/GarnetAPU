@@ -4,7 +4,7 @@
 
 namespace GapuProbe {
 
-// Start the Phase 0 strictly read-only hardware probe observer.
+// Start the read-only hardware probe observer (-gapuprobe).
 // Zero PCI spoofing, zero Apple kext hooks, zero MMIO/NVRAM writes.
 void start();
 

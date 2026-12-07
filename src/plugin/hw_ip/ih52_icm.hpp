@@ -60,11 +60,11 @@ void resume(GapuDeviceRecord *rec = nullptr);
 // Return Apple TTL ICM callback table bound to rec (or default table if rec == nullptr).
 TtlIcmCallbacks *getIcmCallbacks(GapuDeviceRecord *rec = nullptr);
 
-// Track 3 Mode 3 DCN hardware VBL listener registration (headIdx 0..3).
+// Mode 3 DCN hardware VBL listener registration (headIdx 0..3).
 bool registerVblListener(uint32_t headIdx, VblCb cb, void *ctx);
 void unregisterVblListener(uint32_t headIdx);
 
-// Track 3 Mode 3 DCN hardware HPD listener registration (hpdIdx 0..5).
+// Mode 3 DCN hardware HPD listener registration (hpdIdx 0..5).
 bool registerHpdListener(uint32_t hpdIdx, HpdCb cb, void *ctx);
 void unregisterHpdListener(uint32_t hpdIdx);
 

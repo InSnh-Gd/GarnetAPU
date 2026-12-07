@@ -26,7 +26,7 @@ struct GapuBootConfig {
     bool            noMediaExt;      // -gapunomediaext
     bool            dccEnabled;      // gapudcc=0|1 (default 1)
     bool            dcnAdvEnabled;   // gapudcnadv=1 (default 0)
-    bool            pspAppleFallback;// gapupsp=apple (default false: MIT native PSP 13)
+    bool            pspAppleFallback;// gapupsp=apple (default false: native PSP 13)
     bool            noGfxOff;        // gapunogfxoff=1 (default false: AllowGfxOff passthrough)
     bool            noWatchdog;      // -gapunowatchdog
     bool            watchdogEager;   // gapuwatchdog-eager=1
@@ -44,7 +44,7 @@ namespace GapuModePolicy {
 bool init();
 const GapuBootConfig &config();
 
-// Zero-wear Full-SIP NVRAM watchdog check (uses IODTNVRAM property + IONVRAM-SYNCNOW-PROPERTY).
+// Full-SIP NVRAM watchdog check (uses IODTNVRAM property + IONVRAM-SYNCNOW-PROPERTY).
 // Returns true if GarnetAPU is parked and must stay inert fail-closed.
 bool checkAndAdvanceWatchdogOnStart();
 
@@ -52,7 +52,7 @@ bool checkAndAdvanceWatchdogOnStart();
 // spoofing until companion GPU discovery confirms whether NMGopFB claims 610M.
 bool shouldDeferEarlyPciSpoof();
 
-// Compute effective mode, GVA state, NMGopFB yield, and GOP quiesce via pure C11 gapu_mode rules.
+// Compute effective mode, GVA state, NMGopFB yield, and GOP quiesce via gapu_mode rules.
 gapu_mode_t      resolveForDevice(const GapuDeviceRecord &rec);
 gapu_gva_state_t resolveGvaForDevice(const GapuDeviceRecord &rec, gapu_mode_t resolvedMode);
 bool             shouldYieldToNullMothGopFb(const GapuDeviceRecord &rec);

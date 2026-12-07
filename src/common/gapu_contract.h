@@ -5,7 +5,7 @@
 /*
  * Single source of truth for IORegistry keys, boot-args, and diagnostic
  * contracts shared by BootKC GarnetAPU.kext, MediaExtension, probes, and
- * host tests (100% single-kext BootKC architecture; legacy /L/E AuxKC retired).
+ * host tests (single-kext BootKC layout).
  */
 
 /* Bundle and kext identifiers */
@@ -28,7 +28,7 @@
 #define GAPU_MODE_STR_DISPLAY       "display"
 #define GAPU_STATUS_YIELDED_NMGOPFB "yielded-to-nmgopfb"
 
-/* Phase 0 read-only probe IORegistry keys (published under -gapuprobe) */
+/* Read-only hardware probe IORegistry keys (published under -gapuprobe) */
 #define GAPU_PROBE_PROP_ACTIVE      "GapuProbe,Active"
 #define GAPU_PROBE_PROP_BDF         "GapuProbe,BDF"
 #define GAPU_PROBE_PROP_VENDOR_ID   "GapuProbe,VendorID"
@@ -78,7 +78,7 @@
 #define GAPU_ARG_PSP                "gapupsp"
 #define GAPU_ARG_NOGFXOFF           "gapunogfxoff"
 
-/* Dedicated Full-SIP non-system vendor GUID NVRAM watchdog key (zero-wear, disjoint from Garnet) */
+/* Dedicated vendor GUID NVRAM watchdog key (skips healthy-boot writes, disjoint from Garnet) */
 #define GAPU_WATCHDOG_VENDOR_GUID   "47415055-6172-4E65-8061-707557646F67"
 #define GAPU_WATCHDOG_NVRAM_KEY     GAPU_WATCHDOG_VENDOR_GUID ":GarnetAPUBootWatchdog"
 

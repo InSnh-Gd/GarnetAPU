@@ -833,7 +833,7 @@ uint32_t nativePspQueryHwContext(void *pspCtx, uint8_t *outFlags) {
     return 0u;
 }
 
-// ---------- Native MIT PSP 13 hooks (_psp_sw_init / _psp_hw_init / _psp_hw_exit) ----------
+// ---------- Native PSP 13 hooks (_psp_sw_init / _psp_hw_init / _psp_hw_exit) ----------
 
 uint32_t hookPspSwInit(const void *initIn, void *initOut) {
     GapuDeviceRecord *rec = GapuIpDiscovery::currentOwnedDevice();
@@ -899,7 +899,7 @@ uint32_t hookPspSwInit(const void *initIn, void *initOut) {
     *reinterpret_cast<uint32_t *>(outBytes + 0x04) = 0x200000u;
     *reinterpret_cast<void **>(outBytes + 0x08)    = pspCtx;
 
-    SYSLOG("gapu", "[psp13] MIT native sw_init ready (ctx=0x%x noVcn=%u)",
+    SYSLOG("gapu", "[psp13] native sw_init ready (ctx=0x%x noVcn=%u)",
            gPspSwLayout.ctx_size, cfg.no_vcn ? 1u : 0u);
     return 0u;
 }
@@ -998,10 +998,10 @@ uint32_t hookPspHwInit(void *pspCtx, const void *hwInRaw, void *hwOutRaw) {
         *reinterpret_cast<uint32_t *>(outBytes + 0x134) = 0u;
     }
 
-    IOLog("GarnetAPU: [psp13] MIT native hw_init OK (tmr=0x%x asd=%u fw=%u ok=%u skip=%u)\n",
+    IOLog("GarnetAPU: [psp13] native hw_init OK (tmr=0x%x asd=%u fw=%u ok=%u skip=%u)\n",
           st->core.tmr_size, st->core.asd_loaded ? 1u : 0u,
           st->cachedFwCount, st->core.ok_count, st->core.skip_count);
-    SYSLOG("gapu", "[psp13] MIT native hw_init complete (tmr=0x%x slots=+0x%x..+0x%x)",
+    SYSLOG("gapu", "[psp13] native hw_init complete (tmr=0x%x slots=+0x%x..+0x%x)",
            st->core.tmr_size, gPspHwMinOff, gPspHwMaxOff);
     return 0u;
 }
@@ -1264,7 +1264,7 @@ bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex) {
             IOLog("GarnetAPU: [psp13] failed to probe _psp_hw_init table — fail-closed\n");
             return false;
         }
-        SYSLOG("gapu", "[psp13] MIT native mode ABI: ctx=0x%x in=%u out=%u tbl=+0x%x..+0x%x (%u)",
+        SYSLOG("gapu", "[psp13] native mode ABI: ctx=0x%x in=%u out=%u tbl=+0x%x..+0x%x (%u)",
                gPspSwLayout.ctx_size, gPspSwLayout.init_in_size, gPspSwLayout.init_out_size,
                gPspHwMinOff, gPspHwMaxOff, gPspHwCount);
 

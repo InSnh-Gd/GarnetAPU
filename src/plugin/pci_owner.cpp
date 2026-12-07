@@ -128,7 +128,7 @@ void readIpDiscoveryFromBar0(GapuDeviceRecord &rec) {
     bool haveRaw = false;
 
     // If full UMA fits inside BAR0, map directly; otherwise (e.g. 512 MiB UMA on 256 MiB BAR0)
-    // read via MM_INDEX/MM_INDEX_HI/MM_DATA indirect VRAM access (MIT amdgpu_device_vram_access).
+    // read via MM_INDEX/MM_INDEX_HI/MM_DATA indirect VRAM access (Linux amdgpu_device_vram_access).
     if (tmrOff + kIpDiscTmrSize <= rec.bar0Size) {
         if (IOMemoryMap *tmrMap = bar0->createMappingInTask(
                 kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache | kIOMapReadOnly,

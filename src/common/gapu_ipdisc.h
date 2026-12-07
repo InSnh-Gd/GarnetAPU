@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-/* AMD IP Discovery hardware IP IDs (from MIT Linux discovery.h / soc15_hw_ip.h). */
+/* AMD IP Discovery hardware IP IDs (from Linux discovery.h / soc15_hw_ip.h). */
 #define GAPU_HWID_MP1    1u
 #define GAPU_HWID_THM    3u
 #define GAPU_HWID_SMUIO  4u

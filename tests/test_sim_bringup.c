@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Deterministic end-to-end mock hardware bring-up simulation harness for GarnetAPU Sprint 2.
+ * Deterministic end-to-end mock hardware bring-up simulation harness.
  * Exercises all 4 pure-C11 hardware engines against mock MMIO / SMN / GPU-MC / DMA models
  * under GCC + Clang ASan/UBSan (-std=c11 -Wall -Wextra -Werror -Wpedantic):
- *   (a) MIT PSP 13 (13.0.5 gc_10_3_6 & 13.0.8 gc_10_3_7 + real staged blobs when present)
- *   (b) MIT SMU 13 (13.0.5 & 13.0.8 mailbox, DMA telemetry/DPM tables, GFXOFF, VCN PG, Mode 2 reset)
- *   (c) VCN 3.1.x RBC Save/Switch/Restore (MIT vcn_v3_0 PACKET0 IB + VCN_DEC_CMD_FENCE + AGP)
+ *   (a) PSP 13 (13.0.5 gc_10_3_6 & 13.0.8 gc_10_3_7 + staged blobs when present)
+ *   (b) SMU 13 (13.0.5 & 13.0.8 mailbox, DMA telemetry/DPM tables, GFXOFF, VCN PG, Mode 2 reset)
+ *   (c) VCN 3.1.x RBC Save/Switch/Restore (vcn_v3_0 PACKET0 IB + VCN_DEC_CMD_FENCE + AGP)
  *   (d) Mode 3 DCN 3.1.5/3.1.6 DMCUB Inbox1 (CW translation, DMUB_CMD__VBIOS=128, wraparound,
  *       pre-OTG fail-safe) + IH 5.2 HPD IV (0x09 & 0x2A) + debounced plug/unplug.
  */
@@ -65,7 +65,7 @@ static uint32_t sim_rd32_le(const uint8_t *p) {
 }
 
 /* ============================================================================
- * (a) Mock MP0 / GPU-MC Simulator for MIT PSP 13 (gc_10_3_6 & gc_10_3_7)
+ * (a) Mock MP0 / GPU-MC Simulator for PSP 13 (gc_10_3_6 & gc_10_3_7)
  * ============================================================================ */
 
 #define SIM_PSP_MAX_ALLOCS 16u
@@ -558,7 +558,7 @@ static void sim_test_psp13(void) {
 }
 
 /* ============================================================================
- * (b) Mock MP1 SMN + DMA Table Simulator for MIT SMU 13 (13.0.5 & 13.0.8)
+ * (b) Mock MP1 SMN + DMA Table Simulator for SMU 13 (13.0.5 & 13.0.8)
  * ============================================================================ */
 
 typedef struct {
@@ -908,7 +908,7 @@ static void sim_vcn_execute_rb(sim_vcn_hw_t *hw) {
             ib_sz = val;
             uint64_t ib_mc = (uint64_t)ib_lo | ((uint64_t)ib_hi << 32);
             assert(ib_vmid == 0u && ib_mc == SIM_VCN_IB_MC_ADDR && ib_sz > 0u && ib_sz <= 64u);
-            /* Walk IB packets verifying real MIT soc15d.h / vcn_v3_0 internal PACKET0 encoding. */
+            /* Walk IB packets verifying soc15d.h / vcn_v3_0 internal PACKET0 encoding. */
             uint32_t ip = 0u;
             bool saw_engine_cntl = false;
             bool saw_bitstream   = false;
@@ -1034,7 +1034,7 @@ static void sim_test_vcn_rbc(void) {
     assert(gapu_vcn_rbc_begin_switch(&ops, &plan, &snap) == GAPU_VCN_RBC_ERR_BUSY);
     assert(hw.lmi_rbc_bar_lo == 0x11223300u && hw.rbc_rb_rptr_addr == 0xDEADBEE0u);
 
-    /* 4. Full snapshot -> switch -> submit MIT vcn_v3_0 IB + FENCE -> verbatim restore. */
+    /* 4. Full snapshot -> switch -> submit vcn_v3_0 IB + FENCE -> verbatim restore. */
     hw.uvd_status  = GAPU_VCN3_UVD_STATUS_IDLE;
     hw.rbc_rb_wptr = 0x00000040u;
     assert(gapu_vcn_rbc_begin_switch(&ops, &plan, &snap) == GAPU_VCN_RBC_OK);
@@ -1200,6 +1200,6 @@ int main(void) {
     sim_test_smu13();
     sim_test_vcn_rbc();
     sim_test_dcn_dmcub_and_hpd();
-    printf("PASS: GarnetAPU Sprint 2 end-to-end mock hardware bring-up simulation (PSP13 + SMU13 + VCN3 RBC + DCN31 DMCUB/HPD)\n");
+    printf("PASS: GarnetAPU mock hardware bring-up simulation (PSP13 + SMU13 + VCN3 RBC + DCN31 DMCUB/HPD)\n");
     return 0;
 }

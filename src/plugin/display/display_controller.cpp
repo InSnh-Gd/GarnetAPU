@@ -255,7 +255,7 @@ bool AMDGarnetAPUBootDisplayController::start(IOService *provider) {
                 heads_[i].fbSize   = effectiveSz;
             }
         } else {
-            // S4 fail-closed: 0 active physical DCN sinks -> drop cleanly to Mode 2 vfb.
+            // Fail-closed: 0 active physical DCN sinks -> drop cleanly to Mode 2 vfb.
             SYSLOG("gapu", "[bootkc-fb] Mode 3 display found 0 active physical heads — failing closed to Mode 2 vfb");
             snprintf(modeStr_, sizeof(modeStr_), "%s", GAPU_MODE_STR_VFB);
             initVirtualHeadFallback(fbOffset, fbSize);

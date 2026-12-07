@@ -116,7 +116,7 @@ int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
              GapuPciOwner::getOwnedDeviceCount(),
              GapuPciOwner::isGlobalCoreFailed() ? 1 : 0,
              rec ? static_cast<int>(rec->mode) : 0,
-             GapuModePolicy::config().pspAppleFallback ? "apple" : "mit",
+             GapuModePolicy::config().pspAppleFallback ? "apple" : "native",
              GapuModePolicy::config().noGfxOff ? "clamp" : "allow",
              GapuModePolicy::getHWLibsState(),
              GapuFbLateBind::getDiagState(),

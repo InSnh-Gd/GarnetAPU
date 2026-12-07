@@ -3,7 +3,7 @@
 #define GARNETAPU_VCN_RDECODE_H
 
 /*
- * Standard MIT AMD VCN 3.x (vcn_v3_0 / amdgpu_vcn.h) RDECODE hardware message
+ * AMD VCN 3.x (vcn_v3_0 / amdgpu_vcn.h) RDECODE hardware message
  * structures, DPB reference-frame slot manager, and deterministic IB/RB packet
  * builders for AV1 and VP9 hardware decode on VCN 3.1.2 / 3.1.1 (Radeon 610M).
  */
@@ -56,7 +56,7 @@ extern "C" {
 #define RDECODE_IB_PARAM_FEEDBACK              0x00000003u
 #define RDECODE_IB_PARAM_END                   0x0000000Fu
 
-/* VCN 3.x MIT soc15d.h / vcn_v3_0 PACKET0 / PACKET2 ring & IB wire encoding macros.
+/* VCN 3.x soc15d.h / vcn_v3_0 PACKET0 / PACKET2 ring & IB wire encoding macros.
  * VCN 3.0 RBC/IB PACKET0 encodes 16-bit VCN-internal register offsets (NO vcn_seg0_base).
  */
 #define GAPU_VCN3_PACKET_TYPE0                 0u
@@ -66,11 +66,11 @@ extern "C" {
      ((uint32_t)(reg_internal) & 0xFFFFu))
 #define GAPU_VCN3_PACKET2_NOP                  0x80000000u
 
-/* Compatibility aliases backed by real MIT soc15d.h / vcn_v3_0 wire encoding */
+/* Compatibility aliases backed by soc15d.h / vcn_v3_0 wire encoding */
 #define RDECODE_PKT0(reg_internal, n)          GAPU_VCN3_PACKET0((reg_internal), (n))
 #define RDECODE_PKT2()                         GAPU_VCN3_PACKET2_NOP
 
-/* VCN 3.x GPCOM_VCPU_CMD KMD ring opcodes (MIT amdgpu_vcn.h / vcn_v2_0.c).
+/* VCN 3.x GPCOM_VCPU_CMD KMD ring opcodes (amdgpu_vcn.h / vcn_v2_0.c).
  * Bit 31 (VCN_DEC_KMD_CMD) distinguishes KMD ring commands (FENCE, PACKET_START,
  * PACKET_END) from UMD IB RDECODE_CMD_* buffer commands (e.g. MSG_BUFFER=0).
  */
@@ -106,7 +106,7 @@ extern "C" {
 #define RDECODE_FEEDBACK_PROFILING             0x00000001u
 
 /*
- * Real MIT VCN 3.0 / 3.1.1 / 3.1.2 register offsets (Linux vcn_v3_0.c,
+ * VCN 3.0 / 3.1.1 / 3.1.2 register offsets (Linux vcn_v3_0.c,
  * vcn_3_0_0_offset.h, verified against Tahoe 25G332 AMDRadeonX6000HWLibs
  * _queue_decode_3_0_hw_init_ring & _queue_decode_3_0_build_command):
  *
@@ -142,7 +142,7 @@ extern "C" {
 #define GAPU_VCN3_MMUVD_LMI_RBC_64BIT_BAR_HI    0x0433u
 #define GAPU_VCN3_MMUVD_LMI_RBC_RB_VMID         0x04B0u
 
-/* VCN 3.x UVD_RBC_RB_CNTL bit definitions (MIT vcn_3_0_0_sh_mask.h) */
+/* VCN 3.x UVD_RBC_RB_CNTL bit definitions (vcn_3_0_0_sh_mask.h) */
 #define GAPU_VCN3_RBC_CNTL_BUFSZ_MASK          0x0000001Fu
 #define GAPU_VCN3_RBC_CNTL_BLKSZ_SHIFT         8u
 #define GAPU_VCN3_RBC_CNTL_BLKSZ_MASK          0x00001F00u
@@ -167,7 +167,7 @@ extern "C" {
 #define RDECODE_MAX_HEADER_INDICES             8u
 #define RDECODE_MSG_HEADER_STATICS             0x00010000u
 
-/* ===================== Standard MIT VCN 3.x Message Structs ===================== */
+/* ======================== VCN 3.x Message Structs ========================= */
 
 typedef struct {
     uint32_t message_id;
@@ -628,7 +628,7 @@ size_t gapu_vcn_build_decode_ib(uint32_t                  *out_dwords,
                                 const gapu_vcn_ib_addrs_t *addrs);
 
 /*
- * Emit real MIT vcn_v3_0 PACKET0 RB indirect-buffer exec + VCN_DEC_CMD_FENCE
+ * Emit vcn_v3_0 PACKET0 RB indirect-buffer exec + VCN_DEC_CMD_FENCE
  * memory writeback to a private GPU-MC fence address (returns dwords written,
  * or 0 on error). Never touches Apple's MMUVD_SCRATCH9.
  */

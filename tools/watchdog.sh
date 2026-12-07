@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Pure Bash 3.2 60-second zero-wear boot-survival watchdog for GarnetAPU (D22).
+# Pure Bash 3.2 60-second boot-survival watchdog for GarnetAPU (skips NVRAM writes on healthy boots).
 # - Uses dedicated non-system vendor GUID NVRAM variable (works under Full SIP 0x00000000).
 # - Zero SPI flash writes on healthy steady-state boots (storedCount == 0).
 # - Falls back to locked ESP UUID config.plist disable on emulated/read-only NVRAM boards.
@@ -85,7 +85,7 @@ nvram_set_pending() {
 }
 
 nvram_clear_pending() {
-    # Zero-wear: only invoke nvram -d when the variable is actually present.
+    # Skip NVRAM writes when the variable is already absent.
     if nvram_key_exists; then
         if command -v nvram >/dev/null 2>&1; then
             run_cmd nvram -d "$NVRAM_KEY" 2>/dev/null || \
@@ -273,7 +273,7 @@ case "$ACTION" in
         ;;
     disarm)
         nvram_clear_pending
-        printf 'OK: GarnetAPU watchdog disarmed (zero-wear standby)\n'
+        printf 'OK: GarnetAPU watchdog disarmed (standby)\n'
         ;;
     status)
         cnt=$(read_nvram_count)
@@ -287,7 +287,7 @@ case "$ACTION" in
         elif is_pending; then
             printf 'STATE: pending (nvram_count=%s stack=%s esp_uuid=%s)\n' "$cnt" "$stack" "$esp_uuid"
         else
-            printf 'STATE: healthy/zero-wear (nvram_count=%s stack=%s esp_uuid=%s)\n' "$cnt" "$stack" "$esp_uuid"
+            printf 'STATE: healthy/standby (nvram_count=%s stack=%s esp_uuid=%s)\n' "$cnt" "$stack" "$esp_uuid"
         fi
         ;;
     boot-check)
@@ -298,15 +298,15 @@ case "$ACTION" in
             exit 0
         fi
         if ! is_pending; then
-            # Zero-wear steady state: touch nothing.
-            printf 'WATCHDOG: healthy zero-wear steady state — exiting cleanly\n'
+            # Healthy steady state: touch nothing.
+            printf 'WATCHDOG: healthy steady state -- exiting cleanly\n'
             exit 0
         fi
         elapsed=0
         while [ "$elapsed" -lt "$TIMEOUT_SEC" ]; do
             if check_system_alive; then
                 nvram_clear_pending
-                printf 'WATCHDOG: boot survived (%ss) — watchdog cleared to zero-wear standby\n' "$elapsed"
+                printf 'WATCHDOG: boot survived (%ss) -- watchdog cleared to standby\n' "$elapsed"
                 exit 0
             fi
             sleep "$POLL_SEC"

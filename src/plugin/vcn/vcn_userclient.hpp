@@ -14,16 +14,16 @@
 #include <IOKit/IOUserClient.h>
 
 /*
- * Kernel IOUserClient bridge for Phase 2 AV1/VP9 MediaExtension hardware decode
+ * Kernel IOUserClient bridge for AV1/VP9 MediaExtension hardware decode
  * on AMD Radeon 610M (VCN 3.1.2 / 3.1.1).
  *
  * - Default ON; cleanly disabled/refused when "-gapunomediaext", "-gapunovcn",
  *   or !rec->vcnHealthy.
- * - Serializes all VCN hardware operations via GapuVcn3::lockVcn() (D17) and
+ * - Serializes all VCN hardware operations via GapuVcn3::lockVcn() and
  *   shares GapuVcn3's SMU power-gate + vcnboost state machine with AppleGVA.
  * - Enforces 44-bit DMA mapping (< 16 TiB) via IODMACommand on all caller
  *   bitstream, DPB, and output buffers.
- * - Zero IOGraphicsFamily / IONDRVSupport static imports (100% BootKC safe).
+ * - Zero IOGraphicsFamily / IONDRVSupport static imports (BootKC safe).
  */
 class AMDGarnetAPUVcnUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AMDGarnetAPUVcnUserClient);

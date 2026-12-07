@@ -3,7 +3,7 @@
 
 #include <string.h>
 
-/* Verify exact wire sizes against AMD MIT smu13_driver_if_v13_0_5.h & yellow_carp.h. */
+/* Verify wire sizes against Linux smu13_driver_if_v13_0_5.h and yellow_carp.h. */
 typedef char gapu_smu13_chk_m05[sizeof(gapu_smu13_0_5_metrics_t) == 36u ? 1 : -1];
 typedef char gapu_smu13_chk_c05[sizeof(gapu_smu13_0_5_dpm_clocks_t) == 176u ? 1 : -1];
 typedef char gapu_smu13_chk_m08[sizeof(gapu_smu13_0_8_metrics_t) == 116u ? 1 : -1];
@@ -16,7 +16,7 @@ void gapu_smu13_get_msg_table(gapu_smu13_version_t    version,
     }
     memset(out, 0, sizeof(*out));
     if (version == GAPU_SMU13_VER_13_0_8) {
-        /* SMU 13.0.8 (Mendocino, gc_10_3_7) — MIT smu_v13_0_1_ppsmc.h */
+        /* SMU 13.0.8 (Mendocino, gc_10_3_7) -- smu_v13_0_1_ppsmc.h */
         out->reg_msg                  = GAPU_SMU13_0_8_REG_MSG;
         out->reg_resp                 = GAPU_SMU13_0_8_REG_RESP;
         out->reg_arg                  = GAPU_SMU13_0_8_REG_ARG;
@@ -49,7 +49,7 @@ void gapu_smu13_get_msg_table(gapu_smu13_version_t    version,
         out->allow_zstates            = 0x25u;
         out->disallow_zstates         = 0x26u;
     } else {
-        /* SMU 13.0.5 (Raphael / Granite Ridge, gc_10_3_6) — MIT smu_v13_0_5_ppsmc.h */
+        /* SMU 13.0.5 (Raphael / Granite Ridge, gc_10_3_6) -- smu_v13_0_5_ppsmc.h */
         out->reg_msg                  = GAPU_SMU13_0_5_REG_MSG;
         out->reg_resp                 = GAPU_SMU13_0_5_REG_RESP;
         out->reg_arg                  = GAPU_SMU13_0_5_REG_ARG;
@@ -659,7 +659,7 @@ bool gapu_smu13_set_vcn_min_clk_mhz(gapu_smu13_ctx_t *ctx, uint32_t mhz) {
     if (ctx == NULL || !ctx->initialized) {
         return false;
     }
-    /* MIT smu_v13_0_5_ppt.c / yellow_carp_ppt.c: VCLK in [31:16], DCLK in [15:0]. */
+    /* smu_v13_0_5_ppt.c / yellow_carp_ppt.c: VCLK in [31:16], DCLK in [15:0]. */
     const uint32_t packed = (mhz == 0u) ? 0u : ((mhz << 16) | (mhz & 0xFFFFu));
     return gapu_smu13_send_msg(ctx, ctx->msgs.set_hard_min_vcn, packed, NULL);
 }

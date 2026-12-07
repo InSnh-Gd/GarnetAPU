@@ -165,7 +165,7 @@ gapu_boot_env_t buildBootEnv(const GapuDeviceRecord &rec) {
     env.requested_mode           = gCfg.reqMode;
     env.requested_gva            = gCfg.reqGva;
     env.bootkc_fb_present        = !gCfg.noBootKcFb;
-    // S4: gapumode=display opts into Mode 3 (actual DCN OTG/sink probing & fail-closed
+    // gapumode=display opts into Mode 3 (actual DCN OTG/sink probing and fail-closed
     // fallback to Mode 2/1 happens in AMDGarnetAPUBootDisplayController::start);
     // gapumode=auto stays safely on Mode 1/2.
     env.phase1b_display_enabled  = reqDisplay;

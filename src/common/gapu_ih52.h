@@ -16,7 +16,7 @@ extern "C" {
  * Register dword offsets (relative to IP Discovery OSSSYS seg0 base),
  * 32-byte IV entry layout, and Apple TTL interruptId routing table
  * verified against macOS 26 Tahoe (25G332) AMDRadeonX6000Framebuffer
- * and MIT Linux amdgpu osssys_5_0_0 / navi10_ih definitions.
+ * and Linux amdgpu osssys_5_0_0 / navi10_ih definitions.
  */
 
 #define GAPU_IH52_IV_BYTES             32u
@@ -62,7 +62,7 @@ extern "C" {
 /* Disabled secondary ring default value (matches OSSSYS 5.x reset). */
 #define GAPU_IH_RB_CNTL_RING_DISABLED         0x10410000u
 
-/* SOC15 / GFX10.3 IH Client IDs (MIT Linux soc15_ih_clientid.h). */
+/* SOC15 / GFX10.3 IH Client IDs (Linux soc15_ih_clientid.h). */
 #define GAPU_IH_CLIENT_IH                     0x00u
 #define GAPU_IH_CLIENT_ATHUB                  0x02u
 #define GAPU_IH_CLIENT_BIF                    0x03u
@@ -82,7 +82,7 @@ extern "C" {
 #define GAPU_IH_CLIENT_VMC                    0x19u
 #define GAPU_IH_CLIENT_VMC1                   0x1Bu
 
-/* Hardware IV source IDs (MIT Linux irqsrcs_*). */
+/* Hardware IV source IDs (Linux irqsrcs_*). */
 #define GAPU_IH_SRC_VM_FAULT                  0x00u
 #define GAPU_IH_SRC_DC_D1_VBLANK              0x01u
 #define GAPU_IH_SRC_DC_D2_VBLANK              0x02u

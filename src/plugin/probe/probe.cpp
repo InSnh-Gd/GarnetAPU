@@ -357,7 +357,7 @@ void start() {
     match->release();
 
     if (gPciNotifier) {
-        SYSLOG("gapu", "[probe] read-only Phase 0 hardware probe armed (zero hooks, zero writes)");
+        SYSLOG("gapu", "[probe] read-only hardware probe armed (zero hooks, zero writes)");
     } else {
         SYSLOG("gapu", "[probe] failed to register IOPCIDevice publish observer");
     }

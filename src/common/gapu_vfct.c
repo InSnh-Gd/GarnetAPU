@@ -4,7 +4,7 @@
 
 #include <string.h>
 
-/* Public ACPI SDT + AMD UEFI_ACPI_VFCT wire layout (little-endian, MIT amdgpu_bios.c).
+/* ACPI SDT + AMD UEFI_ACPI_VFCT wire layout (little-endian, Linux amdgpu_bios.c).
  *   0x00..0x23 (36B): ACPI SDT header (Signature="VFCT", Length at +0x04)
  *   0x24..0x33 (16B): TableUUID[16]
  *   0x34..0x37 ( 4B): VBIOSImageOffset (typically 0x4C = 76)

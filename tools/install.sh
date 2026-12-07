@@ -32,7 +32,7 @@ usage() {
 Usage: tools/install.sh <mode> [options]
 
 Modes (choose one):
-  --install-efi         Install 100% BootKC single-kext GarnetAPU.kext to ESP (Full-SIP; Mode 1/2/3)
+  --install-efi         Install BootKC single-kext GarnetAPU.kext to ESP (Full-SIP; Mode 1/2/3)
   --mode1-efi-only      Alias for --install-efi (backward-compatible)
   --apply-gva-defaults  Set verified com.apple.AppleGVA AMD hardware defaults (Full-SIP userspace)
   --verify-full-sip     Read-only security & coexistence audit (full-sip-standalone /
@@ -421,7 +421,7 @@ verify_full_sip() {
 }
 
 apply_gva_defaults() {
-    # Verified Tahoe 26.7.2 (25G332) AppleGVA.framework defaults (100% Full-SIP userspace).
+    # Verified Tahoe 26.7.2 (25G332) AppleGVA.framework defaults (Full-SIP userspace).
     local domain="com.apple.AppleGVA"
     local keys="gvaForceAMDAVCDecode gvaForceAMDHEVCDecode gvaForceAMDAVCEncode gvaAMDPerformanceMode"
     local k

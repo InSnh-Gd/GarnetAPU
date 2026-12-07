@@ -485,7 +485,7 @@ size_t gapu_vcn_build_av1_decode_msg(uint8_t                        *out_buf,
 
     rvcn_dec_message_av1_t *av1 = (rvcn_dec_message_av1_t *)(void *)(out_buf + off_av1);
 
-    /* Pack frame_header_flags matching MIT Mesa radeon_vcn_dec.c AV1 layout */
+    /* Pack frame_header_flags matching Mesa radeon_vcn_dec.c AV1 layout */
     uint32_t flags = 0u;
     if (frame->show_frame)                     flags |= (1u << 0);
     if (frame->disable_cdf_update)             flags |= (1u << 1);
@@ -975,13 +975,13 @@ size_t gapu_vcn_build_rb_submit(uint32_t *out_dwords,
 
     size_t p = 0u;
 
-    /* 1. MIT vcn_v2_0_dec_ring_insert_start (used by vcn_v3_0_dec_ring_vm_funcs) */
+    /* 1. vcn_v2_0_dec_ring_insert_start (used by vcn_v3_0_dec_ring_vm_funcs) */
     out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_DATA0, 0u);
     out_dwords[p++] = 0u;
     out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u);
     out_dwords[p++] = GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_PACKET_START << 1);
 
-    /* 2. MIT vcn_v2_0_dec_ring_emit_ib (VCN 3.0 internal offsets, VMID 0) */
+    /* 2. vcn_v2_0_dec_ring_emit_ib (VCN 3.0 internal offsets, VMID 0) */
     out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_LMI_RBC_IB_VMID, 0u);
     out_dwords[p++] = 0u;
     out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_LMI_RBC_IB_64BIT_BAR_LO, 0u);
@@ -992,7 +992,7 @@ size_t gapu_vcn_build_rb_submit(uint32_t *out_dwords,
     out_dwords[p++] = ib_size_dwords;
 
     /*
-     * 3. MIT vcn_v2_0_dec_ring_emit_fence: write fence_value to private GPU-MC
+     * 3. vcn_v2_0_dec_ring_emit_fence: write fence_value to private GPU-MC
      * fence_mc_addr via internal CONTEXT_ID + DATA0/1 + (VCN_DEC_KMD_CMD | FENCE<<1).
      * Leaves Apple's SCRATCH9 (0xC01D) completely untouched.
      */
@@ -1005,7 +1005,7 @@ size_t gapu_vcn_build_rb_submit(uint32_t *out_dwords,
     out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u);
     out_dwords[p++] = GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_FENCE << 1);
 
-    /* 4. MIT vcn_v2_0_dec_ring_insert_end + 2-dword NO_OP pad (24 dwords, 8-dw aligned) */
+    /* 4. vcn_v2_0_dec_ring_insert_end + 2-dword NO_OP pad (24 dwords, 8-dw aligned) */
     out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_GPCOM_VCPU_CMD, 0u);
     out_dwords[p++] = GAPU_VCN3_DEC_KMD_CMD | (GAPU_VCN3_DEC_CMD_PACKET_END << 1);
     out_dwords[p++] = GAPU_VCN3_PACKET0(GAPU_VCN3_INT_NO_OP, 0u);

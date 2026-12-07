@@ -11,11 +11,11 @@ extern "C" {
 #endif
 
 /*
- * MIT-licensed pure C11 PSP 13.0.5 (Raphael / Granite Ridge) and PSP 13.0.8
+ * PSP 13.0.5 (Raphael / Granite Ridge) and PSP 13.0.8
  * (Mendocino) KM ring and firmware loader core.
  *
- * Register offsets and ring/command wire formats are derived from AMD's
- * MIT-licensed Linux amdgpu headers (psp_gfx_if.h, mp_13_0_5_offset.h,
+ * Register offsets and ring/command wire formats match Linux amdgpu headers
+ * (psp_gfx_if.h, mp_13_0_5_offset.h,
  * mp_13_0_8_offset.h, psp_v13_0.c).
  *
  * Hardware invariants enforced in this layer:
@@ -192,7 +192,7 @@ typedef struct {
     uint8_t           reserved_tail[64]; /* offset 960..1024 */
 } gapu_psp13_cmd_resp_t;
 
-/* Platform HAL callbacks decoupling pure C11 PSP core from XNU / host mocks. */
+/* Platform HAL callbacks decoupling PSP core from XNU and host mocks. */
 typedef struct {
     void *ctx;
     /* Read/write MP0 register at dword offset relative to MP0_BASE__INST0_SEG0. */

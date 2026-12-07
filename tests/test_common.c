@@ -135,7 +135,7 @@ static void test_mode_and_gva_arbitration(void) {
     env.requested_gva = GAPU_REQ_GVA_PREFER;
     assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_ACTIVE);
 
-    /* D12/D16: -garnetoff switches auto straight to Mode 2 (vfb) and activates 610M GVA. */
+    /* -garnetoff switches auto straight to Mode 2 (vfb) and activates 610M GVA. */
     env.requested_gva = GAPU_REQ_GVA_AUTO;
     env.boot_arg_garnet_off = true;
     assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
@@ -148,7 +148,7 @@ static void test_mode_and_gva_arbitration(void) {
     assert(gapu_resolve_mode(&env) == GAPU_MODE_HEADLESS);
     assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_ACTIVE);
 
-    /* S4 Mode 3 opt-in guardrail: auto stays on Mode 1/2 even when phase1b/sink flags set. */
+    /* Mode 3 opt-in guardrail: auto stays on Mode 1/2 even when display/sink flags are set. */
     env.phase1b_display_enabled = true;
     env.physical_sink_present = true;
     env.requested_mode = GAPU_REQ_MODE_AUTO;
@@ -168,7 +168,7 @@ static void test_mode_and_gva_arbitration(void) {
     env.requested_gva = GAPU_REQ_GVA_PREFER;
     assert(gapu_resolve_gva(&env, GAPU_MODE_HEADLESS) == GAPU_GVA_OFF);
 
-    /* Full-SIP 100% BootKC runtime FB resolves Mode 2 (auto) & Mode 3 (explicit display) cleanly. */
+    /* BootKC runtime FB resolves Mode 2 (auto) and Mode 3 (explicit display) cleanly. */
     memset(&env, 0, sizeof(env));
     env.vcn_healthy = true;
     env.bootkc_fb_present = true;
@@ -281,7 +281,7 @@ static void test_mode_and_gva_arbitration(void) {
     assert(gapu_resolve_mode(&env) == GAPU_MODE_VFB);
     assert(gapu_resolve_gva(&env, GAPU_MODE_VFB) == GAPU_GVA_ACTIVE);
 
-    /* Zero-wear Full-SIP NVRAM watchdog state machine (D22). */
+    /* Full-SIP NVRAM watchdog state machine. */
     assert(gapu_watchdog_parse_count((const uint8_t *)" 1\n", 3u) == 1u);
     assert(gapu_watchdog_parse_count((const uint8_t *)"2\0", 2u) == 2u);
     assert(gapu_watchdog_parse_count((const uint8_t *)"123", 3u) == 0u);
@@ -290,7 +290,7 @@ static void test_mode_and_gva_arbitration(void) {
     assert(gapu_watchdog_format_count(0u, wd_buf, sizeof(wd_buf)) == 1u && strcmp(wd_buf, "0") == 0);
     assert(gapu_watchdog_format_count(2u, wd_buf, sizeof(wd_buf)) == 1u && strcmp(wd_buf, "2") == 0);
     assert(gapu_watchdog_format_count(12u, wd_buf, sizeof(wd_buf)) == 2u && strcmp(wd_buf, "12") == 0);
-    assert(!gapu_watchdog_should_write_on_start(0u, false, false)); /* zero-wear healthy boot */
+    assert(!gapu_watchdog_should_write_on_start(0u, false, false)); /* healthy boot: skip NVRAM write */
     assert(gapu_watchdog_should_write_on_start(0u, true, false));   /* eager arm */
     assert(gapu_watchdog_should_write_on_start(1u, false, false));  /* prior pending -> trip to 2 */
     assert(!gapu_watchdog_should_write_on_start(2u, true, false));  /* already parked */
@@ -1501,7 +1501,7 @@ static void test_dcn_core(void) {
     assert(t_dec.h_front_porch == 88u && t_dec.h_sync_width == 44u && t_dec.h_back_porch == 148u);
     assert(t_dec.v_front_porch == 4u && t_dec.v_sync_width == 5u && t_dec.v_back_porch == 36u);
 
-    /* Real MIT dmub_cmd.h VBIOS SET_PIXEL_CLOCK packet, DMCUB CW translation, & HPD helpers. */
+    /* dmub_cmd.h VBIOS SET_PIXEL_CLOCK packet, DMCUB CW translation, and HPD helpers. */
     gapu_dmcub_cmd_t dm_cmd;
     assert(gapu_dcn_build_dmcub_pclk_cmd(0u, 0u, 1u, GAPU_ATOM_ENCODER_MODE_HDMI, 148500u,
                                          8u, GAPU_ATOM_PCLK_V7_MISC_FORCE_PROG_PPLL, &dm_cmd));
@@ -2098,7 +2098,7 @@ static void test_codec_parse_and_vcn_rdecode(void) {
     n = gapu_vcn_build_destroy_msg(msg_buf, sizeof(msg_buf), 1u, 3u);
     assert(n >= sizeof(rvcn_dec_message_header_t));
 
-    /* Real MIT vcn_v3_0 PACKET0 IB + RB submit + VCN_DEC_CMD_FENCE + MMHUB AGP translation. */
+    /* vcn_v3_0 PACKET0 IB + RB submit + VCN_DEC_CMD_FENCE + MMHUB AGP translation. */
     const uint32_t vcn_seg0 = 0x00007800u;
     gapu_vcn_ib_addrs_t ib_addrs;
     memset(&ib_addrs, 0, sizeof(ib_addrs));
@@ -2305,6 +2305,6 @@ int main(void) {
     test_dcn_advanced();
     test_codec_parse_and_vcn_rdecode();
     test_psp13_and_smu13_unit();
-    printf("PASS: GarnetAPU Phase 0 + 1A + 1B + 2 + Sprint 2 host common tests\n");
+    printf("PASS: GarnetAPU host common unit tests\n");
     return 0;
 }

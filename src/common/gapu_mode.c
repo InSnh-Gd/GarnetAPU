@@ -66,7 +66,7 @@ gapu_mode_t gapu_resolve_mode(const gapu_boot_env_t *env) {
         return has_active_companion_display_gpu(env) ? GAPU_MODE_HEADLESS : GAPU_MODE_VFB;
     case GAPU_REQ_MODE_AUTO:
     default:
-        /* S4 guardrail: auto stays safely on Mode 1/2; Mode 3 requires explicit gapumode=display. */
+        /* auto stays on Mode 1/2; Mode 3 requires explicit gapumode=display. */
         return has_active_companion_display_gpu(env) ? GAPU_MODE_HEADLESS : GAPU_MODE_VFB;
     }
 }
@@ -85,7 +85,7 @@ gapu_gva_state_t gapu_resolve_gva(const gapu_boot_env_t *env, gapu_mode_t resolv
     if (env->requested_gva == GAPU_REQ_GVA_PREFER) {
         return GAPU_GVA_ACTIVE;
     }
-    /* auto (D16): yield GVA only when active Garnet VCN 5.0 is claiming AppleGVA. */
+    /* auto: yield GVA only when active Garnet VCN 5.0 is claiming AppleGVA. */
     bool garnet_gva_active = env->garnet_pci_present &&
                              !env->boot_arg_garnet_off &&
                              !env->boot_arg_garnet_gva_off;
@@ -153,7 +153,7 @@ bool gapu_watchdog_should_write_on_start(uint32_t stored_count, bool eager, bool
     if (bypass || stored_count >= GAPU_WATCHDOG_PARK_THRESHOLD) {
         return false;
     }
-    /* Zero-wear policy: skip SPI flash writes on healthy boots (stored_count == 0) unless eager. */
+    /* Skip SPI flash writes on healthy boots (stored_count == 0) unless eager mode is requested. */
     return eager || stored_count > 0u;
 }
 

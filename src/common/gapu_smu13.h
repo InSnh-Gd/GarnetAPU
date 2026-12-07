@@ -11,10 +11,10 @@ extern "C" {
 #endif
 
 /*
- * MIT-licensed pure C11 SMU 13.0.5 (Raphael / Granite Ridge, gc_10_3_6) and
+ * SMU 13.0.5 (Raphael / Granite Ridge, gc_10_3_6) and
  * SMU 13.0.8 (Mendocino, gc_10_3_7) MP1 mailbox + DMA telemetry/DPM engine.
  *
- * Wire structures and PPSMC opcodes match AMD's MIT-licensed Linux headers:
+ * Wire structures and PPSMC opcodes match Linux amdgpu headers:
  *  - smu13_driver_if_v13_0_5.h / smu_v13_0_5_ppsmc.h / smu_v13_0_5_ppt.c
  *  - smu13_driver_if_yellow_carp.h / smu_v13_0_1_ppsmc.h / yellow_carp_ppt.c
  *
@@ -29,7 +29,7 @@ typedef enum {
     GAPU_SMU13_VER_13_0_8 = 1, /* Mendocino (gc_10_3_7) */
 } gapu_smu13_version_t;
 
-/* MP1 SMN mailbox registers (MIT mp_13_0_5_offset.h / mp_13_0_8_offset.h). */
+/* MP1 SMN mailbox registers (mp_13_0_5_offset.h / mp_13_0_8_offset.h). */
 #define GAPU_SMU13_0_5_REG_MSG  0x03B10508u /* MP1_SMN_C2PMSG_2  */
 #define GAPU_SMU13_0_5_REG_RESP 0x03B10984u /* MP1_SMN_C2PMSG_33 */
 #define GAPU_SMU13_0_5_REG_ARG  0x03B10988u /* MP1_SMN_C2PMSG_34 */
@@ -54,7 +54,7 @@ typedef enum {
 #define GAPU_SMU13_RESET_MODE1 1u
 #define GAPU_SMU13_RESET_MODE2 2u
 
-/* Exact MIT packed firmware structures: SMU 13.0.5 (smu13_driver_if_v13_0_5.h). */
+/* Packed firmware structures: SMU 13.0.5 (smu13_driver_if_v13_0_5.h). */
 #define GAPU_SMU13_0_5_MAX_DPM_LEVELS 4u
 #define GAPU_SMU13_0_8_MAX_DPM_LEVELS 8u
 #define GAPU_SMU13_MAX_DF_PSTATES     4u
@@ -103,7 +103,7 @@ typedef struct {
     uint32_t                   max_gfxclk;
 } gapu_smu13_0_5_dpm_clocks_t;
 
-/* Exact MIT packed firmware structures: SMU 13.0.8 (smu13_driver_if_yellow_carp.h). */
+/* Packed firmware structures: SMU 13.0.8 (smu13_driver_if_yellow_carp.h). */
 typedef struct {
     uint32_t fclk;
     uint32_t memclk;
@@ -254,7 +254,7 @@ typedef struct {
     uint32_t prepare_mp1_for_unload;
 } gapu_smu13_msg_table_t;
 
-/* Platform HAL callbacks decoupling pure C11 SMU core from XNU / host mocks. */
+/* Platform HAL callbacks decoupling SMU core from XNU and host mocks. */
 typedef struct {
     void *ctx;
     bool (*smn_read32)(void *ctx, uint32_t smn_addr, uint32_t *out_val);

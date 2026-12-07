@@ -7,7 +7,7 @@
 
 namespace GapuPsp13 {
 
-// Install MIT native PSP 13.0.5/13.0.8 hooks (or Apple-compat fallback when
+// Install native PSP 13.0.5/13.0.8 hooks (or Apple-compat fallback when
 // gapupsp=apple is active) and firmware substitution hooks in HWLibs (Core tier).
 bool installHWLibsHooks(KernelPatcher &patcher, size_t hwLibsIndex);
 

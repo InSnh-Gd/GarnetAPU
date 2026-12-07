@@ -136,7 +136,7 @@ bool validateLowerUma(GapuDeviceRecord &rec, uint64_t mcAddr, uint64_t sizeBytes
         return false;
     }
 
-    // 2. If Track 2 Shared-RAM validator is injected, also verify against live Mechanism B pool bounds.
+    // 2. If Shared-RAM validator is injected, also verify against live Mechanism B pool bounds.
     auto validator = __atomic_load_n(&gUmaValidator, __ATOMIC_ACQUIRE);
     if (validator != nullptr && !validator(&rec, mcAddr, sizeBytes)) {
         return false;
@@ -1060,7 +1060,7 @@ IOReturn commitSurfaceFlip(GapuDeviceRecord &rec,
         return kIOReturnBadArgument;
     }
 
-    // Strict S9 lower-UMA check: reject any upper Mechanism B virtual MC address!
+    // Lower-UMA check: reject any upper Mechanism B virtual MC address!
     if (!validateLowerUma(rec, mcAddr, surf.surface_bytes)) {
         SYSLOG("gapu", "[dcn31] head%u REJECTED upper/non-UMA flip mc=0x%llx size=0x%llx",
                headIdx,
@@ -1379,7 +1379,7 @@ bool enableHwVbl(GapuDeviceRecord &rec, uint32_t headIdx, bool enable) {
     auto regFn   = __atomic_load_n(&gVblRegFn, __ATOMIC_ACQUIRE);
     auto unregFn = __atomic_load_n(&gVblUnregFn, __ATOMIC_ACQUIRE);
     if (!regFn || !unregFn) {
-        return false; // Track 1 IH 5.2 ICM not hooked — caller uses safe timer fallback.
+        return false; // IH 5.2 ICM not hooked; caller uses timer fallback.
     }
 
     ensureLocks();

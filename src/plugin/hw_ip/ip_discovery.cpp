@@ -50,7 +50,7 @@ mach_vm_address_t gOrgAppleFbStart           = 0;
 
 // Verified Tahoe 25G332 AMDRadeonX6000HWLibs AmdTtlServices::icmRegisterInterrupt /
 // icmUnregisterInterrupt callback table at AmdTtlServices + probed offset (+0x578 on 25G332).
-// Wired to GapuIh52Icm (real MIT IH 5.2 hardware ICM, or stub fallback on -gapunoih).
+// Wired to GapuIh52Icm (IH 5.2 hardware ICM, or stub fallback on -gapunoih).
 uint32_t               gTtlIcmOffset = 0u;
 gapu_ipconfig_layout_t gIpCfgLayout {};
 
@@ -203,7 +203,7 @@ IOReturn hookTtlInitialize(void *ttlServices, void *input) {
     }
 
     if (ttlServices != nullptr && input != nullptr && gTtlIcmOffset != 0u) {
-        // Start real MIT IH 5.2 hardware ICM (or stub fallback under -gapunoih) before TTL registers IRQs.
+        // Start IH 5.2 hardware ICM (or stub fallback under -gapunoih) before TTL registers IRQs.
         (void)GapuIh52Icm::startForDevice(*rec);
         // input+0x10 is icmCallbacks (NULL from Accel); ttlServices+gTtlIcmOffset must be non-NULL.
         auto *inIcm = *reinterpret_cast<void *const *>(static_cast<const uint8_t *>(input) + 0x10);

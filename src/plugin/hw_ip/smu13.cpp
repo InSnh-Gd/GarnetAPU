@@ -178,7 +178,7 @@ bool allocDriverTableVram(NativeSmuState &st) {
     }
 
     SmuCgsAllocIn in {};
-    in.memType = 1u; // visible VRAM (matches MIT smu_v13_0_5_ppt.c AMDGPU_GEM_DOMAIN_VRAM)
+    in.memType = 1u; // visible VRAM (matches smu_v13_0_5_ppt.c AMDGPU_GEM_DOMAIN_VRAM)
     in.size    = kDriverTableBufBytes;
     in.align   = 4096u;
     in.flags   = 0u;
@@ -750,7 +750,7 @@ uint32_t hookSmuSwInit(const void *initIn, void *initOut) {
     if (alive) {
         IOLog("GarnetAPU: smu13 sw_init ver=0x%08x if=0x%x gfxoff=%s\n",
               smuVer, st->core.driver_if_version, cfg.no_gfxoff ? "clamped-off" : "live");
-        SYSLOG("gapu", "[smu13] MIT APU SMU ready: version=0x%08x gfxoff=%s",
+        SYSLOG("gapu", "[smu13] APU SMU ready: version=0x%08x gfxoff=%s",
                smuVer, cfg.no_gfxoff ? "clamped-off" : "live");
     } else {
         IOLog("GarnetAPU: smu13 sw_init no-ver (using safe APU fallbacks)\n");
@@ -815,11 +815,11 @@ uint32_t hookSmuHwInit(void *smuCtx, void *hwIn, void *fnTableOut) {
     setSlot(0xa0u, reinterpret_cast<void *>(cbSmuNotifyNumDisplays));
     setSlot(0xa8u, reinterpret_cast<void *>(cbSmuPushToStb));
 
-    IOLog("GarnetAPU: smu13 hw_init ready (%u MIT callbacks, dma=%u, clk=%u..%u MHz)\n",
+    IOLog("GarnetAPU: smu13 hw_init ready (%u callbacks, dma=%u, clk=%u..%u MHz)\n",
           gSmuHwCount, dmaReady ? 1u : 0u,
           st ? st->core.clocks.min_gfxclk_mhz : 0u,
           st ? st->core.clocks.max_gfxclk_mhz : 0u);
-    SYSLOG("gapu", "[smu13] MIT APU hw_init complete (%u callbacks, dma=%u)",
+    SYSLOG("gapu", "[smu13] APU hw_init complete (%u callbacks, dma=%u)",
            gSmuHwCount, dmaReady ? 1u : 0u);
     return 0u;
 }

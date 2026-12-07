@@ -25,7 +25,7 @@ typedef enum {
 typedef enum {
     GAPU_MODE_OFF = 0,
     GAPU_MODE_HEADLESS, /* Mode 1: Co-GPU displayless */
-    GAPU_MODE_VFB,      /* Mode 2: Monitorless virtual display (100% BootKC runtime FB) */
+    GAPU_MODE_VFB,      /* Mode 2: Monitorless virtual display (BootKC runtime FB) */
     GAPU_MODE_DISPLAY,  /* Mode 3: Physical DCN 3.1.5/3.1.6 display (opt-in gapumode=display) */
 } gapu_mode_t;
 
@@ -43,7 +43,7 @@ typedef enum {
 typedef struct {
     bool            recovery_or_installer;
     bool            boot_arg_off;           /* -gapuoff */
-    bool            watchdog_disarmed;      /* Zero-wear NVRAM watchdog parked (>= 2) */
+    bool            watchdog_disarmed;      /* NVRAM watchdog parked (>= 2 failed boots) */
     gapu_req_mode_t requested_mode;         /* gapumode=... */
     gapu_req_gva_t  requested_gva;          /* gapugva=... */
     bool            bootkc_fb_present;      /* Built-in BootKC runtime IOFramebuffer active */
@@ -65,14 +65,14 @@ gapu_gva_state_t gapu_resolve_gva(const gapu_boot_env_t *env, gapu_mode_t resolv
 bool             gapu_should_yield_to_nullmoth_gopfb(const gapu_boot_env_t *env);
 bool             gapu_should_quiesce_gop(const gapu_boot_env_t *env, gapu_mode_t resolved_mode);
 
-/* NullMoth v3.2 coexistence parsers (pure C11, tested under ASan/UBSan). */
+/* NullMoth v3.2 coexistence parsers. */
 bool gapu_nm_is_hybrid_level_active(bool present, int32_t level, bool gopfb_off);
 bool gapu_nm_parse_guard_tripped(bool root_prop_present,
                                  bool root_guard_off,
                                  const uint8_t *starts_bytes,
                                  size_t starts_len);
 
-/* Zero-wear Full-SIP NVRAM watchdog helpers (pure C11, tested under ASan/UBSan). */
+/* Full-SIP NVRAM watchdog helpers. */
 uint32_t gapu_watchdog_parse_count(const uint8_t *bytes, size_t len);
 size_t   gapu_watchdog_format_count(uint32_t count, char *buf, size_t cap);
 bool     gapu_watchdog_is_parked(uint32_t stored_count, bool bypass);

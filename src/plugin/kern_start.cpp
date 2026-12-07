@@ -245,9 +245,9 @@ void onKextLoad(void * /*user*/, KernelPatcher &patcher, size_t index,
 } // namespace
 
 static void gapuPluginStart() {
-    // Phase 0 strictly read-only probe path: zero PCI spoofing, zero Apple hooks, zero MMIO/NVRAM writes.
+    // Read-only hardware probe path (-gapuprobe): no PCI spoofing, no hooks, no MMIO/NVRAM writes.
     if (checkKernelArgument(GAPU_ARG_PROBE)) {
-        SYSLOG("gapu", "starting in Phase 0 strictly read-only probe mode (%s)", GAPU_ARG_PROBE);
+        SYSLOG("gapu", "starting in read-only probe mode (%s)", GAPU_ARG_PROBE);
         lilu.onKextLoadForce(&gKexts[kIdxAcpi], 1, onProbeKextLoad);
         return;
     }
